@@ -3,6 +3,7 @@ package report
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 
@@ -399,5 +400,100 @@ func TestWave4BReportAndFlamegraphExports(t *testing.T) {
 	}
 	if len(ssDoc.Profiles[0].Samples) != len(ssDoc.Profiles[0].Weights) || len(ssDoc.Profiles[0].Samples) < 2 {
 		t.Fatalf("unexpected Speedscope samples/weights: %+v", ssDoc.Profiles[0])
+	}
+}
+
+func TestWave5BReportAndExportRegressions(t *testing.T) {
+	// P0-4 + P1-9: WriteClusterText MUST NOT emit raw Markdown "### Warnings",
+	// and MUST format UNBOUNDED (min=0) consistently in text & markdown when ComputeMinZero/CommMinZero is true!
+	crDead := &cluster.ClusterReport{
+		SchemaVersion: cluster.SchemaVersion,
+		ClusterName:   "dead-rank",
+		WorldSize:     2,
+		Warnings:      []string{"skipped policy.json"},
+		Imbalance: cluster.ImbalanceMetrics{
+			ComputeMinZero: true,
+			ComputeMaxUs:   5000,
+			ComputeMinRank: 0,
+			ComputeMaxRank: 1,
+			HasComm:        true,
+			CommMinZero:    true,
+			CommMaxUs:      2000,
+		},
+		Ranks: []cluster.RankSummary{
+			{Rank: 0, TraceName: "r0"},
+			{Rank: 1, TraceName: "r1", ComputeUs: 5000, CommUs: 2000},
+		},
+	}
+	var txtBuf, mdBuf bytes.Buffer
+	_ = WriteClusterText(&txtBuf, crDead)
+	_ = WriteClusterMarkdown(&mdBuf, crDead)
+	if strings.Contains(txtBuf.String(), "### Warnings") {
+		t.Fatalf("P0-4: WriteClusterText emitted raw Markdown ### Warnings:\n%s", txtBuf.String())
+	}
+	if !strings.Contains(txtBuf.String(), "UNBOUNDED (min=0)") || !strings.Contains(mdBuf.String(), "UNBOUNDED (min=0)") {
+		t.Fatalf("P1-9: missing UNBOUNDED (min=0) in text/markdown:\ntxt=%s\nmd=%s", txtBuf.String(), mdBuf.String())
+	}
+
+	// P1-5: Export --metric cpu must preserve residual CPU time from truncated CallTree children
+	// AND must not drop sub-0.5us samples!
+	repTrunc := &analyze.Report{
+		TraceName: "trunc.json",
+		CallTree: &analyze.CallTreeNode{
+			Name: "root", Kind: "root", TotalCPUUs: 1000,
+			Children: []*analyze.CallTreeNode{
+				{
+					// Suppose 400us of children were truncated out of CallTree (TotalCPUUs=1000, SelfCPUUs=100, shown child=500 -> residual=500!).
+					Name: "parent", Kind: "cpu_op", TotalCPUUs: 1000, SelfCPUUs: 100,
+					Children: []*analyze.CallTreeNode{
+						{Name: "child", Kind: "cpu_op", TotalCPUUs: 500, SelfCPUUs: 500},
+					},
+				},
+			},
+		},
+	}
+	var foldTrunc bytes.Buffer
+	if err := WriteFoldedStacks(&foldTrunc, repTrunc, "cpu"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(foldTrunc.String(), "parent 500\n") || !strings.Contains(foldTrunc.String(), "parent;child 500\n") {
+		t.Fatalf("P1-5: truncated CPU time dropped in folded export:\n%s", foldTrunc.String())
+	}
+
+	// P1-5b + P2-3: Sub-0.5us kernel exports cleanly AND Speedscope endValue == sum(weights) identically!
+	repTiny := &analyze.Report{
+		TraceName: "tiny.json",
+		Kernels: []analyze.KernelStat{
+			{Name: "k1", Class: "compute", TotalUs: 0.334},
+			{Name: "k2", Class: "compute", TotalUs: 0.334},
+			{Name: "k3", Class: "compute", TotalUs: 0.334},
+		},
+	}
+	var foldTiny, ssTiny bytes.Buffer
+	_ = WriteFoldedStacks(&foldTiny, repTiny, "gpu")
+	if strings.TrimSpace(foldTiny.String()) == "" {
+		t.Fatalf("P1-5b: sub-0.5us trace produced empty folded export")
+	}
+	_ = WriteSpeedscopeJSON(&ssTiny, repTiny, "gpu")
+	var ssParsed struct {
+		Profiles []struct {
+			StartValue float64   `json:"startValue"`
+			EndValue   float64   `json:"endValue"`
+			Weights    []float64 `json:"weights"`
+		} `json:"profiles"`
+	}
+	if err := json.Unmarshal(ssTiny.Bytes(), &ssParsed); err != nil {
+		t.Fatalf("Speedscope JSON parse: %v", err)
+	}
+	p := ssParsed.Profiles[0]
+	if len(p.Weights) != 3 {
+		t.Fatalf("P1-5b: expected 3 Speedscope weights for sub-0.5us kernels, got %d", len(p.Weights))
+	}
+	var wSum float64
+	for _, w := range p.Weights {
+		wSum += w
+	}
+	if math.Abs((p.EndValue-p.StartValue)-wSum) > 1e-9 {
+		t.Fatalf("P2-3: Speedscope endValue=%v != sum(weights)=%v", p.EndValue, wSum)
 	}
 }

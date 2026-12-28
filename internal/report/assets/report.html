@@ -281,7 +281,7 @@ tbody tr:hover { background: var(--bg-hover); }
 
   <section class="section" id="rooflineSection" style="display:none">
     <div class="section-header">
-      <h2 class="section-title">GPU Hardware Roofline &amp; Arithmetic Intensity (Log-Log)</h2>
+      <h2 class="section-title" id="rooflineTitle">GPU Hardware Roofline &amp; Arithmetic Intensity (Log-Log)</h2>
       <span id="rooflineMeta" style="font-family:var(--mono);font-size:12px;color:var(--text-muted)"></span>
     </div>
     <div class="card">
@@ -1442,6 +1442,9 @@ tbody tr:hover { background: var(--bg-hover); }
     const rl = ANALYZE.roofline;
     if (!rl || !rl.has_roofline || !(rl.points && rl.points.length)) return;
     document.getElementById('rooflineSection').style.display = 'block';
+    document.getElementById('rooflineTitle').textContent = IS_DIFF
+      ? 'GPU Hardware Roofline & Arithmetic Intensity — Candidate (Log-Log)'
+      : 'GPU Hardware Roofline & Arithmetic Intensity (Log-Log)';
     const g = rl.gpu || {};
     document.getElementById('rooflineMeta').textContent =
       (g.name || 'GPU') + ' (' + (g.compute_cap || '') + ') • Peak FP16: ' + (g.peak_fp16_tflops || 0).toFixed(0) +
@@ -1479,6 +1482,8 @@ tbody tr:hover { background: var(--bg-hover); }
     const logMinY = Math.floor(Math.log10(Math.max(1e-3, minTF)));
     const logMaxY = Math.ceil(Math.log10(Math.max(1, maxTF)));
 
+    const xOfRaw = ai => padL + ((Math.log10(Math.max(1e-9, ai)) - logMinX) / Math.max(1, logMaxX - logMinX)) * plotW;
+    const yOfRaw = tf => h - padB - ((Math.log10(Math.max(1e-9, tf)) - logMinY) / Math.max(1, logMaxY - logMinY)) * plotH;
     const xOf = ai => padL + ((Math.log10(Math.max(Math.pow(10, logMinX), ai)) - logMinX) / Math.max(1, logMaxX - logMinX)) * plotW;
     const yOf = tf => h - padB - ((Math.log10(Math.max(Math.pow(10, logMinY), tf)) - logMinY) / Math.max(1, logMaxY - logMinY)) * plotH;
 
@@ -1519,16 +1524,20 @@ tbody tr:hover { background: var(--bg-hover); }
     const fp32Peak = g.peak_fp32_tflops || 8.1;
     const ridge16 = g.ridge_point_fp16 || (fp16Peak * 1000 / bw);
 
-    // Draw FP16/BF16 Tensor Core + HBM Roofline
+    // Draw FP16/BF16 Tensor Core + HBM Roofline clipped strictly to plot box (P1-8: no flat floor artifact!)
     ctx.save();
+    ctx.beginPath();
+    ctx.rect(padL, padT, plotW, plotH);
+    ctx.clip();
+
     ctx.strokeStyle = '#10b981'; ctx.lineWidth = 2.4;
     ctx.beginPath();
-    const steps = 120;
+    const steps = 160;
     for (let i = 0; i <= steps; i++) {
       const lx = logMinX + ((logMaxX - logMinX) * i) / steps;
       const ai = Math.pow(10, lx);
       const roof = Math.min(fp16Peak, (ai * bw) / 1000);
-      const px = xOf(ai), py = yOf(roof);
+      const px = xOfRaw(ai), py = yOfRaw(roof);
       if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
     }
     ctx.stroke();
@@ -1538,26 +1547,25 @@ tbody tr:hover { background: var(--bg-hover); }
       const ridge32 = (fp32Peak * 1000) / bw;
       ctx.strokeStyle = '#94a3b8'; ctx.lineWidth = 1.5; ctx.setLineDash([5, 4]);
       ctx.beginPath();
-      ctx.moveTo(xOf(Math.max(Math.pow(10, logMinX), ridge32)), yOf(fp32Peak));
-      ctx.lineTo(w - padR, yOf(fp32Peak));
+      ctx.moveTo(xOfRaw(ridge32), yOfRaw(fp32Peak));
+      ctx.lineTo(w - padR, yOfRaw(fp32Peak));
       ctx.stroke();
       ctx.fillStyle = textCol;
-      ctx.fillText('FP32 ' + fp32Peak.toFixed(1) + ' TF', w - padR - 86, yOf(fp32Peak) - 5);
+      ctx.fillText('FP32 ' + fp32Peak.toFixed(1) + ' TF', w - padR - 88, yOfRaw(fp32Peak) - 5);
     }
 
     // Vertical ridge line
-    const rx = xOf(ridge16);
+    const rx = xOfRaw(ridge16);
     if (rx >= padL && rx <= w - padR) {
       ctx.strokeStyle = 'rgba(16, 185, 129, 0.45)'; ctx.lineWidth = 1.2; ctx.setLineDash([3, 3]);
-      ctx.beginPath(); ctx.moveTo(rx, yOf(fp16Peak)); ctx.lineTo(rx, h - padB); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(rx, yOfRaw(fp16Peak)); ctx.lineTo(rx, h - padB); ctx.stroke();
       ctx.fillStyle = '#10b981';
-      ctx.fillText('FP16 Peak ' + fp16Peak.toFixed(0) + ' TF (Ridge ' + ridge16.toFixed(0) + ' F/B)', Math.min(w - padR - 210, rx + 6), Math.max(padT + 12, yOf(fp16Peak) - 6));
+      ctx.fillText('FP16 Peak ' + fp16Peak.toFixed(0) + ' TF (Ridge ' + ridge16.toFixed(0) + ' F/B)', Math.min(w - padR - 220, rx + 6), Math.max(padT + 14, yOfRaw(fp16Peak) - 6));
     }
-    ctx.restore();
 
-    // Plot kernel bubbles with collision-free top labels
+    // Two-pass rendering (P1-8): Pass 1 draws ALL bubbles; Pass 2 draws collision-free pill labels on top!
     const maxDur = maxOf(pts, p => p.total_us || 0, 1);
-    const placedLabels = [];
+    const bubbles = [];
     for (let i = 0; i < pts.length; i++) {
       const p = pts[i];
       if (!(p.arithmetic_intensity > 0 && p.achieved_tflops > 0)) continue;
@@ -1572,20 +1580,52 @@ tbody tr:hover { background: var(--bg-hover); }
       ctx.strokeStyle = isComp ? '#38bdf8' : '#f59e0b';
       ctx.lineWidth = 1.5;
       ctx.stroke();
-
-      if (placedLabels.length < 5) {
-        const shortOp = (p.owner_op || p.kernel_name).replace('aten::', '').slice(0, 22);
-        const lx = Math.min(w - padR - shortOp.length * 6.8, cx + rad + 5);
-        const ly = cy + 4;
-        const collides = placedLabels.some(lb => Math.abs(lb.y - ly) < 14 && lx < lb.x + lb.w && lx + shortOp.length * 6.8 > lb.x);
-        if (!collides) {
-          ctx.fillStyle = isLight ? '#0f172a' : '#f8fafc';
-          ctx.fillText(shortOp, lx, ly);
-          placedLabels.push({ x: lx, y: ly, w: shortOp.length * 6.8 });
-        }
-      }
+      bubbles.push({ cx, cy, rad, p });
       rlHits.push({ cx, cy, r: rad + 3, p });
     }
+
+    // Pass 2: place up to 5 non-overlapping pill labels avoiding both placed labels and all bubble circles.
+    const placedLabels = [];
+    const pillBg = isLight ? 'rgba(255,255,255,0.88)' : 'rgba(11,16,27,0.86)';
+    const pillFg = isLight ? '#0f172a' : '#f8fafc';
+    const boxHitsBubble = (bx, by, bw, bh, selfIdx) => {
+      for (let j = 0; j < bubbles.length; j++) {
+        if (j === selfIdx) continue;
+        const b = bubbles[j];
+        const nearX = Math.max(bx, Math.min(b.cx, bx + bw));
+        const nearY = Math.max(by, Math.min(b.cy, by + bh));
+        if (Math.hypot(b.cx - nearX, b.cy - nearY) < b.rad + 2) return true;
+      }
+      return false;
+    };
+    const boxHitsLabel = (bx, by, bw, bh) =>
+      placedLabels.some(lb => bx < lb.x + lb.w + 4 && bx + bw + 4 > lb.x && by < lb.y + lb.h + 2 && by + bh + 2 > lb.y);
+
+    for (let i = 0; i < bubbles.length && placedLabels.length < 5; i++) {
+      const b = bubbles[i];
+      const shortOp = (b.p.owner_op || b.p.kernel_name).replace('aten::', '').slice(0, 22);
+      const tw = ctx.measureText(shortOp).width;
+      const bw = tw + 10, bh = 16;
+      const candidates = [
+        { x: b.cx + b.rad + 6, y: b.cy - bh / 2 },
+        { x: b.cx - b.rad - 6 - bw, y: b.cy - bh / 2 },
+        { x: b.cx - bw / 2, y: b.cy - b.rad - bh - 5 },
+        { x: b.cx - bw / 2, y: b.cy + b.rad + 5 }
+      ];
+      for (const cand of candidates) {
+        const bx = Math.max(padL + 2, Math.min(w - padR - bw - 2, cand.x));
+        const by = Math.max(padT + 2, Math.min(h - padB - bh - 2, cand.y));
+        if (!boxHitsLabel(bx, by, bw, bh) && !boxHitsBubble(bx, by, bw, bh, i)) {
+          ctx.fillStyle = pillBg;
+          ctx.fillRect(bx, by, bw, bh);
+          ctx.fillStyle = pillFg;
+          ctx.fillText(shortOp, bx + 5, by + 12);
+          placedLabels.push({ x: bx, y: by, w: bw, h: bh });
+          break;
+        }
+      }
+    }
+    ctx.restore();
   }
   rlCanvas.addEventListener('mousemove', e => {
     const rect = rlCanvas.getBoundingClientRect();

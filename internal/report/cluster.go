@@ -70,12 +70,22 @@ func WriteClusterText(w io.Writer, cr *cluster.ClusterReport) error {
 	fmt.Fprintf(&b, "  Backend / World     : %-10s |  Ranks Analyzed : %d\n", backend, cr.WorldSize)
 	fmt.Fprintf(&b, "  Cluster GPU Active  : %6.1f%%    |  Active Spread  : %.1f pp (%.1f%% .. %.1f%%)\n",
 		im.ClusterActiveGPUPct, im.ActiveGPUSpreadPP, im.ActiveGPUMinPct, im.ActiveGPUMaxPct)
-	fmt.Fprintf(&b, "  Compute Skew        : +%5.1f%%    |  Range: %.2f ms (R%d) .. %.2f ms (R%d) [%.2fx, CV %.1f%%]\n",
-		im.ComputeSkewPct, im.ComputeMinUs/1000.0, im.ComputeMinRank, im.ComputeMaxUs/1000.0, im.ComputeMaxRank,
-		im.ComputeMaxMinRatio, im.ComputeCVPct)
+	if im.ComputeMinZero {
+		fmt.Fprintf(&b, "  Compute Skew        : UNBOUNDED (min=0) | Range: %.2f ms (R%d) .. %.2f ms (R%d) [CV %.1f%%]\n",
+			im.ComputeMinUs/1000.0, im.ComputeMinRank, im.ComputeMaxUs/1000.0, im.ComputeMaxRank, im.ComputeCVPct)
+	} else {
+		fmt.Fprintf(&b, "  Compute Skew        : +%5.1f%%    |  Range: %.2f ms (R%d) .. %.2f ms (R%d) [%.2fx, CV %.1f%%]\n",
+			im.ComputeSkewPct, im.ComputeMinUs/1000.0, im.ComputeMinRank, im.ComputeMaxUs/1000.0, im.ComputeMaxRank,
+			im.ComputeMaxMinRatio, im.ComputeCVPct)
+	}
 	if im.HasComm {
-		fmt.Fprintf(&b, "  NCCL Comm Skew      : +%5.1f%%    |  Wasted Barrier Wait: %.2f ms | Mean Overlap: %.1f%%\n",
-			im.CommSkewPct, im.TotalWastedBarrierWaitUs/1000.0, im.ClusterCommOverlapPct)
+		if im.CommMinZero {
+			fmt.Fprintf(&b, "  NCCL Comm Skew      : UNBOUNDED (min=0) | Wasted Barrier Wait: %.2f ms | Mean Overlap: %.1f%%\n",
+				im.TotalWastedBarrierWaitUs/1000.0, im.ClusterCommOverlapPct)
+		} else {
+			fmt.Fprintf(&b, "  NCCL Comm Skew      : +%5.1f%%    |  Wasted Barrier Wait: %.2f ms | Mean Overlap: %.1f%%\n",
+				im.CommSkewPct, im.TotalWastedBarrierWaitUs/1000.0, im.ClusterCommOverlapPct)
+		}
 	}
 	if im.HasMemory {
 		fmt.Fprintf(&b, "  Peak VRAM Imbalance : +%5.1f%%    |  Min %s (R%d) .. Max %s (R%d) [%.2fx]\n",
@@ -114,13 +124,6 @@ func WriteClusterText(w io.Writer, cr *cluster.ClusterReport) error {
 	}
 
 	// Findings
-	if len(cr.Warnings) > 0 {
-		fmt.Fprintf(&b, "\n### Warnings\n\n")
-		for _, wmsg := range cr.Warnings {
-			fmt.Fprintf(&b, "- %s\n", mdEscape(wmsg))
-		}
-	}
-
 	if len(cr.Findings) > 0 {
 		fmt.Fprintf(&b, "\n--- AUTOMATED DISTRIBUTED FINDINGS ---------------------------------------------\n")
 		for _, f := range cr.Findings {
@@ -189,11 +192,21 @@ func WriteClusterMarkdown(w io.Writer, cr *cluster.ClusterReport) error {
 	}
 	fmt.Fprintf(&b, "\n| Metric | Value |\n|---|---:|\n")
 	fmt.Fprintf(&b, "| Cluster Mean GPU Active | **%.1f%%** (spread %.1f pp) |\n", im.ClusterActiveGPUPct, im.ActiveGPUSpreadPP)
-	fmt.Fprintf(&b, "| Compute Skew (Max vs Min) | **+%.1f%%** (%.2f ms R%d .. %.2f ms R%d, %.2fx) |\n",
-		im.ComputeSkewPct, im.ComputeMinUs/1000.0, im.ComputeMinRank, im.ComputeMaxUs/1000.0, im.ComputeMaxRank, im.ComputeMaxMinRatio)
+	if im.ComputeMinZero {
+		fmt.Fprintf(&b, "| Compute Skew (Max vs Min) | **UNBOUNDED (min=0)** (%.2f ms R%d .. %.2f ms R%d) |\n",
+			im.ComputeMinUs/1000.0, im.ComputeMinRank, im.ComputeMaxUs/1000.0, im.ComputeMaxRank)
+	} else {
+		fmt.Fprintf(&b, "| Compute Skew (Max vs Min) | **+%.1f%%** (%.2f ms R%d .. %.2f ms R%d, %.2fx) |\n",
+			im.ComputeSkewPct, im.ComputeMinUs/1000.0, im.ComputeMinRank, im.ComputeMaxUs/1000.0, im.ComputeMaxRank, im.ComputeMaxMinRatio)
+	}
 	if im.HasComm {
-		fmt.Fprintf(&b, "| Wasted NCCL Barrier Wait | **%.2f ms** (comm skew +%.1f%%, overlap %.1f%%) |\n",
-			im.TotalWastedBarrierWaitUs/1000.0, im.CommSkewPct, im.ClusterCommOverlapPct)
+		if im.CommMinZero {
+			fmt.Fprintf(&b, "| Wasted NCCL Barrier Wait | **%.2f ms** (comm skew **UNBOUNDED (min=0)**, overlap %.1f%%) |\n",
+				im.TotalWastedBarrierWaitUs/1000.0, im.ClusterCommOverlapPct)
+		} else {
+			fmt.Fprintf(&b, "| Wasted NCCL Barrier Wait | **%.2f ms** (comm skew +%.1f%%, overlap %.1f%%) |\n",
+				im.TotalWastedBarrierWaitUs/1000.0, im.CommSkewPct, im.ClusterCommOverlapPct)
+		}
 	}
 	if im.HasMemory {
 		fmt.Fprintf(&b, "| Peak VRAM Imbalance | **+%.1f%%** (%s R%d .. %s R%d) |\n",

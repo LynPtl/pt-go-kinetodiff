@@ -196,6 +196,7 @@ tbody tr:hover { background: var(--bg-hover); }
       </div>
     </div>
     <div class="card">
+      <div id="heatmapTruncNote" class="empty-note" style="display:none;padding:0 0 8px 0;text-align:left"></div>
       <div class="canvas-scroll">
         <canvas id="heatmapCanvas" height="220" style="height:220px" aria-label="Step by rank straggler compute skew heatmap"></canvas>
       </div>
@@ -329,7 +330,7 @@ tbody tr:hover { background: var(--bg-hover); }
     { label: 'Straggler Verdict', val: stragLabel, sub: SA.primary_straggler_rank >= 0 ? ('Slowest on ' + SA.slowest_step_share_pct.toFixed(0) + '% of steps') : 'No persistent lag rank', pill: stragPill, cls: stragCls },
     { label: 'Cluster GPU Active', val: (IM.cluster_active_gpu_pct || 0).toFixed(1) + '%', sub: 'Spread: ' + (IM.active_gpu_spread_pp || 0).toFixed(1) + ' pp', pill: IM.cluster_active_gpu_pct >= 80 ? 'HIGH' : 'LOW', cls: IM.cluster_active_gpu_pct >= 80 ? 'good' : 'warn' },
     { label: 'Compute Skew', val: compSkewVal, sub: 'R' + IM.compute_min_rank + ' ' + fmtMs(IM.compute_min_us) + ' .. R' + IM.compute_max_rank + ' ' + fmtMs(IM.compute_max_us), pill: compSkewPill, cls: compSkewCls },
-    { label: 'Wasted NCCL Wait', val: fmtMs(IM.total_wasted_barrier_wait_us), sub: 'Comm skew: +' + (IM.comm_skew_pct || 0).toFixed(1) + '%', pill: (IM.cluster_comm_overlap_pct || 0).toFixed(0) + '% ovlp', cls: IM.total_wasted_barrier_wait_us > 5000 ? 'bad' : 'info' },
+    { label: 'Wasted NCCL Wait', val: fmtMs(IM.total_wasted_barrier_wait_us), sub: 'Comm skew: ' + (IM.comm_min_zero ? 'UNBOUNDED (min=0)' : ('+' + (IM.comm_skew_pct || 0).toFixed(1) + '%')), pill: (IM.cluster_comm_overlap_pct || 0).toFixed(0) + '% ovlp', cls: IM.comm_min_zero || IM.total_wasted_barrier_wait_us > 5000 ? 'bad' : 'info' },
     { label: 'Peak VRAM Imbalance', val: IM.has_memory ? ('+' + (IM.peak_vram_imbalance_pct || 0).toFixed(1) + '%') : 'N/A', sub: IM.has_memory ? ('R' + IM.peak_vram_max_rank + ' ' + fmtBytes(IM.peak_vram_max_bytes)) : 'No memory samples', pill: IM.has_memory && IM.peak_vram_max_rank === 0 && IM.peak_vram_imbalance_pct >= 10 ? 'RANK-0 OOM' : (IM.has_memory ? (IM.peak_vram_max_min_ratio || 1).toFixed(2) + 'x' : '-'), cls: IM.peak_vram_imbalance_pct >= 20 ? 'bad' : (IM.peak_vram_imbalance_pct >= 10 ? 'warn' : 'good') }
   ];
   document.getElementById('kpiGrid').innerHTML = cards.map(c =>
@@ -464,6 +465,15 @@ tbody tr:hover { background: var(--bg-hover); }
     document.getElementById('heatmapSection').style.display = 'block';
     const ranks = CR.ranks || [];
     const shownRows = matrix.slice(0, 40);
+    const truncEl = document.getElementById('heatmapTruncNote');
+    if (truncEl) {
+      if (matrix.length > 40) {
+        truncEl.style.display = 'block';
+        truncEl.textContent = 'Showing first 40 of ' + matrix.length + ' matched steps in heatmap.';
+      } else {
+        truncEl.style.display = 'none';
+      }
+    }
     const cellH = 30, padT = 30, padB = 14, padL = 116, padR = 16;
     const dynH = Math.max(120, padT + padB + shownRows.length * cellH);
     const minNeededW = padL + padR + ranks.length * 26;

@@ -68,12 +68,18 @@ func collectExportSamples(rep *analyze.Report, metric string) ([]exportSample, f
 				childSum += metricVal(ch)
 			}
 			var self float64
-			if metric == "cpu" && n.Kind != "root" && n.SelfCPUUs > 0 {
-				self = n.SelfCPUUs
+			if metric == "cpu" && n.Kind != "root" {
+				// P1-5: Preserve residual CPU time from truncated CallTree children (TotalCPUUs - childSum)
+				// so exported profiles never silently drop pruned subtrees!
+				residual := n.TotalCPUUs - childSum
+				if residual < 0 {
+					residual = 0
+				}
+				self = math.Max(n.SelfCPUUs, residual)
 			} else {
 				self = metricVal(n) - childSum
 			}
-			if self > 0.5 && len(nextStack) > 0 {
+			if self > 0 && len(nextStack) > 0 {
 				cp := make([]string, len(nextStack))
 				copy(cp, nextStack)
 				samples = append(samples, exportSample{frames: cp, weight: self})
@@ -89,7 +95,7 @@ func collectExportSamples(rep *analyze.Report, metric string) ([]exportSample, f
 	// Fallback for GPU-only traces without CPU call trees.
 	if len(samples) == 0 && metric == "gpu" && len(rep.Kernels) > 0 {
 		for _, k := range rep.Kernels {
-			if k.TotalUs <= 0.5 {
+			if k.TotalUs <= 0 {
 				continue
 			}
 			frames := []string{"gpu", sanitizeStackFrame(k.Class), sanitizeStackFrame(k.Name)}
@@ -101,7 +107,7 @@ func collectExportSamples(rep *analyze.Report, metric string) ([]exportSample, f
 	// Fallback for sync metric when CallTree has no sync attribution but SyncCalls exist.
 	if len(samples) == 0 && metric == "sync" && len(rep.SyncCalls) > 0 {
 		for _, sc := range rep.SyncCalls {
-			if sc.TotalUs <= 0.5 {
+			if sc.TotalUs <= 0 {
 				continue
 			}
 			owner := sc.OwnerOp
@@ -150,9 +156,12 @@ func WriteFoldedStacks(w io.Writer, rep *analyze.Report, metric string) error {
 
 	var b strings.Builder
 	for _, key := range order {
-		us := int64(math.Round(totals[key]))
-		if us <= 0 {
+		if totals[key] <= 0 {
 			continue
+		}
+		us := int64(math.Round(totals[key]))
+		if us < 1 {
+			us = 1
 		}
 		fmt.Fprintf(&b, "%s %d\n", key, us)
 	}
@@ -195,7 +204,7 @@ func WriteSpeedscopeJSON(w io.Writer, rep *analyze.Report, metric string) error 
 	if !ok {
 		return fmt.Errorf("unsupported export metric %q (valid: gpu, cpu, sync)", metric)
 	}
-	samples, totalUs := collectExportSamples(rep, normMetric)
+	samples, _ := collectExportSamples(rep, normMetric)
 
 	frameIdx := make(map[string]int, 128)
 	frames := make([]speedscopeFrame, 0, 128)
@@ -211,6 +220,7 @@ func WriteSpeedscopeJSON(w io.Writer, rep *analyze.Report, metric string) error 
 
 	ssSamples := make([][]int, 0, len(samples))
 	ssWeights := make([]float64, 0, len(samples))
+	var roundedSum float64
 	for _, s := range samples {
 		if s.weight <= 0 {
 			continue
@@ -219,8 +229,13 @@ func WriteSpeedscopeJSON(w io.Writer, rep *analyze.Report, metric string) error 
 		for i, f := range s.frames {
 			ids[i] = internFrame(f)
 		}
+		wRounded := math.Round(s.weight*100) / 100
+		if wRounded <= 0 {
+			wRounded = 0.01
+		}
 		ssSamples = append(ssSamples, ids)
-		ssWeights = append(ssWeights, math.Round(s.weight*100)/100)
+		ssWeights = append(ssWeights, wRounded)
+		roundedSum += wRounded
 	}
 
 	traceName := rep.TraceName
@@ -241,7 +256,7 @@ func WriteSpeedscopeJSON(w io.Writer, rep *analyze.Report, metric string) error 
 				Name:       fmt.Sprintf("%s (%s)", traceName, normMetric),
 				Unit:       "microseconds",
 				StartValue: 0,
-				EndValue:   math.Round(totalUs*100) / 100,
+				EndValue:   math.Round(roundedSum*100) / 100,
 				Samples:    ssSamples,
 				Weights:    ssWeights,
 			},

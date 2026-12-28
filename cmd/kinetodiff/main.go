@@ -830,7 +830,7 @@ func canonicalOutputPath(p string) string {
 		abs = filepath.Join(dirResolved, filepath.Base(abs))
 	}
 	abs = filepath.Clean(abs)
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 		return strings.ToLower(abs)
 	}
 	return abs
