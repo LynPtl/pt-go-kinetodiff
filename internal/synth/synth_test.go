@@ -50,3 +50,31 @@ func TestAllSyntheticScenariosTriggerExpectedPathologies(t *testing.T) {
 		t.Errorf("comm-overlap CommComputeOverlapPct = %.1f%%, expected < 15%%", comm.Temporal.CommComputeOverlapPct)
 	}
 }
+
+func TestGenerateClusterStragglerDir(t *testing.T) {
+	dir := t.TempDir()
+	paths, err := GenerateDir(dir, Config{
+		Scenario: ScenarioClusterStraggler,
+		Scale:    ScaleSmall,
+		Seed:     42,
+		Ranks:    4,
+	})
+	if err != nil {
+		t.Fatalf("GenerateDir(cluster-straggler): %v", err)
+	}
+	if len(paths) != 4 {
+		t.Fatalf("expected 4 rank traces, got %d", len(paths))
+	}
+	for r, p := range paths {
+		tr, err := parser.ParseFile(p)
+		if err != nil {
+			t.Fatalf("ParseFile(%s): %v", p, err)
+		}
+		if !tr.Stats.Gzipped || tr.Stats.TruncatedTail {
+			t.Fatalf("rank %d unexpected stats: %+v", r, tr.Stats)
+		}
+		if !tr.DistributedInfo.HasInfo || tr.DistributedInfo.Rank != r || tr.DistributedInfo.WorldSize != 4 {
+			t.Fatalf("rank %d bad distributedInfo: %+v", r, tr.DistributedInfo)
+		}
+	}
+}

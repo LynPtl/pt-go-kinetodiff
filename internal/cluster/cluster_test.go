@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/LynPtl/pt-go-kinetodiff/internal/analyze"
+	"github.com/LynPtl/pt-go-kinetodiff/internal/synth"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/trace"
 )
 
@@ -268,6 +269,37 @@ func FuzzCluster(f *testing.F) {
 			t.Fatalf("non-finite ComputeSkewPct")
 		}
 	})
+}
+
+func BenchmarkCluster4Ranks(b *testing.B) {
+	dir := b.TempDir()
+	paths, err := synth.GenerateDir(dir, synth.Config{
+		Scenario: synth.ScenarioClusterStraggler,
+		Scale:    synth.ScaleSmall,
+		Seed:     42,
+		Ranks:    4,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	var totalBytes int64
+	for _, p := range paths {
+		if fi, err := os.Stat(p); err == nil {
+			totalBytes += fi.Size()
+		}
+	}
+	b.SetBytes(totalBytes)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		cr, err := LoadAndAnalyze([]string{dir}, DefaultOptions())
+		if err != nil {
+			b.Fatal(err)
+		}
+		if cr.Straggler.Type != StragglerPersistent || cr.Straggler.PrimaryStragglerRank != 3 {
+			b.Fatalf("expected persistent straggler on Rank 3, got %+v", cr.Straggler)
+		}
+	}
 }
 
 func itoa(v int) string {
