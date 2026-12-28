@@ -1,0 +1,6 @@
+kinetodiff.exe
+kinetodiff
+*.prof
+*.out
+tmp/
+dist/
