@@ -43,6 +43,11 @@ func WriteAnalyzeMarkdown(w io.Writer, rep *analyze.Report, topN int) error {
 			rep.Steps.StepCount, rep.Steps.MeanStepUs/1000.0, rep.Steps.P50StepUs/1000.0,
 			rep.Steps.P95StepUs/1000.0, rep.Steps.JitterCVPct)
 	}
+	if rep.Roofline.HasRoofline {
+		rl := rep.Roofline
+		fmt.Fprintf(&b, "| GPU Hardware Roofline | **%.1f TFLOPS** (%.1f%% MFU, %d compute-bound / %d memory-bound on %s) |\n",
+			rl.WeightedTFLOPS, rl.WeightedMFUPct, rl.ComputeBoundCount, rl.MemoryBoundCount, mdEscape(rl.GPU.Name))
+	}
 
 	if len(rep.Findings) > 0 {
 		fmt.Fprintf(&b, "\n### Root-Cause Findings\n\n")
@@ -80,6 +85,24 @@ func WriteAnalyzeMarkdown(w io.Writer, rep *analyze.Report, topN int) error {
 				fmt.Fprintf(&b, "| %s | %s | %d | %.2f | %.1f%% | %.1f | %.1f | %.1f |\n",
 					mdCode(trunc(k.Name, 64)), mdEscape(k.Class), k.Calls, k.TotalUs/1000.0, k.ShareOfActivePct, k.MeanUs, k.P95Us, k.P99Us)
 			}
+		}
+	}
+
+	if rep.Roofline.HasRoofline && len(rep.Roofline.Points) > 0 {
+		rl := rep.Roofline
+		fmt.Fprintf(&b, "\n### GPU Hardware Roofline (%s: %.0f TFLOPS FP16 / %.0f GB/s HBM, Ridge %.0f F/B)\n\n",
+			mdEscape(rl.GPU.Name), rl.GPU.PeakFP16TFLOPS, rl.GPU.PeakHBMBandwidthGBs, rl.GPU.RidgePointFP16)
+		fmt.Fprintf(&b, "| Kernel | Op | Prec | TFLOPS | MFU %% | AI (F/B) | BW (GB/s) | Bound |\n")
+		fmt.Fprintf(&b, "|---|---|---|---:|---:|---:|---:|---|\n")
+		limit := topN
+		if limit > 10 {
+			limit = 10
+		}
+		for i := 0; i < len(rl.Points) && i < limit; i++ {
+			p := rl.Points[i]
+			fmt.Fprintf(&b, "| %s | %s | %s | %.2f | %.1f%% | %.1f | %.1f | %s |\n",
+				mdCode(trunc(p.KernelName, 48)), mdCode(p.OwnerOp), p.Precision,
+				p.AchievedTFLOPS, p.HardwareMFUPct, p.ArithmeticIntensity, p.AchievedBandwidthGBs, p.Bound)
 		}
 	}
 
@@ -180,6 +203,7 @@ func WriteDiffMarkdown(w io.Writer, dr *diff.DiffReport, topN int) error {
 func mdEscape(s string) string {
 	s = strings.ReplaceAll(s, "\r", "")
 	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\\", "\\\\")
 	s = strings.ReplaceAll(s, "|", "\\|")
 	s = strings.ReplaceAll(s, "`", "\\`")
 	s = strings.ReplaceAll(s, "<", "&lt;")
@@ -190,10 +214,13 @@ func mdEscape(s string) string {
 // mdCode renders s as a GFM inline code span with a dynamic multi-backtick fence
 // strictly longer than any backtick run inside s, safe for table cells and PR comments.
 func mdCode(s string) string {
+	if s == "" {
+		s = "<unnamed>"
+	}
 	s = strings.ReplaceAll(s, "\r", "")
 	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\\", "\\\\")
 	s = strings.ReplaceAll(s, "|", "\\|")
-	// Escape angle brackets even inside code fences as defense-in-depth for strict Markdown parsers.
 	maxRun := 0
 	curRun := 0
 	for i := 0; i < len(s); i++ {

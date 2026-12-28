@@ -260,3 +260,54 @@ func TestCLIClusterStragglerEndToEndAndGate(t *testing.T) {
 		t.Fatalf("expected exitErr (2) for NaN cluster gate flag, got %d", code)
 	}
 }
+
+func TestCLIOutputCollisionValidationAndExportCommand(t *testing.T) {
+	dir := t.TempDir()
+	traceFile := filepath.Join(dir, "trace.json")
+	raw := `{"traceEvents":[
+		{"ph":"X","cat":"user_annotation","name":"ProfilerStep#1","pid":1,"tid":1,"ts":100,"dur":900},
+		{"ph":"X","cat":"cpu_op","name":"aten::mm","pid":1,"tid":1,"ts":120,"dur":300},
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":130,"dur":10,"args":{"correlation":1}},
+		{"ph":"X","cat":"kernel","name":"gemm_fp16","pid":0,"tid":7,"ts":150,"dur":500,"args":{"device":0,"stream":7,"correlation":1}}
+	]}`
+	if err := os.WriteFile(traceFile, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// P1-9: Colliding output paths (--out and --out-html resolving to same file) must fail with exitErr (2).
+	dupOut := filepath.Join(dir, "out.html")
+	dupAlias := filepath.Join(dir, ".", "out.html")
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"analyze", traceFile, "--out", dupOut, "--out-html", dupAlias}, &out, &errBuf); code != exitErr {
+		t.Fatalf("P1-9 analyze collision returned %d, want exitErr (2); stderr=%s", code, errBuf.String())
+	}
+	errBuf.Reset()
+	if code := run([]string{"diff", traceFile, traceFile, "--out-md", dupOut, "--out-json", dupAlias}, &out, &errBuf); code != exitErr {
+		t.Fatalf("P1-9 diff collision returned %d, want exitErr (2); stderr=%s", code, errBuf.String())
+	}
+	errBuf.Reset()
+	if code := run([]string{"cluster", traceFile, "--out-html", dupOut, "--out-text", dupAlias}, &out, &errBuf); code != exitErr {
+		t.Fatalf("P1-9 cluster collision returned %d, want exitErr (2); stderr=%s", code, errBuf.String())
+	}
+
+	// B2: kinetodiff export --format folded and --format speedscope.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"export", traceFile, "--format", "folded", "--metric", "gpu"}, &out, &errBuf); code != exitOK {
+		t.Fatalf("export folded failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "ProfilerStep#1;aten::mm 500") {
+		t.Fatalf("unexpected folded export stdout:\n%s", out.String())
+	}
+
+	ssPath := filepath.Join(dir, "profile.speedscope.json")
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"export", traceFile, "--format", "speedscope", "--metric", "cpu", "--out", ssPath}, &out, &errBuf); code != exitOK {
+		t.Fatalf("export speedscope failed: code=%d stderr=%s", code, errBuf.String())
+	}
+	ssBytes, err := os.ReadFile(ssPath)
+	if err != nil || !strings.Contains(string(ssBytes), "speedscope.app/file-format-schema.json") {
+		t.Fatalf("invalid speedscope output file: err=%v content=%s", err, string(ssBytes))
+	}
+}

@@ -158,6 +158,7 @@ body {
   background: var(--accent-soft); font-size: 12px; color: var(--text);
 }
 .canvas-box { position: relative; width: 100%; }
+.canvas-scroll { max-height: 480px; overflow-y: auto; border-radius: 8px; }
 canvas { display: block; width: 100%; border-radius: 8px; background: var(--bg-elev); border: 1px solid var(--border); }
 .timeline-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
 .toolbar-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
@@ -270,9 +271,22 @@ tbody tr:hover { background: var(--bg-hover); }
       </div>
       <div class="canvas-box">
         <canvas id="minimapCanvas" height="44" style="height:44px;margin-bottom:8px;cursor:pointer" aria-label="GPU timeline minimap overview"></canvas>
-        <canvas id="timelineCanvas" height="240" style="height:240px;cursor:grab" aria-label="Interactive GPU execution timeline and bubbles"></canvas>
+        <div class="canvas-scroll">
+          <canvas id="timelineCanvas" height="240" style="height:240px;cursor:grab" aria-label="Interactive GPU execution timeline and bubbles"></canvas>
+        </div>
       </div>
       <div id="bubbleChips" class="bubble-chips"></div>
+    </div>
+  </section>
+
+  <section class="section" id="rooflineSection" style="display:none">
+    <div class="section-header">
+      <h2 class="section-title">GPU Hardware Roofline &amp; Arithmetic Intensity (Log-Log)</h2>
+      <span id="rooflineMeta" style="font-family:var(--mono);font-size:12px;color:var(--text-muted)"></span>
+    </div>
+    <div class="card">
+      <div id="rooflineLegend" class="legend" style="margin-bottom:10px"></div>
+      <canvas id="rooflineCanvas" height="320" style="height:320px" aria-label="Interactive GPU hardware roofline log-log scatter plot"></canvas>
     </div>
   </section>
 
@@ -377,7 +391,9 @@ tbody tr:hover { background: var(--bg-hover); }
   }
   function csvSafeCell(val) {
     let s = String(val == null ? '' : val);
-    if (s.length > 0 && '=+-\t\r@'.indexOf(s[0]) !== -1) {
+    const trimmed = s.replace(/^[\s\u0000-\u001f]+/, '');
+    if ((s.length > 0 && '=+-\t\r\n@'.indexOf(s[0]) !== -1) ||
+        (trimmed.length > 0 && '=+-\t\r\n@'.indexOf(trimmed[0]) !== -1)) {
       s = "'" + s;
     }
     return '"' + s.replace(/"/g, '""') + '"';
@@ -402,21 +418,21 @@ tbody tr:hover { background: var(--bg-hover); }
   }
   function hideTip() { tooltip.style.display = 'none'; }
 
-  // Theme toggle
+  // Theme toggle (apply saved theme without calling drawAllCanvases before canvas bindings exist)
   const themeBtn = document.getElementById('themeToggle');
-  function setTheme(t) {
+  function applyTheme(t, redraw) {
     document.documentElement.setAttribute('data-theme', t);
     themeBtn.textContent = t === 'dark' ? 'Light Theme' : 'Dark Theme';
     try { localStorage.setItem('kinetodiff-theme', t); } catch (e) {}
-    drawAllCanvases();
+    if (redraw) drawAllCanvases();
   }
   themeBtn.addEventListener('click', () => {
     const cur = document.documentElement.getAttribute('data-theme') || 'dark';
-    setTheme(cur === 'dark' ? 'light' : 'dark');
+    applyTheme(cur === 'dark' ? 'light' : 'dark', true);
   });
   try {
     const saved = localStorage.getItem('kinetodiff-theme');
-    if (saved === 'light' || saved === 'dark') setTheme(saved);
+    if (saved === 'light' || saved === 'dark') applyTheme(saved, false);
   } catch (e) {}
 
   // Header & Footer
@@ -478,6 +494,16 @@ tbody tr:hover { background: var(--bg-hover); }
     }
     if (r.memory && r.memory.has_memory_events) {
       cards.push({ label: 'Peak Allocated VRAM', val: fmtBytes(r.memory.peak_allocated_bytes), sub: 'Res: ' + fmtBytes(r.memory.peak_reserved_bytes), pill: r.memory.fragmentation_ratio.toFixed(2) + 'x frag', cls: r.memory.fragmentation_ratio > 1.5 ? 'warn' : 'info' });
+    }
+    if (r.roofline && r.roofline.has_roofline) {
+      const rl = r.roofline;
+      cards.push({
+        label: 'Roofline MFU',
+        val: rl.weighted_tflops.toFixed(1) + ' TF',
+        sub: rl.gpu.name + ' • ' + rl.compute_bound_count + 'C / ' + rl.memory_bound_count + 'M',
+        pill: rl.weighted_mfu_pct.toFixed(1) + '% MFU',
+        cls: rl.weighted_mfu_pct >= 30 ? 'good' : 'info'
+      });
     }
     kpiGrid.innerHTML = cards.map(c =>
       '<div class="kpi-card"><div class="kpi-label">' + esc(c.label) + '</div>' +
@@ -656,7 +682,7 @@ tbody tr:hover { background: var(--bg-hover); }
     }
     if (!laneKeys.length) laneKeys.push('G0:S0');
     const padL = 78, padR = 12, padT = 26, padB = 22;
-    const dynH = Math.min(720, Math.max(180, padT + padB + laneKeys.length * 28));
+    const dynH = Math.max(180, padT + padB + laneKeys.length * 28);
     tlCanvas.style.height = dynH + 'px';
 
     // Main timeline
@@ -1409,8 +1435,169 @@ tbody tr:hover { background: var(--bg-hover); }
   document.getElementById('flameReset').addEventListener('click', () => { flameRoot = rootTree; drawFlamegraph(); });
   document.getElementById('flameSearch').addEventListener('input', e => { flameQuery = e.target.value; drawFlamegraph(); });
 
+  // Interactive Log-Log GPU Hardware Roofline Scatter Plot
+  const rlCanvas = document.getElementById('rooflineCanvas');
+  let rlHits = [];
+  function drawRoofline() {
+    const rl = ANALYZE.roofline;
+    if (!rl || !rl.has_roofline || !(rl.points && rl.points.length)) return;
+    document.getElementById('rooflineSection').style.display = 'block';
+    const g = rl.gpu || {};
+    document.getElementById('rooflineMeta').textContent =
+      (g.name || 'GPU') + ' (' + (g.compute_cap || '') + ') • Peak FP16: ' + (g.peak_fp16_tflops || 0).toFixed(0) +
+      ' TFLOPS • Peak HBM: ' + (g.peak_hbm_bandwidth_gbs || 0).toFixed(0) + ' GB/s • Ridge: ' +
+      (g.ridge_point_fp16 || 0).toFixed(0) + ' F/B • Weighted: ' + rl.weighted_tflops.toFixed(2) +
+      ' TFLOPS (' + rl.weighted_mfu_pct.toFixed(1) + '% MFU)';
+    document.getElementById('rooflineLegend').innerHTML =
+      '<span class="legend-item"><span class="swatch" style="background:#38bdf8"></span>Compute-Bound Kernel</span>' +
+      '<span class="legend-item"><span class="swatch" style="background:#f59e0b"></span>Memory-Bound Kernel</span>' +
+      '<span class="legend-item"><span class="swatch" style="background:#10b981"></span>FP16/BF16 Tensor Core + HBM Roof</span>' +
+      '<span class="legend-item"><span class="swatch" style="background:#94a3b8"></span>FP32 SIMT Ceiling (bubble size &prop; GPU time)</span>';
+
+    const { ctx, w, h } = setupHiDPI(rlCanvas, 320);
+    ctx.clearRect(0, 0, w, h);
+    rlHits = [];
+
+    const padL = 68, padR = 26, padT = 22, padB = 38;
+    const plotW = Math.max(120, w - padL - padR);
+    const plotH = Math.max(100, h - padT - padB);
+    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+    const textCol = isLight ? '#334155' : '#94a3b8';
+    const gridCol = isLight ? '#e2e8f0' : '#1e293b';
+
+    const pts = rl.points;
+    let minAI = 0.08, maxAI = Math.max(1000, (g.ridge_point_fp16 || 200) * 5);
+    let minTF = 0.01, maxTF = Math.max(10, (g.peak_fp16_tflops || 65) * 1.6);
+    for (const p of pts) {
+      if (p.arithmetic_intensity > 0 && p.arithmetic_intensity < minAI) minAI = p.arithmetic_intensity * 0.5;
+      if (p.arithmetic_intensity > maxAI) maxAI = p.arithmetic_intensity * 1.8;
+      if (p.achieved_tflops > 0 && p.achieved_tflops < minTF) minTF = p.achieved_tflops * 0.5;
+      if (p.achieved_tflops > maxTF) maxTF = p.achieved_tflops * 1.5;
+    }
+    const logMinX = Math.floor(Math.log10(Math.max(1e-3, minAI)));
+    const logMaxX = Math.ceil(Math.log10(Math.max(10, maxAI)));
+    const logMinY = Math.floor(Math.log10(Math.max(1e-3, minTF)));
+    const logMaxY = Math.ceil(Math.log10(Math.max(1, maxTF)));
+
+    const xOf = ai => padL + ((Math.log10(Math.max(Math.pow(10, logMinX), ai)) - logMinX) / Math.max(1, logMaxX - logMinX)) * plotW;
+    const yOf = tf => h - padB - ((Math.log10(Math.max(Math.pow(10, logMinY), tf)) - logMinY) / Math.max(1, logMaxY - logMinY)) * plotH;
+
+    ctx.font = '11px ui-monospace, monospace';
+    // Log-log gridlines
+    for (let e = logMinX; e <= logMaxX; e++) {
+      const val = Math.pow(10, e);
+      const gx = xOf(val);
+      ctx.strokeStyle = gridCol; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(gx, padT); ctx.lineTo(gx, h - padB); ctx.stroke();
+      ctx.fillStyle = textCol;
+      const lbl = val >= 1 ? String(val) : val.toFixed(Math.abs(e));
+      ctx.fillText(lbl, gx - lbl.length * 3, h - padB + 15);
+    }
+    for (let e = logMinY; e <= logMaxY; e++) {
+      const val = Math.pow(10, e);
+      const gy = yOf(val);
+      ctx.strokeStyle = gridCol; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(padL, gy); ctx.lineTo(w - padR, gy); ctx.stroke();
+      ctx.fillStyle = textCol;
+      const lbl = val >= 1 ? String(val) : val.toFixed(Math.abs(e));
+      ctx.fillText(lbl, 10, gy + 4);
+    }
+    // Axis titles
+    ctx.fillStyle = textCol;
+    ctx.fillText('Arithmetic Intensity (FLOPs / Byte)', padL + plotW / 2 - 110, h - 6);
+    ctx.save();
+    ctx.translate(14, padT + plotH / 2 + 30);
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillText('TFLOPS', 0, 0);
+    ctx.restore();
+
+    const bw = g.peak_hbm_bandwidth_gbs || 300;
+    const fp16Peak = g.peak_fp16_tflops || 65;
+    const fp32Peak = g.peak_fp32_tflops || 8.1;
+    const ridge16 = g.ridge_point_fp16 || (fp16Peak * 1000 / bw);
+
+    // Draw FP16/BF16 Tensor Core + HBM Roofline
+    ctx.save();
+    ctx.strokeStyle = '#10b981'; ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    const steps = 120;
+    for (let i = 0; i <= steps; i++) {
+      const lx = logMinX + ((logMaxX - logMinX) * i) / steps;
+      const ai = Math.pow(10, lx);
+      const roof = Math.min(fp16Peak, (ai * bw) / 1000);
+      const px = xOf(ai), py = yOf(roof);
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
+
+    // Draw FP32 ceiling dashed
+    if (fp32Peak > 0 && fp32Peak < fp16Peak) {
+      const ridge32 = (fp32Peak * 1000) / bw;
+      ctx.strokeStyle = '#94a3b8'; ctx.lineWidth = 1.5; ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.moveTo(xOf(Math.max(Math.pow(10, logMinX), ridge32)), yOf(fp32Peak));
+      ctx.lineTo(w - padR, yOf(fp32Peak));
+      ctx.stroke();
+      ctx.fillStyle = textCol;
+      ctx.fillText('FP32 ' + fp32Peak.toFixed(1) + ' TF', w - padR - 86, yOf(fp32Peak) - 5);
+    }
+
+    // Vertical ridge line
+    const rx = xOf(ridge16);
+    if (rx >= padL && rx <= w - padR) {
+      ctx.strokeStyle = 'rgba(16, 185, 129, 0.45)'; ctx.lineWidth = 1.2; ctx.setLineDash([3, 3]);
+      ctx.beginPath(); ctx.moveTo(rx, yOf(fp16Peak)); ctx.lineTo(rx, h - padB); ctx.stroke();
+      ctx.fillStyle = '#10b981';
+      ctx.fillText('FP16 Peak ' + fp16Peak.toFixed(0) + ' TF (Ridge ' + ridge16.toFixed(0) + ' F/B)', Math.min(w - padR - 210, rx + 6), Math.max(padT + 12, yOf(fp16Peak) - 6));
+    }
+    ctx.restore();
+
+    // Plot kernel bubbles
+    const maxDur = maxOf(pts, p => p.total_us || 0, 1);
+    for (let i = 0; i < pts.length; i++) {
+      const p = pts[i];
+      if (!(p.arithmetic_intensity > 0 && p.achieved_tflops > 0)) continue;
+      const cx = xOf(p.arithmetic_intensity);
+      const cy = yOf(p.achieved_tflops);
+      const rad = Math.max(4.5, Math.min(18, 4 + Math.sqrt((p.total_us || 0) / maxDur) * 14));
+      const isComp = p.bound === 'compute_bound';
+      ctx.beginPath();
+      ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+      ctx.fillStyle = isComp ? 'rgba(56, 189, 248, 0.72)' : 'rgba(245, 158, 11, 0.72)';
+      ctx.fill();
+      ctx.strokeStyle = isComp ? '#38bdf8' : '#f59e0b';
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+
+      if (i < 4) {
+        ctx.fillStyle = isLight ? '#0f172a' : '#f8fafc';
+        const shortOp = (p.owner_op || p.kernel_name).replace('aten::', '');
+        ctx.fillText(shortOp.slice(0, 22), Math.min(w - padR - 110, cx + rad + 4), cy + 4);
+      }
+      rlHits.push({ cx, cy, r: rad + 3, p });
+    }
+  }
+  rlCanvas.addEventListener('mousemove', e => {
+    const rect = rlCanvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    let best = null, bestD = Infinity;
+    for (const h of rlHits) {
+      const d = Math.hypot(mx - h.cx, my - h.cy);
+      if (d <= h.r && d < bestD) { bestD = d; best = h.p; }
+    }
+    if (!best) { hideTip(); return; }
+    showTip(e.clientX, e.clientY,
+      '<div class="tt-title">' + esc(best.kernel_name) + '</div>' +
+      '<div class="tt-row">Op: ' + esc(best.owner_op) + ' (' + esc(best.precision.toUpperCase()) + ') • ' + best.calls + ' calls • ' + fmtMs(best.total_us) + '</div>' +
+      '<div class="tt-row">Achieved: ' + best.achieved_tflops.toFixed(2) + ' TFLOPS (' + best.hardware_mfu_pct.toFixed(1) + '% MFU) • Roof: ' + best.roof_tflops.toFixed(2) + ' TF</div>' +
+      '<div class="tt-row">AI: ' + best.arithmetic_intensity.toFixed(1) + ' FLOPs/B • BW: ' + best.achieved_bandwidth_gbs.toFixed(1) + ' GB/s (' + best.bandwidth_util_pct.toFixed(1) + '%)</div>' +
+      '<div class="tt-row">Bound: ' + esc(best.bound.toUpperCase()) + (best.input_dims_sample ? ' • Dims: ' + esc(best.input_dims_sample.slice(0, 48)) : '') + '</div>');
+  });
+  rlCanvas.addEventListener('mouseleave', hideTip);
+
   function drawAllCanvases() {
     drawTimeline();
+    drawRoofline();
     drawStepsSection();
     drawMemoryChart();
     drawFlamegraph();
@@ -1421,6 +1608,7 @@ tbody tr:hover { background: var(--bg-hover); }
   renderStatusFilters();
   renderTable();
   resetTimelineView();
+  drawRoofline();
   drawStepsSection();
   drawMemoryChart();
   drawFlamegraph();

@@ -105,7 +105,22 @@ func WriteClusterText(w io.Writer, cr *cluster.ClusterReport) error {
 		}
 	}
 
+	// Warnings
+	if len(cr.Warnings) > 0 {
+		fmt.Fprintf(&b, "\n--- WARNINGS -------------------------------------------------------------------\n")
+		for _, wmsg := range cr.Warnings {
+			fmt.Fprintf(&b, "  [WARN] %s\n", wmsg)
+		}
+	}
+
 	// Findings
+	if len(cr.Warnings) > 0 {
+		fmt.Fprintf(&b, "\n### Warnings\n\n")
+		for _, wmsg := range cr.Warnings {
+			fmt.Fprintf(&b, "- %s\n", mdEscape(wmsg))
+		}
+	}
+
 	if len(cr.Findings) > 0 {
 		fmt.Fprintf(&b, "\n--- AUTOMATED DISTRIBUTED FINDINGS ---------------------------------------------\n")
 		for _, f := range cr.Findings {
@@ -200,6 +215,13 @@ func WriteClusterMarkdown(w io.Writer, cr *cluster.ClusterReport) error {
 			}
 			fmt.Fprintf(&b, "| %s | %s | %s | %s | %s |\n",
 				st, mdCode(r.Rule), mdCode(r.Actual), mdCode(r.Threshold), mdEscape(r.Message))
+		}
+	}
+
+	if len(cr.Warnings) > 0 {
+		fmt.Fprintf(&b, "\n### Warnings\n\n")
+		for _, wmsg := range cr.Warnings {
+			fmt.Fprintf(&b, "- %s\n", mdEscape(wmsg))
 		}
 	}
 

@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -76,6 +77,8 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 		return runDiff(args[1:], stdin, stdout, stderr)
 	case "cluster":
 		return runCluster(args[1:], stdout, stderr)
+	case "export":
+		return runExport(args[1:], stdin, stdout, stderr)
 	case "gen-demo":
 		return runGenDemo(args[1:], stdout, stderr)
 	case "version", "--version", "-v":
@@ -98,13 +101,15 @@ Usage:
   kinetodiff analyze <trace.json[.gz] | -> [flags]
   kinetodiff diff <baseline.json[.gz] | -> <candidate.json[.gz] | -> [flags]
   kinetodiff cluster <dir-or-rank-traces...> [flags]
+  kinetodiff export <trace.json[.gz] | -> --format folded|speedscope [flags]
   kinetodiff gen-demo --out-dir <dir> [flags]
   kinetodiff version
 
 Commands:
-  analyze   Analyze a single Kineto/Chrome trace (HTA-aligned sweep-line breakdown, bubbles, occupancy, memory, diagnostics)
+  analyze   Analyze a single Kineto/Chrome trace (HTA-aligned sweep-line breakdown, roofline, bubbles, occupancy, memory, diagnostics)
   diff      Semantic Before/After comparison with parallel loading, kernel normalization, and CI regression gate
   cluster   Multi-rank distributed DDP/FSDP/TP straggler, NCCL barrier skew, and Rank-0 VRAM imbalance analysis
+  export    Export trace call-tree stacks to Brendan Gregg folded stacks or Speedscope v0.0.1 JSON
   gen-demo  Generate realistic synthetic PyTorch Kineto demo traces (baseline, pathologies, or cluster-straggler)
   version   Print version and build metadata
 
@@ -201,6 +206,10 @@ func runAnalyze(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	if *maxTraceBytes <= 0 {
 		fmt.Fprintf(stderr, "error: --max-trace-bytes must be > 0 (got %d)\n", *maxTraceBytes)
+		return exitErr
+	}
+	if err := validateOutputPaths(*outPath, *outHTML, *outMD, *outJSON, *outText); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
 		return exitErr
 	}
 
@@ -417,6 +426,10 @@ func runDiff(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return exitErr
 	}
+	if err := validateOutputPaths(*outPath, *outHTML, *outMD, *outJSON, *outText); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return exitErr
+	}
 
 	pOpts := parser.DefaultParseOptions()
 	pOpts.MaxDecompressedBytes = *maxTraceBytes
@@ -625,6 +638,10 @@ func runCluster(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return exitErr
 	}
+	if err := validateOutputPaths(*outPath, *outHTML, *outMD, *outJSON, *outText); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return exitErr
+	}
 
 	cOpts := cluster.DefaultOptions()
 	cOpts.AnalyzeOptions.KernelWaitThresholdUs = *kernelWaitUs
@@ -707,6 +724,116 @@ func runCluster(args []string, stdout, stderr io.Writer) int {
 		return exitGateFail
 	}
 	return exitOK
+}
+
+func runExport(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("export", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	format := fs.String("format", "folded", "Export format: folded, speedscope")
+	metric := fs.String("metric", "gpu", "Stack weight metric: gpu, cpu, sync")
+	outPath := fs.String("out", "", "Write exported profile to file instead of stdout")
+	clipToSteps := fs.Bool("clip-to-steps", false, "Clip analysis strictly to ProfilerStep#* bounds")
+	skipWarmup := fs.Int("skip-warmup-steps", 0, "Number of initial ProfilerStep#* iterations to skip as warmup")
+	maxTraceBytes := fs.Int64("max-trace-bytes", parser.DefaultMaxDecompressedBytes, "Max decompressed trace bytes safety cap")
+
+	reordered := reorderFlags(args, map[string]bool{"clip-to-steps": true})
+	if err := fs.Parse(reordered); err != nil {
+		if err == flag.ErrHelp {
+			return exitOK
+		}
+		return exitErr
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "error: export requires exactly 1 trace path (or '-' for stdin): kinetodiff export <trace> --format folded|speedscope [flags]")
+		return exitErr
+	}
+
+	normFmt, ok := report.NormalizeExportFormat(*format)
+	if !ok {
+		fmt.Fprintf(stderr, "error: unsupported export format %q (valid: folded, speedscope)\n", *format)
+		return exitErr
+	}
+	normMetric, ok := report.NormalizeExportMetric(*metric)
+	if !ok {
+		fmt.Fprintf(stderr, "error: unsupported export metric %q (valid: gpu, cpu, sync)\n", *metric)
+		return exitErr
+	}
+	if *skipWarmup < 0 {
+		fmt.Fprintf(stderr, "error: --skip-warmup-steps must be >= 0 (got %d)\n", *skipWarmup)
+		return exitErr
+	}
+	if *maxTraceBytes <= 0 {
+		fmt.Fprintf(stderr, "error: --max-trace-bytes must be > 0 (got %d)\n", *maxTraceBytes)
+		return exitErr
+	}
+
+	pOpts := parser.DefaultParseOptions()
+	pOpts.MaxDecompressedBytes = *maxTraceBytes
+	tr, err := parseTraceInput(fs.Arg(0), stdin, pOpts)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return exitErr
+	}
+
+	aOpts := analyze.DefaultOptions()
+	aOpts.ClipToSteps = *clipToSteps
+	aOpts.SkipWarmupSteps = *skipWarmup
+	rep := analyze.Analyze(tr, aOpts)
+
+	writeFn := func(w io.Writer) error {
+		if normFmt == "speedscope" {
+			return report.WriteSpeedscopeJSON(w, rep, normMetric)
+		}
+		return report.WriteFoldedStacks(w, rep, normMetric)
+	}
+
+	if *outPath != "" {
+		if err := writeReportFile(*outPath, writeFn); err != nil {
+			fmt.Fprintf(stderr, "error writing exported profile: %v\n", err)
+			return exitErr
+		}
+		return exitOK
+	}
+	if err := writeFn(stdout); err != nil {
+		fmt.Fprintf(stderr, "error writing exported profile: %v\n", err)
+		return exitErr
+	}
+	return exitOK
+}
+
+// validateOutputPaths checks that no two non-empty output flags resolve to the same canonical file path
+// (preventing silent clobbering across --out, --out-html, --out-md, --out-json, --out-text).
+func validateOutputPaths(paths ...string) error {
+	seen := make(map[string]string, len(paths))
+	for _, p := range paths {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		key := canonicalOutputPath(p)
+		if prev, exists := seen[key]; exists {
+			return fmt.Errorf("duplicate output file path %q conflicts with %q", p, prev)
+		}
+		seen[key] = p
+	}
+	return nil
+}
+
+func canonicalOutputPath(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		abs = filepath.Clean(p)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = resolved
+	} else if dirResolved, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+		abs = filepath.Join(dirResolved, filepath.Base(abs))
+	}
+	abs = filepath.Clean(abs)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(abs)
+	}
+	return abs
 }
 
 func runGenDemo(args []string, stdout, stderr io.Writer) int {

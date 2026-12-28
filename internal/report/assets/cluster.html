@@ -111,6 +111,9 @@ body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--
 .finding-ev li { margin: 2px 0; }
 .finding-rec { margin-top: 8px; padding: 8px 10px; border-radius: 8px; background: var(--accent-soft); font-size: 12px; color: var(--text); }
 canvas { display: block; width: 100%; border-radius: 8px; background: var(--bg-elev); border: 1px solid var(--border); }
+.canvas-scroll { max-height: 520px; overflow: auto; border-radius: 8px; }
+.warn-banner { border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; background: var(--amber-soft); border: 1px solid var(--amber); font-size: 13px; }
+.warn-banner ul { margin: 6px 0 0 18px; padding: 0; font-family: var(--mono); font-size: 12px; }
 .toolbar-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .controls-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
 .search-input { padding: 7px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-elev); color: var(--text); font-size: 13px; min-width: 240px; }
@@ -149,6 +152,7 @@ tbody tr:hover { background: var(--bg-hover); }
 
 <main class="container">
   <div id="gateBanner"></div>
+  <div id="warningsBanner"></div>
 
   <section class="section">
     <div class="section-header"><h2 class="section-title">Cluster Balance &amp; Straggler KPIs</h2></div>
@@ -176,7 +180,9 @@ tbody tr:hover { background: var(--bg-hover); }
       </div>
     </div>
     <div class="card">
-      <canvas id="rankBarCanvas" height="220" style="height:220px" aria-label="Per-rank stacked GPU temporal breakdown chart"></canvas>
+      <div class="canvas-scroll">
+        <canvas id="rankBarCanvas" height="220" style="height:220px" aria-label="Per-rank stacked GPU temporal breakdown chart"></canvas>
+      </div>
     </div>
   </section>
 
@@ -190,7 +196,9 @@ tbody tr:hover { background: var(--bg-hover); }
       </div>
     </div>
     <div class="card">
-      <canvas id="heatmapCanvas" height="220" style="height:220px" aria-label="Step by rank straggler compute skew heatmap"></canvas>
+      <div class="canvas-scroll">
+        <canvas id="heatmapCanvas" height="220" style="height:220px" aria-label="Step by rank straggler compute skew heatmap"></canvas>
+      </div>
     </div>
   </section>
 
@@ -240,7 +248,11 @@ tbody tr:hover { background: var(--bg-hover); }
   }
   function csvSafeCell(val) {
     let s = String(val == null ? '' : val);
-    if (s.length > 0 && '=+-\t\r@'.indexOf(s[0]) !== -1) s = "'" + s;
+    const trimmed = s.replace(/^[\s\u0000-\u001f]+/, '');
+    if ((s.length > 0 && '=+-\t\r\n@'.indexOf(s[0]) !== -1) ||
+        (trimmed.length > 0 && '=+-\t\r\n@'.indexOf(trimmed[0]) !== -1)) {
+      s = "'" + s;
+    }
     return '"' + s.replace(/"/g, '""') + '"';
   }
   function showTip(x, y, html) {
@@ -255,21 +267,21 @@ tbody tr:hover { background: var(--bg-hover); }
   }
   function hideTip() { tooltip.style.display = 'none'; }
 
-  // Theme toggle
+  // Theme toggle (apply saved theme without invoking drawAllCanvases before canvas bindings exist)
   const themeBtn = document.getElementById('themeToggle');
-  function setTheme(t) {
+  function applyTheme(t, redraw) {
     document.documentElement.setAttribute('data-theme', t);
     themeBtn.textContent = t === 'dark' ? 'Light Theme' : 'Dark Theme';
     try { localStorage.setItem('kinetodiff-theme', t); } catch (e) {}
-    drawAllCanvases();
+    if (redraw) drawAllCanvases();
   }
   themeBtn.addEventListener('click', () => {
     const cur = document.documentElement.getAttribute('data-theme') || 'dark';
-    setTheme(cur === 'dark' ? 'light' : 'dark');
+    applyTheme(cur === 'dark' ? 'light' : 'dark', true);
   });
   try {
     const saved = localStorage.getItem('kinetodiff-theme');
-    if (saved === 'light' || saved === 'dark') setTheme(saved);
+    if (saved === 'light' || saved === 'dark') applyTheme(saved, false);
   } catch (e) {}
 
   // Header & Footer
@@ -295,18 +307,28 @@ tbody tr:hover { background: var(--bg-hover); }
       '<div class="table-wrap"><table><thead><tr><th>Status</th><th>Rule</th><th class="num">Actual</th><th class="num">Threshold</th><th>Details</th></tr></thead><tbody>' + rows + '</tbody></table></div></div>';
   }
 
+  // Warnings Banner (P2-1)
+  if (CR.warnings && CR.warnings.length) {
+    document.getElementById('warningsBanner').innerHTML =
+      '<div class="warn-banner"><strong>Cluster Analysis Warnings (' + CR.warnings.length + ')</strong><ul>' +
+      CR.warnings.map(w => '<li>' + esc(w) + '</li>').join('') + '</ul></div>';
+  }
+
   // Cluster KPI Cards
   const stragLabel = SA.type === 'persistent_straggler'
     ? 'Rank ' + SA.primary_straggler_rank
     : (SA.type === 'rotating_straggler' ? 'Rotating' : 'Balanced');
   const stragPill = SA.type === 'persistent_straggler' ? 'PERSISTENT' : (SA.type === 'rotating_straggler' ? 'ROTATING' : 'HEALTHY');
   const stragCls = SA.type === 'none' ? 'good' : 'bad';
+  const compSkewVal = IM.compute_min_zero ? 'UNBOUNDED' : ('+' + (IM.compute_skew_pct || 0).toFixed(1) + '%');
+  const compSkewPill = IM.compute_min_zero ? 'MIN=0' : ((IM.compute_max_min_ratio || 1).toFixed(2) + 'x');
+  const compSkewCls = IM.compute_min_zero || IM.compute_skew_pct >= 20 ? 'bad' : (IM.compute_skew_pct >= 8 ? 'warn' : 'good');
 
   const cards = [
     { label: 'World Size', val: CR.world_size + ' Ranks', sub: 'Backend: ' + (CR.backend || 'unknown'), pill: SA.steps_analyzed + ' steps', cls: 'info' },
     { label: 'Straggler Verdict', val: stragLabel, sub: SA.primary_straggler_rank >= 0 ? ('Slowest on ' + SA.slowest_step_share_pct.toFixed(0) + '% of steps') : 'No persistent lag rank', pill: stragPill, cls: stragCls },
     { label: 'Cluster GPU Active', val: (IM.cluster_active_gpu_pct || 0).toFixed(1) + '%', sub: 'Spread: ' + (IM.active_gpu_spread_pp || 0).toFixed(1) + ' pp', pill: IM.cluster_active_gpu_pct >= 80 ? 'HIGH' : 'LOW', cls: IM.cluster_active_gpu_pct >= 80 ? 'good' : 'warn' },
-    { label: 'Compute Skew', val: '+' + (IM.compute_skew_pct || 0).toFixed(1) + '%', sub: 'R' + IM.compute_min_rank + ' ' + fmtMs(IM.compute_min_us) + ' .. R' + IM.compute_max_rank + ' ' + fmtMs(IM.compute_max_us), pill: (IM.compute_max_min_ratio || 1).toFixed(2) + 'x', cls: IM.compute_skew_pct >= 20 ? 'bad' : (IM.compute_skew_pct >= 8 ? 'warn' : 'good') },
+    { label: 'Compute Skew', val: compSkewVal, sub: 'R' + IM.compute_min_rank + ' ' + fmtMs(IM.compute_min_us) + ' .. R' + IM.compute_max_rank + ' ' + fmtMs(IM.compute_max_us), pill: compSkewPill, cls: compSkewCls },
     { label: 'Wasted NCCL Wait', val: fmtMs(IM.total_wasted_barrier_wait_us), sub: 'Comm skew: +' + (IM.comm_skew_pct || 0).toFixed(1) + '%', pill: (IM.cluster_comm_overlap_pct || 0).toFixed(0) + '% ovlp', cls: IM.total_wasted_barrier_wait_us > 5000 ? 'bad' : 'info' },
     { label: 'Peak VRAM Imbalance', val: IM.has_memory ? ('+' + (IM.peak_vram_imbalance_pct || 0).toFixed(1) + '%') : 'N/A', sub: IM.has_memory ? ('R' + IM.peak_vram_max_rank + ' ' + fmtBytes(IM.peak_vram_max_bytes)) : 'No memory samples', pill: IM.has_memory && IM.peak_vram_max_rank === 0 && IM.peak_vram_imbalance_pct >= 10 ? 'RANK-0 OOM' : (IM.has_memory ? (IM.peak_vram_max_min_ratio || 1).toFixed(2) + 'x' : '-'), cls: IM.peak_vram_imbalance_pct >= 20 ? 'bad' : (IM.peak_vram_imbalance_pct >= 10 ? 'warn' : 'good') }
   ];
@@ -345,9 +367,11 @@ tbody tr:hover { background: var(--bg-hover); }
   }
   renderFindings();
 
-  function setupHiDPI(canvas, cssH) {
+  function setupHiDPI(canvas, cssH, minW) {
     const dpr = window.devicePixelRatio || 1;
-    const w = Math.max(300, canvas.clientWidth || 900);
+    const parentW = canvas.parentElement ? canvas.parentElement.clientWidth : 900;
+    const w = Math.max(300, minW || 0, parentW || 900);
+    canvas.style.width = w + 'px';
     canvas.style.height = cssH + 'px';
     canvas.width = Math.floor(w * dpr);
     canvas.height = Math.floor(cssH * dpr);
@@ -356,14 +380,14 @@ tbody tr:hover { background: var(--bg-hover); }
     return { ctx, w, h: cssH };
   }
 
-  // Per-Rank Stacked Breakdown Bar Chart
+  // Per-Rank Stacked Breakdown Bar Chart (unclipped inside .canvas-scroll for 100+ ranks)
   const rankBarCanvas = document.getElementById('rankBarCanvas');
   let rankBarHits = [];
   function drawRankBars() {
     const ranks = CR.ranks || [];
-    const rowH = 30, padT = 22, padB = 22, padL = 88, padR = 76;
-    const dynH = Math.min(680, Math.max(140, padT + padB + ranks.length * rowH));
-    const { ctx, w, h } = setupHiDPI(rankBarCanvas, dynH);
+    const rowH = 28, padT = 22, padB = 22, padL = 88, padR = 76;
+    const dynH = Math.max(140, padT + padB + ranks.length * rowH);
+    const { ctx, w, h } = setupHiDPI(rankBarCanvas, dynH, 0);
     ctx.clearRect(0, 0, w, h);
     rankBarHits = [];
 
@@ -439,10 +463,11 @@ tbody tr:hover { background: var(--bg-hover); }
     if (!matrix.length) return;
     document.getElementById('heatmapSection').style.display = 'block';
     const ranks = CR.ranks || [];
-    const shownRows = matrix.slice(0, 20);
+    const shownRows = matrix.slice(0, 40);
     const cellH = 30, padT = 30, padB = 14, padL = 116, padR = 16;
-    const dynH = Math.min(640, Math.max(120, padT + padB + shownRows.length * cellH));
-    const { ctx, w, h } = setupHiDPI(heatmapCanvas, dynH);
+    const dynH = Math.max(120, padT + padB + shownRows.length * cellH);
+    const minNeededW = padL + padR + ranks.length * 26;
+    const { ctx, w, h } = setupHiDPI(heatmapCanvas, dynH, minNeededW);
     ctx.clearRect(0, 0, w, h);
     heatHits = [];
 
@@ -452,11 +477,13 @@ tbody tr:hover { background: var(--bg-hover); }
     const textCol = isLight ? '#334155' : '#cbd5e1';
     ctx.font = '11px ui-monospace, monospace';
 
-    // Column headers (Rank IDs)
+    // Column headers (Rank IDs), thinned cleanly on dense clusters while always showing primary straggler.
+    const labelEvery = Math.max(1, Math.ceil(34 / Math.max(1, colW)));
     ranks.forEach((r, ci) => {
+      if (ci % labelEvery !== 0 && !r.is_primary_straggler && ci !== ranks.length - 1) return;
       ctx.fillStyle = r.is_primary_straggler ? '#f43f5e' : textCol;
       const lbl = 'R' + r.rank;
-      ctx.fillText(lbl, padL + ci * colW + Math.max(4, colW / 2 - lbl.length * 3.5), 18);
+      ctx.fillText(lbl, padL + ci * colW + Math.max(2, colW / 2 - lbl.length * 3.5), 18);
     });
 
     const rankColIdx = new Map();

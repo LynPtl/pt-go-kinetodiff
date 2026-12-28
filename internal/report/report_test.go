@@ -283,3 +283,121 @@ func TestClusterReportAllFormatsAndSecurity(t *testing.T) {
 		t.Fatalf("cluster HTML embedded JSON failed to parse: %v", err)
 	}
 }
+
+func TestWave4BReportAndFlamegraphExports(t *testing.T) {
+	// P2-3: mdCode("") -> `<unnamed>`, a\|b escapes backslash before pipe so GFM table cell never splits.
+	if got := mdCode(""); got != "`<unnamed>`" {
+		t.Fatalf("P2-3: mdCode(\"\") = %q, want `<unnamed>`", got)
+	}
+	if got := mdCode(`a\|b`); got != "`a\\\\\\|b`" {
+		t.Fatalf("P2-3: mdCode(`a\\|b`) = %q, want `a\\\\\\|b`", got)
+	}
+
+	// P2-1: ClusterReport.Warnings surfaced in text, markdown, and HTML.
+	crWarn := &cluster.ClusterReport{
+		SchemaVersion: cluster.SchemaVersion,
+		ClusterName:   "warn-cluster",
+		WorldSize:     2,
+		Warnings:      []string{"skipped non-trace JSON policy.json"},
+		Ranks: []cluster.RankSummary{
+			{Rank: 0, TraceName: "r0", ActiveGPUPct: 90, ComputeUs: 1000},
+			{Rank: 1, TraceName: "r1", ActiveGPUPct: 90, ComputeUs: 1000},
+		},
+	}
+	var tb, mb, hb bytes.Buffer
+	_ = WriteClusterText(&tb, crWarn)
+	_ = WriteClusterMarkdown(&mb, crWarn)
+	_ = WriteClusterHTML(&hb, crWarn)
+	if !strings.Contains(tb.String(), "skipped non-trace JSON policy.json") {
+		t.Fatalf("P2-1: warning missing from cluster text")
+	}
+	if !strings.Contains(mb.String(), "### Warnings") || !strings.Contains(mb.String(), "skipped non-trace JSON policy.json") {
+		t.Fatalf("P2-1: warning missing from cluster markdown")
+	}
+	if !strings.Contains(hb.String(), "warningsBanner") {
+		t.Fatalf("P2-1: warningsBanner missing from cluster HTML")
+	}
+
+	// P1-7: Verify TDZ fix (no startup setTheme(saved) before canvas declarations) and .canvas-scroll.
+	if strings.Contains(clusterHTMLTemplate, "setTheme(saved)") || strings.Contains(htmlTemplate, "setTheme(saved)") {
+		t.Fatalf("P1-7: found TDZ-triggering setTheme(saved) in HTML asset")
+	}
+	if !strings.Contains(clusterHTMLTemplate, "canvas-scroll") || !strings.Contains(htmlTemplate, "canvas-scroll") {
+		t.Fatalf("P1-7: missing .canvas-scroll wrapper in HTML assets")
+	}
+
+	// B1 + B2: Roofline output in text/markdown + Folded & Speedscope flamegraph export.
+	rep := &analyze.Report{
+		TraceName: "demo.json",
+		Roofline: analyze.RooflineSummary{
+			HasRoofline:       true,
+			GPU:               analyze.GPUSpec{Name: "Tesla T4", ComputeCap: "sm_75", PeakFP16TFLOPS: 65, PeakHBMBandwidthGBs: 300, RidgePointFP16: 216.7},
+			AnalyzedKernels:   1,
+			ComputeBoundCount: 1,
+			WeightedTFLOPS:    25.4,
+			WeightedMFUPct:    39.1,
+			MeanIntensity:     320.0,
+			Points: []analyze.RooflinePoint{
+				{KernelName: "turing_fp16_gemm", OwnerOp: "aten::mm", Precision: "fp16", Calls: 4, TotalUs: 2000, ArithmeticIntensity: 320, AchievedTFLOPS: 25.4, AchievedBandwidthGBs: 79.4, HardwareMFUPct: 39.1, RoofTFLOPS: 65, Bound: "compute_bound"},
+			},
+		},
+		CallTree: &analyze.CallTreeNode{
+			Name: "root", Kind: "root", GPUUs: 1500, TotalCPUUs: 2000, SyncUs: 200,
+			Children: []*analyze.CallTreeNode{
+				{
+					Name: "ProfilerStep#1", Kind: "user_annotation", GPUUs: 1500, TotalCPUUs: 2000, SelfCPUUs: 300, SyncUs: 200,
+					Children: []*analyze.CallTreeNode{
+						{Name: "aten::mm;semi", Kind: "cpu_op", GPUUs: 1200, TotalCPUUs: 1000, SelfCPUUs: 1000, SyncUs: 0},
+						{Name: "aten::item", Kind: "cpu_op", GPUUs: 300, TotalCPUUs: 700, SelfCPUUs: 700, SyncUs: 200},
+					},
+				},
+			},
+		},
+	}
+
+	var rTxt, rMd bytes.Buffer
+	_ = WriteAnalyzeText(&rTxt, rep, 10)
+	_ = WriteAnalyzeMarkdown(&rMd, rep, 10)
+	if !strings.Contains(rTxt.String(), "GPU HARDWARE ROOFLINE") || !strings.Contains(rMd.String(), "GPU Hardware Roofline") {
+		t.Fatalf("B1: Roofline summary missing from text/markdown output")
+	}
+
+	// Folded export (gpu) must sanitize semicolons inside frame names and output valid "<stack> <us>" lines.
+	var foldedBuf bytes.Buffer
+	if err := WriteFoldedStacks(&foldedBuf, rep, "gpu"); err != nil {
+		t.Fatalf("WriteFoldedStacks: %v", err)
+	}
+	folded := foldedBuf.String()
+	if !strings.Contains(folded, "ProfilerStep#1;aten::mm_semi 1200\n") || !strings.Contains(folded, "ProfilerStep#1;aten::item 300\n") {
+		t.Fatalf("unexpected folded GPU output:\n%s", folded)
+	}
+
+	// Speedscope v0.0.1 export (cpu) must validate schema structure.
+	var ssBuf bytes.Buffer
+	if err := WriteSpeedscopeJSON(&ssBuf, rep, "cpu"); err != nil {
+		t.Fatalf("WriteSpeedscopeJSON: %v", err)
+	}
+	var ssDoc struct {
+		Schema   string `json:"$schema"`
+		Version  string `json:"version"`
+		Exporter string `json:"exporter"`
+		Shared   struct {
+			Frames []struct{ Name string } `json:"frames"`
+		} `json:"shared"`
+		Profiles []struct {
+			Type    string    `json:"type"`
+			Unit    string    `json:"unit"`
+			Samples [][]int   `json:"samples"`
+			Weights []float64 `json:"weights"`
+		} `json:"profiles"`
+	}
+	if err := json.Unmarshal(ssBuf.Bytes(), &ssDoc); err != nil {
+		t.Fatalf("invalid Speedscope JSON: %v", err)
+	}
+	if ssDoc.Version != "0.0.1" || len(ssDoc.Profiles) != 1 || ssDoc.Profiles[0].Type != "sampled" || ssDoc.Profiles[0].Unit != "microseconds" {
+		t.Fatalf("unexpected Speedscope header: %+v", ssDoc)
+	}
+	if len(ssDoc.Profiles[0].Samples) != len(ssDoc.Profiles[0].Weights) || len(ssDoc.Profiles[0].Samples) < 2 {
+		t.Fatalf("unexpected Speedscope samples/weights: %+v", ssDoc.Profiles[0])
+	}
+}

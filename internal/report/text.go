@@ -78,6 +78,26 @@ func WriteAnalyzeText(w io.Writer, rep *analyze.Report, topN int) error {
 		}
 	}
 
+	// Hardware Roofline Summary
+	if rep.Roofline.HasRoofline {
+		rl := rep.Roofline
+		fmt.Fprintf(&b, "\n--- GPU HARDWARE ROOFLINE (%s) -----------------------------------\n", rl.GPU.Name)
+		fmt.Fprintf(&b, "  Peak FP16: %.0f TFLOPS | Peak HBM: %.0f GB/s | Ridge: %.1f F/B | Weighted: %.2f TFLOPS (%.1f%% MFU)\n",
+			rl.GPU.PeakFP16TFLOPS, rl.GPU.PeakHBMBandwidthGBs, rl.GPU.RidgePointFP16, rl.WeightedTFLOPS, rl.WeightedMFUPct)
+		fmt.Fprintf(&b, "  Analyzed: %d kernels (%d compute-bound, %d memory-bound) | Mean AI: %.1f FLOPs/Byte\n",
+			rl.AnalyzedKernels, rl.ComputeBoundCount, rl.MemoryBoundCount, rl.MeanIntensity)
+		fmt.Fprintf(&b, "  %-32s %-18s %7s %7s %7s %13s\n", "Kernel", "Op", "TFLOPS", "MFU%", "AI", "Bound")
+		limit := topN
+		if limit > 8 {
+			limit = 8
+		}
+		for i := 0; i < len(rl.Points) && i < limit; i++ {
+			p := rl.Points[i]
+			fmt.Fprintf(&b, "  %-32s %-18s %7.2f %6.1f%% %7.1f %13s\n",
+				trunc(p.KernelName, 32), trunc(p.OwnerOp, 18), p.AchievedTFLOPS, p.HardwareMFUPct, p.ArithmeticIntensity, p.Bound)
+		}
+	}
+
 	// Findings
 	if len(rep.Findings) > 0 {
 		fmt.Fprintf(&b, "\n--- AUTOMATED ROOT-CAUSE FINDINGS ----------------------------------------------\n")
