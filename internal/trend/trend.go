@@ -978,13 +978,27 @@ func diagnoseTrend(tr *TrendReport) []analyze.Finding {
 		if cp.DeltaPctNA || cp.DeltaPct >= 15.0 || cp.VarianceReductionPct >= 85.0 {
 			sev = analyze.SeverityCritical
 		}
-		deltaStr := fmt.Sprintf("+%.2f", cp.Delta)
+		cpMetricName := cp.MetricID
+		cpUnitSuffix := ""
+		if mt, ok := tr.Metrics[cp.MetricID]; ok {
+			if mt.Name != "" {
+				cpMetricName = mt.Name
+			}
+			if mt.Unit != "" {
+				if mt.Unit == "%" {
+					cpUnitSuffix = "%"
+				} else {
+					cpUnitSuffix = " " + mt.Unit
+				}
+			}
+		}
+		deltaStr := fmt.Sprintf("+%.2f%s", cp.Delta, cpUnitSuffix)
 		if !cp.DeltaPctNA {
-			deltaStr = fmt.Sprintf("+%.1f%% (+%.2f)", cp.DeltaPct, cp.Delta)
+			deltaStr = fmt.Sprintf("+%.1f%% (+%.2f%s)", cp.DeltaPct, cp.Delta, cpUnitSuffix)
 		}
 		ev := []string{
-			fmt.Sprintf("Regime shift at run #%d (%s): mean jumped from %.2f -> %.2f (variance reduction %.1f%%, effect size %.1fx)",
-				cp.RunIndex+1, cp.RunLabel, cp.BeforeMean, cp.AfterMean, cp.VarianceReductionPct, cp.EffectSize),
+			fmt.Sprintf("Regime shift at run #%d (%s): mean jumped from %.2f%s -> %.2f%s (variance reduction %.1f%%, effect size %.1fx)",
+				cp.RunIndex+1, cp.RunLabel, cp.BeforeMean, cpUnitSuffix, cp.AfterMean, cpUnitSuffix, cp.VarianceReductionPct, cp.EffectSize),
 		}
 		for i := 0; i < len(cp.TopCulprits) && i < 3; i++ {
 			c := cp.TopCulprits[i]
@@ -997,7 +1011,7 @@ func diagnoseTrend(tr *TrendReport) []analyze.Finding {
 			Category:       "Change-Point Regression",
 			Title:          fmt.Sprintf("Sharp Performance Step-Change Detected at %s", cp.RunLabel),
 			Metric:         fmt.Sprintf("%s @ %s (VR %.0f%%)", deltaStr, cp.RunLabel, cp.VarianceReductionPct),
-			Summary:        fmt.Sprintf("A statistically significant step-function regression in %s occurred starting at run #%d (%s).", cp.MetricID, cp.RunIndex+1, cp.RunLabel),
+			Summary:        fmt.Sprintf("A statistically significant step-function regression in %s occurred starting at run #%d (%s).", cpMetricName, cp.RunIndex+1, cp.RunLabel),
 			Evidence:       ev,
 			Recommendation: fmt.Sprintf("Run `kinetodiff diff` comparing %s against %s to pinpoint exact kernels, CPU ops, or sync calls introduced at this commit.", tr.Runs[max(0, cp.RunIndex-1)].Label, cp.RunLabel),
 		})

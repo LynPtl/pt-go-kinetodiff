@@ -84,8 +84,16 @@ func WriteTrendText(w io.Writer, tr *trend.TrendReport, topN int) error {
 	}
 	if cp := tr.PrimaryChangePoint; cp != nil && cp.Detected {
 		cpPct := fmtDeltaPct(cp.DeltaPct, cp.DeltaPctNA, cp.AfterMean > 0)
-		fmt.Fprintf(&b, "  Change-Point        : RUN #%d (%s) — %.2f -> %.2f (%s, VR %.1f%%)\n",
-			cp.RunIndex+1, cp.RunLabel, cp.BeforeMean, cp.AfterMean, cpPct, cp.VarianceReductionPct)
+		cpUnit := ""
+		if mt, ok := tr.Metrics[cp.MetricID]; ok && mt.Unit != "" {
+			if mt.Unit == "%" {
+				cpUnit = "%"
+			} else {
+				cpUnit = " " + mt.Unit
+			}
+		}
+		fmt.Fprintf(&b, "  Change-Point        : RUN #%d (%s) — %.2f%s -> %.2f%s (%s, VR %.1f%%)\n",
+			cp.RunIndex+1, cp.RunLabel, cp.BeforeMean, cpUnit, cp.AfterMean, cpUnit, cpPct, cp.VarianceReductionPct)
 	} else {
 		fmt.Fprintf(&b, "  Change-Point        : None detected\n")
 	}
@@ -128,17 +136,17 @@ func WriteTrendText(w io.Writer, tr *trend.TrendReport, topN int) error {
 
 	// Run-by-run table
 	fmt.Fprintf(&b, "\n--- RUN-BY-RUN HISTORY ---------------------------------------------------------\n")
-	fmt.Fprintf(&b, "  %-3s %-20s %10s %8s %8s %9s %10s %7s\n",
+	fmt.Fprintf(&b, "  %-3s %-20s %10s %8s %8s %9s %10s %-12s\n",
 		"#", "Label", "Lat(ms)", "Active%", "Idle%", "Sync(ms)", "PeakVRAM", "Source")
 	for _, r := range tr.Runs {
 		mark := ""
 		if tr.PrimaryChangePoint != nil && tr.PrimaryChangePoint.Detected && r.Index == tr.PrimaryChangePoint.RunIndex {
 			mark = "*"
 		}
-		fmt.Fprintf(&b, "  %-3s %-20s %10.2f %7.1f%% %7.1f%% %9.2f %10s %7s\n",
+		fmt.Fprintf(&b, "  %-3s %-20s %10.2f %7.1f%% %7.1f%% %9.2f %10s %-12s\n",
 			fmt.Sprintf("%d%s", r.Index+1, mark), trunc(r.Label, 20),
 			r.PrimaryLatencyUs/1000.0, r.ActiveGPUPct, r.IdlePct, r.SyncStallUs/1000.0,
-			analyze.FormatBytes(r.PeakVRAMBytes), trunc(r.SourceType, 7))
+			analyze.FormatBytes(r.PeakVRAMBytes), trunc(r.SourceType, 12))
 	}
 
 	// Top drifting kernels
@@ -202,8 +210,16 @@ func WriteTrendMarkdown(w io.Writer, tr *trend.TrendReport, topN int) error {
 
 	if cp := tr.PrimaryChangePoint; cp != nil && cp.Detected {
 		cpPct := fmtDeltaPct(cp.DeltaPct, cp.DeltaPctNA, cp.AfterMean > 0)
-		fmt.Fprintf(&b, "\n> **Detected Step Change-Point:** Run #%d (%s) — mean shifted `%.2f -> %.2f` (`%s`, variance reduction `%.1f%%`)\n",
-			cp.RunIndex+1, mdCode(cp.RunLabel), cp.BeforeMean, cp.AfterMean, cpPct, cp.VarianceReductionPct)
+		cpUnit := ""
+		if mt, ok := tr.Metrics[cp.MetricID]; ok && mt.Unit != "" {
+			if mt.Unit == "%" {
+				cpUnit = "%"
+			} else {
+				cpUnit = " " + mt.Unit
+			}
+		}
+		fmt.Fprintf(&b, "\n> **Detected Step Change-Point:** Run #%d (%s) — mean shifted `%.2f%s -> %.2f%s` (`%s`, variance reduction `%.1f%%`)\n",
+			cp.RunIndex+1, mdCode(cp.RunLabel), cp.BeforeMean, cpUnit, cp.AfterMean, cpUnit, cpPct, cp.VarianceReductionPct)
 	}
 
 	if tr.Gate != nil && tr.Gate.Evaluated {

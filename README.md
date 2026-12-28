@@ -1,6 +1,6 @@
 # kinetodiff
 
-**Zero-dependency, high-speed Go streaming analyzer, GPU hardware roofline engine, semantic Before/After `TraceDiff`, multi-rank distributed DDP/FSDP straggler analyzer (`kinetodiff cluster`), flamegraph exporter (`kinetodiff export`), CI performance regression gate, and air-gapped interactive HTML report generator for PyTorch Kineto / Chrome traces (`*.json`, `*.json.gz`).**
+**Zero-dependency, high-speed Go streaming analyzer, GPU hardware roofline engine, semantic Before/After `TraceDiff`, multi-rank distributed DDP/FSDP straggler analyzer (`kinetodiff cluster`), longitudinal CI trend & change-point detector (`kinetodiff trend`), flamegraph exporter (`kinetodiff export`), CI performance regression gate, and air-gapped interactive HTML report generator for PyTorch Kineto / Chrome traces (`*.json`, `*.json.gz`).**
 
 Validated head-to-head against **Meta Holistic Trace Analysis (HTA)** on real **NVIDIA Tesla T4 PyTorch 2.14.1+cu130** traces (including real **`torch.compile` Inductor/Triton** and **`torch.cuda.CUDAGraph`** captures) — delivering **23x–69x faster execution**, **17x–61x lower Peak RSS**, **477 MB/s streaming JSON parse throughput**, deterministic CI regression gating, and single-file interactive visualizations.
 
@@ -16,6 +16,9 @@ Validated head-to-head against **Meta Holistic Trace Analysis (HTA)** on real **
 
 ### 3. Multi-Rank Distributed Straggler & NCCL Barrier Skew Dashboard (`kinetodiff cluster`)
 ![4-Rank Distributed Cluster Straggler Heatmap](docs/assets/cluster-heatmap.png)
+
+### 4. Longitudinal CI Performance Trend & Change-Point Dashboard (`kinetodiff trend`)
+![Longitudinal CI Performance Creep & Step Change-Point Dashboard](docs/assets/trend-creep.png)
 
 ---
 
@@ -74,6 +77,10 @@ All 6 real PyTorch 2.14.1+cu130 Tesla T4 fixtures are committed in `testdata/rea
   - Concurrently ingests a directory, glob, or list of per-rank traces (`rank_0..rank_N.pt.trace.json.gz`), resolving Rank IDs from `distributedInfo.rank` with filename regex & sorted index fallbacks.
   - Classifies **`PERSISTENT_STRAGGLER`** (hardware/thermal throttling or static shard lag, confirmed via inverse NCCL barrier wait signature) vs **`ROTATING_STRAGGLER`** (dynamic sequence length / batch imbalance across steps).
   - Computes cross-rank compute skew, per-collective NCCL barrier skew & wasted peer GPU-time (`sum(dur_r - min_dur)`), Rank-0 peak VRAM OOM hotspots, and supports distributed CI gates (`--max-compute-skew-pct`, `--max-comm-skew-pct`, `--max-mem-imbalance-pct`, `--min-cluster-active-pct`) plus an interactive **Cluster HTML Dashboard** (Per-Rank stacked breakdown chart + Step × Rank straggler heatmap).
+- **Longitudinal CI Performance Trend & Change-Point Engine (`internal/trend`, `kinetodiff trend`)**
+  - Catches cumulative "death-by-a-thousand-cuts" performance regressions across N commits/runs where individual PR diffs stay under single-PR thresholds.
+  - Auto-detects both compact `kinetodiff analyze --format json` snapshots (instant load without trace re-parsing) and raw `.json`/`.json.gz` Kineto traces concurrently, dropping raw traces immediately after analysis to keep memory minimal even across 100+ runs.
+  - Computes cumulative drift, OLS linear regression slope & $R^2$ goodness-of-fit, exact two-segment variance-reduction **step change-point detection** with culprit kernel attribution, per-kernel longitudinal drift tracking, longitudinal CI gates (`--max-cumulative-regression-pct`, `--max-slope-pct-per-run`, `--max-bubble-drift-pct`, `--max-vram-drift-pct`), and an air-gapped interactive **HTML Trend Dashboard** with OLS trendlines and change-point markers.
 - **Single-Pass Multi-Format Outputs & Air-Gapped Interactive HTML (`internal/report`)**
   - `text` (aligned terminal tables & progress bars), `json` (versioned schema `1.0`), `markdown` (GitHub PR Comment safe with dynamic code fences & HTML escaping), and single-file `html` (zero external CDNs, dark/light theme, CI gate banner, KPI cards, HTA stacked bars, root-cause findings, interactive Canvas Timeline & GPU Bubble Minimap with zoom/pan/bubble jump, Per-Step Jitter Chart, Memory Timeline with hover tooltips, keyboard-accessible searchable/sortable tables with safe CSV export, and interactive Flamegraph / Differential Call-Tree).
   - Emit multiple report formats in a **single parse pass** via `--out-md`, `--out-html`, `--out-json`, and `--out-text`, plus stdin (`-`) streaming and `--max-trace-bytes` DoS safety cap.
@@ -90,9 +97,11 @@ flowchart LR
     D --> E["internal/analyze<br/>Exact Sweep-Line Union +<br/>Idle Taxonomy + ProfilerSteps"]
     E --> F["internal/diff<br/>Semantic Before/After Diff +<br/>Differential Call-Tree"]
     E --> I["internal/cluster<br/>Multi-Rank Straggler +<br/>NCCL Barrier Skew"]
+    E --> J["internal/trend<br/>Longitudinal OLS Creep +<br/>Change-Point Engine"]
     F --> G["internal/gate<br/>CI Regression Policy Engine"]
     E --> H["internal/report<br/>text | json | markdown | html"]
     I --> H
+    J --> H
     G --> H
 ```
 
@@ -193,7 +202,36 @@ kinetodiff cluster ./demo-cluster \
   [CRITICAL] Rank 0 Peak VRAM Hotspot (Classic Rank-0 OOM Risk) (+41.7% VRAM spread, 2.50 GiB on Rank 0)
 ```
 
-### 4. Export Flamegraphs (`kinetodiff export`)
+### 4. Longitudinal CI Performance Trend & Change-Point Detection (`kinetodiff trend`)
+
+```bash
+# Generate an 8-commit synthetic demo with +1.8%/run creep + sharp .item() sync change-point at run #6
+kinetodiff gen-demo --out-dir ./demo-trend --scenario trend-creep --runs 8
+
+# Analyze chronological traces (or compact analyze --format json snapshots) and enforce longitudinal CI budgets
+kinetodiff trend ./demo-trend \
+  --max-cumulative-regression-pct 15.0 \
+  --max-slope-pct-per-run 2.0 \
+  --max-bubble-drift-pct 3.0 \
+  --max-vram-drift-pct 10.0 \
+  --out-html trend_dashboard.html \
+  --out-md trend_summary.md \
+  --out-json trend_report.json
+```
+
+```text
+  Primary (Mean St...): 7.48 -> 11.45 ms (+3.97 ms / +53.1%) | Slope: +9.02%/run (R^2=0.80)
+  GPU Idle / Bubble   : 0.8% -> 15.6% (+14.8 pp) | Slope: +2.67 pp/run (R^2=0.71)
+  Peak Allocated VRAM : 2192.0 -> 2622.1 MiB (+430.1 MiB / +19.6%) | R^2=1.00
+  Change-Point        : RUN #6 (run_06_c6f2b5) — 7.74 ms -> 11.31 ms (+46.0%, VR 99.1%)
+
+  [CRITICAL] Sharp Performance Step-Change Detected at run_06_c6f2b5 (+46.0% (+3.56 ms) @ run_06_c6f2b5 (VR 99%))
+  [CRITICAL] Systematic Performance Creep Detected Across Runs (+53.1% cumulative (+9.02%/run, R^2=0.80))
+  [CRITICAL] Growing GPU Idle Bubbles or Host-Device Sync Stalls (Idle +14.8 pp, Sync +5.10 ms)
+  [WARN] Sustained Peak Allocated VRAM Growth Across Runs (+430.1 MiB (+19.6%, R^2=1.00))
+```
+
+### 5. Export Flamegraphs (`kinetodiff export`)
 
 ```bash
 # Export Brendan Gregg folded stacks (compatible with flamegraph.pl / inferno)
@@ -203,7 +241,7 @@ kinetodiff export testdata/real/real_baseline.pt.trace.json.gz --format folded -
 kinetodiff export testdata/real/real_baseline.pt.trace.json.gz --format speedscope --metric cpu --out trace.speedscope.json
 ```
 
-### 5. GitHub Actions CI Regression Gate
+### 6. GitHub Actions CI Regression Gate
 
 See ready-to-use templates in [`examples/policy.json`](examples/policy.json) and [`examples/github-actions-kinetodiff.yml`](examples/github-actions-kinetodiff.yml). Single-pass multi-output (`--out-md` + `--out-html`) parses both traces once in parallel, always uploads the interactive HTML report even when the gate fails, and captures the exit code safely under `bash -eo pipefail`:
 
@@ -281,6 +319,7 @@ go test -race -count=1 ./...    # verified passing on Linux amd64 & CI
 go test -fuzz=FuzzParseTrace -fuzztime=10s ./internal/parser
 go test -fuzz=FuzzSweepLine -fuzztime=10s ./internal/analyze
 go test -fuzz=FuzzCluster -fuzztime=10s ./internal/cluster
+go test -fuzz=FuzzTrend -fuzztime=10s ./internal/trend
 ```
 
 ---
