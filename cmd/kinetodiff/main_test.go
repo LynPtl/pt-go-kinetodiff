@@ -311,3 +311,79 @@ func TestCLIOutputCollisionValidationAndExportCommand(t *testing.T) {
 		t.Fatalf("invalid speedscope output file: err=%v content=%s", err, string(ssBytes))
 	}
 }
+
+func TestCLITrendCreepEndToEndGateAndCollisions(t *testing.T) {
+	dir := t.TempDir()
+	trendDir := filepath.Join(dir, "runs")
+
+	// 1. Generate 8-run trend-creep demo traces.
+	var out, errBuf bytes.Buffer
+	code := run([]string{"gen-demo", "--out-dir", trendDir, "--scenario", "trend-creep", "--runs", "8"}, &out, &errBuf)
+	if code != exitOK {
+		t.Fatalf("gen-demo trend-creep failed (code=%d): %s", code, errBuf.String())
+	}
+
+	// 2. Verify trend --help contains no NaN defaults.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"trend", "--help"}, &out, &errBuf); code != exitOK || strings.Contains(errBuf.String(), "NaN") {
+		t.Fatalf("trend --help unexpected: code=%d stderr=%s", code, errBuf.String())
+	}
+
+	// 3. Run trend with strict gate -> must return exitGateFail (1) AND emit all 4 outputs in one pass!
+	tHTML := filepath.Join(dir, "trend.html")
+	tMD := filepath.Join(dir, "trend.md")
+	tJSON := filepath.Join(dir, "trend.json")
+	tTxt := filepath.Join(dir, "trend.txt")
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{
+		"trend", trendDir,
+		"--max-cumulative-regression-pct", "15.0",
+		"--max-slope-pct-per-run", "2.0",
+		"--max-bubble-drift-pct", "3.0",
+		"--max-vram-drift-pct", "10.0",
+		"--out-html", tHTML,
+		"--out-md", tMD,
+		"--out-json", tJSON,
+		"--out-text", tTxt,
+	}, &out, &errBuf)
+	if code != exitGateFail {
+		t.Fatalf("expected exitGateFail (1) on trend-creep, got %d (stderr=%s)", code, errBuf.String())
+	}
+	for _, p := range []string{tHTML, tMD, tJSON, tTxt} {
+		data, err := os.ReadFile(p)
+		if err != nil || len(data) == 0 {
+			t.Fatalf("expected non-empty trend report %s: err=%v", p, err)
+		}
+	}
+	txtData, _ := os.ReadFile(tTxt)
+	if !strings.Contains(string(txtData), "run_06_c6f2b5") || !strings.Contains(string(txtData), "TREND CI GATE: [FAIL]") {
+		t.Fatalf("expected change-point run_06_c6f2b5 and gate FAIL in trend text:\n%s", string(txtData))
+	}
+
+	// 4. Relaxed gate passes cleanly with exitOK (0).
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{
+		"trend", trendDir,
+		"--max-cumulative-regression-pct", "200.0",
+		"--max-slope-pct-per-run", "50.0",
+		"--max-bubble-drift-pct", "80.0",
+		"--max-vram-drift-pct", "100.0",
+	}, &out, &errBuf)
+	if code != exitOK {
+		t.Fatalf("expected exitOK (0) under relaxed trend gate, got %d (stderr=%s)", code, errBuf.String())
+	}
+
+	// 5. Invalid NaN gate flag & colliding output paths -> exitErr (2).
+	errBuf.Reset()
+	if code := run([]string{"trend", trendDir, "--max-cumulative-regression-pct", "NaN"}, &out, &errBuf); code != exitErr {
+		t.Fatalf("expected exitErr (2) for NaN trend gate flag, got %d", code)
+	}
+	errBuf.Reset()
+	dup := filepath.Join(dir, "dup.html")
+	if code := run([]string{"trend", trendDir, "--out", dup, "--out-html", filepath.Join(dir, ".", "dup.html")}, &out, &errBuf); code != exitErr {
+		t.Fatalf("expected exitErr (2) for colliding trend output paths, got %d", code)
+	}
+}

@@ -1,0 +1,751 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>__TITLE__</title>
+<style>
+:root {
+  --bg: #0b101b;
+  --bg-elev: #111827;
+  --bg-card: #151e30;
+  --bg-hover: #1c2840;
+  --border: #25324a;
+  --text: #e6edf7;
+  --text-muted: #93a4bd;
+  --accent: #38bdf8;
+  --accent-soft: rgba(56, 189, 248, 0.14);
+  --green: #10b981;
+  --green-soft: rgba(16, 185, 129, 0.16);
+  --red: #f43f5e;
+  --red-soft: rgba(244, 63, 94, 0.16);
+  --amber: #f59e0b;
+  --amber-soft: rgba(245, 158, 11, 0.16);
+  --violet: #a78bfa;
+  --shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+[data-theme="light"] {
+  --bg: #f3f6fb;
+  --bg-elev: #ffffff;
+  --bg-card: #ffffff;
+  --bg-hover: #f1f5f9;
+  --border: #dce4f0;
+  --text: #0f172a;
+  --text-muted: #516178;
+  --accent: #0284c7;
+  --accent-soft: rgba(2, 132, 199, 0.12);
+  --green: #059669;
+  --green-soft: rgba(5, 150, 105, 0.13);
+  --red: #e11d48;
+  --red-soft: rgba(225, 29, 72, 0.12);
+  --amber: #d97706;
+  --amber-soft: rgba(217, 119, 6, 0.14);
+  --violet: #7c3aed;
+  --shadow: 0 4px 16px rgba(15, 23, 42, 0.08);
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 14px; line-height: 1.5; }
+.topbar {
+  position: sticky; top: 0; z-index: 30;
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 12px 24px; background: var(--bg-elev); border-bottom: 1px solid var(--border); backdrop-filter: blur(8px);
+}
+.brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.logo {
+  font-weight: 800; letter-spacing: -0.02em; font-size: 17px;
+  background: linear-gradient(135deg, #38bdf8, #10b981);
+  -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+}
+.mode-pill {
+  padding: 2px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
+  background: rgba(16, 185, 129, 0.16); color: var(--green); text-transform: uppercase; letter-spacing: 0.04em;
+}
+.trace-meta { font-family: var(--mono); font-size: 12px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 560px; }
+.top-actions { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.btn {
+  display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; border-radius: 8px;
+  border: 1px solid var(--border); background: var(--bg-card); color: var(--text);
+  font-size: 12px; font-weight: 600; cursor: pointer; transition: background 0.15s, border-color 0.15s;
+}
+.btn:hover { background: var(--bg-hover); border-color: var(--accent); }
+.btn.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+.container { max-width: 1440px; margin: 0 auto; padding: 20px 24px 64px; }
+.section { margin-top: 22px; }
+.section-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+.section-title { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; margin: 0; }
+.card { background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; box-shadow: var(--shadow); }
+.gate-banner { display: flex; flex-direction: column; gap: 12px; border-radius: 12px; padding: 16px 20px; margin-bottom: 18px; border: 1px solid var(--border); }
+.gate-banner.pass { background: var(--green-soft); border-color: var(--green); }
+.gate-banner.fail { background: var(--red-soft); border-color: var(--red); }
+.gate-title { font-weight: 800; font-size: 15px; }
+.warn-banner { border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; background: var(--amber-soft); border: 1px solid var(--amber); font-size: 13px; }
+.warn-banner ul { margin: 6px 0 0 18px; padding: 0; font-family: var(--mono); font-size: 12px; }
+.kpi-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(215px, 1fr)); gap: 12px; }
+.kpi-card { background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; display: flex; flex-direction: column; gap: 6px; }
+.kpi-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); }
+.kpi-value-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.kpi-value { font-size: 22px; font-weight: 800; letter-spacing: -0.02em; font-family: var(--mono); }
+.kpi-sub { font-size: 12px; color: var(--text-muted); font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pill { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; font-family: var(--mono); white-space: nowrap; }
+.pill.good { background: var(--green-soft); color: var(--green); }
+.pill.bad { background: var(--red-soft); color: var(--red); }
+.pill.warn { background: var(--amber-soft); color: var(--amber); }
+.pill.neutral { background: rgba(148, 163, 184, 0.16); color: var(--text-muted); }
+.pill.info { background: var(--accent-soft); color: var(--accent); }
+.legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--text-muted); }
+.legend-item { display: inline-flex; align-items: center; gap: 6px; }
+.swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.charts-grid { display: grid; grid-template-columns: 1fr; gap: 16px; }
+@media (min-width: 1080px) { .charts-grid.two-col { grid-template-columns: 1.3fr 1fr; } }
+.findings-list { display: flex; flex-direction: column; gap: 10px; }
+.finding { border-radius: 10px; padding: 14px 16px; background: var(--bg-elev); border: 1px solid var(--border); border-left: 4px solid var(--accent); }
+.finding.CRITICAL { border-left-color: var(--red); }
+.finding.WARN { border-left-color: var(--amber); }
+.finding.INFO { border-left-color: var(--accent); }
+.finding-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.finding-title { font-weight: 700; font-size: 14px; }
+.finding-body { margin: 6px 0 0; color: var(--text-muted); font-size: 13px; }
+.finding-ev { margin: 8px 0 0 18px; padding: 0; font-family: var(--mono); font-size: 12px; color: var(--text); }
+.finding-ev li { margin: 2px 0; }
+.finding-rec { margin-top: 8px; padding: 8px 10px; border-radius: 8px; background: var(--accent-soft); font-size: 12px; color: var(--text); }
+canvas { display: block; width: 100%; border-radius: 8px; background: var(--bg-elev); border: 1px solid var(--border); }
+.toolbar-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.controls-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+.search-input { padding: 7px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg-elev); color: var(--text); font-size: 13px; min-width: 240px; }
+.search-input:focus { outline: none; border-color: var(--accent); }
+.table-wrap { overflow-x: auto; border-radius: 10px; border: 1px solid var(--border); }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th, td { padding: 9px 12px; text-align: left; border-bottom: 1px solid var(--border); }
+th { background: var(--bg-elev); color: var(--text-muted); font-weight: 700; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; cursor: pointer; user-select: none; white-space: nowrap; }
+th:hover { color: var(--text); }
+th.num, td.num { text-align: right; font-family: var(--mono); white-space: nowrap; }
+tbody tr:hover { background: var(--bg-hover); }
+.name-cell { font-family: var(--mono); max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.spark-wrap { display: inline-flex; align-items: flex-end; gap: 2px; height: 18px; vertical-align: middle; }
+.spark-bar { width: 5px; border-radius: 1px; background: var(--accent); min-height: 2px; }
+.tooltip {
+  position: fixed; pointer-events: none; z-index: 99; display: none; max-width: 420px;
+  padding: 10px 12px; border-radius: 8px; background: rgba(11, 16, 27, 0.96); color: #f8fafc;
+  border: 1px solid #334155; font-size: 12px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+}
+.tooltip .tt-title { font-weight: 700; font-family: var(--mono); word-break: break-all; margin-bottom: 4px; }
+.tooltip .tt-row { color: #cbd5e1; font-family: var(--mono); font-size: 11.5px; }
+.empty-note { color: var(--text-muted); font-size: 13px; padding: 16px; text-align: center; }
+.footer { margin-top: 32px; text-align: center; color: var(--text-muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">kinetodiff</span>
+    <span class="mode-pill">Trend</span>
+    <span id="traceMeta" class="trace-meta"></span>
+  </div>
+  <div class="top-actions">
+    <span id="headerGateBadge"></span>
+    <button id="themeToggle" class="btn" type="button">Light Theme</button>
+  </div>
+</header>
+
+<main class="container">
+  <div id="gateBanner"></div>
+  <div id="warningsBanner"></div>
+
+  <section class="section">
+    <div class="section-header"><h2 class="section-title">Longitudinal CI Trend &amp; Change-Point KPIs</h2></div>
+    <div id="kpiGrid" class="kpi-grid"></div>
+  </section>
+
+  <section class="section">
+    <div class="charts-grid two-col">
+      <div class="card">
+        <div class="section-header" style="margin-bottom:8px">
+          <h2 class="section-title" id="primaryChartTitle">Latency &amp; Active GPU % Trend</h2>
+          <div class="legend">
+            <span class="legend-item"><span class="swatch" style="background:#38bdf8"></span>Latency (ms)</span>
+            <span class="legend-item"><span class="swatch" style="background:#f59e0b"></span>OLS Trendline</span>
+            <span class="legend-item"><span class="swatch" style="background:#10b981"></span>Active GPU %</span>
+            <span class="legend-item"><span class="swatch" style="background:#f43f5e"></span>Change-Point</span>
+          </div>
+        </div>
+        <canvas id="primaryCanvas" height="270" style="height:270px" aria-label="Longitudinal latency and active GPU trendline chart"></canvas>
+      </div>
+      <div class="card">
+        <div class="section-header" style="margin-bottom:8px">
+          <h2 class="section-title">GPU Idle / Bubble % &amp; Peak VRAM</h2>
+          <div class="legend">
+            <span class="legend-item"><span class="swatch" style="background:#f43f5e"></span>Idle / Bubble %</span>
+            <span class="legend-item"><span class="swatch" style="background:#a78bfa"></span>Peak VRAM (MiB)</span>
+          </div>
+        </div>
+        <canvas id="secondaryCanvas" height="270" style="height:270px" aria-label="Longitudinal GPU idle and peak VRAM trendline chart"></canvas>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-header">
+      <h2 class="section-title">Automated Longitudinal Findings</h2>
+      <div id="findingFilters" class="toolbar-group"></div>
+    </div>
+    <div id="findingsList" class="findings-list"></div>
+  </section>
+
+  <section class="section">
+    <div class="section-header">
+      <h2 class="section-title">Run-by-Run History &amp; Top Drifting Kernels</h2>
+      <div class="toolbar-group" id="tableTabs"></div>
+    </div>
+    <div class="card">
+      <div class="controls-row">
+        <input id="tableSearch" class="search-input" type="text" placeholder="Filter runs or kernel names..." aria-label="Filter runs or drifting kernels">
+        <button id="exportCsvBtn" class="btn" type="button">Export CSV</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead id="tableHead"></thead>
+          <tbody id="tableBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <footer class="footer" id="footerMeta"></footer>
+</main>
+
+<div id="tooltip" class="tooltip"></div>
+<script id="kinetodiff-data" type="application/json">__DATA_JSON__</script>
+<script>
+(function() {
+  const DATA = JSON.parse(document.getElementById('kinetodiff-data').textContent);
+  const TR = DATA.trend;
+  const RUNS = TR.runs || [];
+  const METRICS = TR.metrics || {};
+  const PRIM = METRICS.primary_latency || {};
+  const IDLE = METRICS.idle_pct || {};
+  const VRAM = METRICS.peak_vram_mib || null;
+  const CP = TR.primary_change_point || null;
+  const tooltip = document.getElementById('tooltip');
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+  function fmtDeltaPct(v, na, pos) {
+    if (na) return pos ? 'new' : 'N/A';
+    return (v >= 0 ? '+' : '') + Number(v || 0).toFixed(1) + '%';
+  }
+  function fmtBytes(b) {
+    if (!b) return '0 B';
+    const g = 1073741824, m = 1048576, k = 1024;
+    if (Math.abs(b) >= g) return (b / g).toFixed(2) + ' GiB';
+    if (Math.abs(b) >= m) return (b / m).toFixed(1) + ' MiB';
+    if (Math.abs(b) >= k) return (b / k).toFixed(1) + ' KiB';
+    return b + ' B';
+  }
+  function csvSafeCell(val) {
+    let s = String(val == null ? '' : val);
+    const trimmed = s.replace(/^[\s\u0000-\u001f]+/, '');
+    if ((s.length > 0 && '=+-\t\r\n@'.indexOf(s[0]) !== -1) ||
+        (trimmed.length > 0 && '=+-\t\r\n@'.indexOf(trimmed[0]) !== -1)) {
+      s = "'" + s;
+    }
+    return '"' + s.replace(/"/g, '""') + '"';
+  }
+  function showTip(x, y, html) {
+    tooltip.innerHTML = html;
+    tooltip.style.display = 'block';
+    const rect = tooltip.getBoundingClientRect();
+    let left = x + 14, top = y + 14;
+    if (left + rect.width > window.innerWidth - 12) left = x - rect.width - 14;
+    if (top + rect.height > window.innerHeight - 12) top = y - rect.height - 14;
+    tooltip.style.left = Math.max(8, left) + 'px';
+    tooltip.style.top = Math.max(8, top) + 'px';
+  }
+  function hideTip() { tooltip.style.display = 'none'; }
+
+  // Safe theme toggle (applyTheme(saved, false) at startup prevents TDZ ReferenceError)
+  const themeBtn = document.getElementById('themeToggle');
+  function applyTheme(t, redraw) {
+    document.documentElement.setAttribute('data-theme', t);
+    themeBtn.textContent = t === 'dark' ? 'Light Theme' : 'Dark Theme';
+    try { localStorage.setItem('kinetodiff-theme', t); } catch (e) {}
+    if (redraw) drawAllCanvases();
+  }
+  themeBtn.addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+    applyTheme(cur === 'dark' ? 'light' : 'dark', true);
+  });
+  try {
+    const saved = localStorage.getItem('kinetodiff-theme');
+    if (saved === 'light' || saved === 'dark') applyTheme(saved, false);
+  } catch (e) {}
+
+  // Header & Footer
+  document.getElementById('traceMeta').textContent =
+    TR.series_name + ' • ' + TR.run_count + ' runs' + (RUNS.length ? (' (' + RUNS[0].label + ' -> ' + RUNS[RUNS.length-1].label + ')') : '');
+  document.getElementById('primaryChartTitle').textContent = (TR.primary_metric_name || 'Latency') + ' & Active GPU % Trend';
+  document.getElementById('footerMeta').textContent =
+    'Generated offline by kinetodiff ' + (DATA.version || '') + ' • Longitudinal CI Trend & Change-Point Engine';
+
+  // Gate Banner
+  if (TR.gate && TR.gate.evaluated) {
+    const g = TR.gate;
+    document.getElementById('headerGateBadge').innerHTML =
+      '<span class="pill ' + (g.passed ? 'good' : 'bad') + '">' + (g.passed ? 'TREND GATE PASS' : 'TREND GATE FAIL') + '</span>';
+    const rows = (g.rules || []).map(r =>
+      '<tr><td><span class="pill ' + (r.passed ? 'good' : 'bad') + '">' + (r.passed ? 'PASS' : 'FAIL') + '</span></td>' +
+      '<td class="name-cell">' + esc(r.rule) + '</td><td class="num">' + esc(r.actual) + '</td>' +
+      '<td class="num">' + esc(r.threshold) + '</td><td>' + esc(r.message) + '</td></tr>'
+    ).join('');
+    document.getElementById('gateBanner').innerHTML =
+      '<div class="gate-banner ' + (g.passed ? 'pass' : 'fail') + '">' +
+      '<div class="gate-title">Longitudinal Trend CI Gate: ' + (g.passed ? 'PASSED' : 'FAILED') +
+      ' (' + g.passed_count + ' passed, ' + g.failed_count + ' failed)</div>' +
+      '<div class="table-wrap"><table><thead><tr><th>Status</th><th>Rule</th><th class="num">Actual</th><th class="num">Threshold</th><th>Details</th></tr></thead><tbody>' + rows + '</tbody></table></div></div>';
+  }
+
+  // Warnings
+  if (TR.warnings && TR.warnings.length) {
+    document.getElementById('warningsBanner').innerHTML =
+      '<div class="warn-banner"><strong>Trend Analysis Warnings (' + TR.warnings.length + ')</strong><ul>' +
+      TR.warnings.map(w => '<li>' + esc(w) + '</li>').join('') + '</ul></div>';
+  }
+
+  // KPI Cards
+  const topKernel = (TR.kernels && TR.kernels.length) ? TR.kernels[0] : null;
+  const primCls = PRIM.direction === 'regressing' ? 'bad' : (PRIM.direction === 'improving' ? 'good' : 'neutral');
+  const cards = [
+    { label: 'Runs Analyzed', val: String(TR.run_count), sub: RUNS.length ? (RUNS[0].label + ' .. ' + RUNS[RUNS.length-1].label) : '-', pill: TR.primary_metric_id || 'latency', cls: 'info' },
+    { label: 'Cumulative Drift', val: fmtDeltaPct(PRIM.cumulative_pct, PRIM.cumulative_pct_na, PRIM.latest > 0), sub: (PRIM.first||0).toFixed(2) + ' -> ' + (PRIM.latest||0).toFixed(2) + ' ' + (PRIM.unit||'ms'), pill: (PRIM.direction||'stable').toUpperCase(), cls: primCls },
+    { label: 'OLS Slope & Fit', val: (PRIM.slope_pct_per_run >= 0 ? '+' : '') + (PRIM.slope_pct_per_run||0).toFixed(2) + '%/run', sub: (PRIM.slope_per_run >= 0 ? '+' : '') + (PRIM.slope_per_run||0).toFixed(2) + ' ' + (PRIM.unit||'ms') + '/run', pill: 'R²=' + (PRIM.r2||0).toFixed(2), cls: (PRIM.r2 >= 0.65 && PRIM.slope_pct_per_run > 1.0) ? 'bad' : 'info' },
+    { label: 'Detected Change-Point', val: (CP && CP.detected) ? CP.run_label : 'None', sub: (CP && CP.detected) ? ('Run #' + (CP.run_index+1) + ' • VR ' + CP.variance_reduction_pct.toFixed(0) + '%') : 'No sharp regime shift', pill: (CP && CP.detected) ? fmtDeltaPct(CP.delta_pct, CP.delta_pct_na, CP.after_mean > 0) : 'SMOOTH', cls: (CP && CP.detected && CP.delta > 0) ? 'bad' : 'good' },
+    { label: 'Peak VRAM Drift', val: VRAM ? fmtDeltaPct(VRAM.cumulative_pct, VRAM.cumulative_pct_na, VRAM.latest > 0) : 'N/A', sub: VRAM ? (VRAM.first.toFixed(0) + ' -> ' + VRAM.latest.toFixed(0) + ' MiB') : 'No memory samples', pill: VRAM ? ('R²=' + VRAM.r2.toFixed(2)) : '-', cls: VRAM && VRAM.cumulative_pct >= 10 ? 'warn' : 'good' },
+    { label: 'Top Drifting Kernel', val: topKernel ? ((topKernel.delta_us >= 0 ? '+' : '') + (topKernel.delta_us/1000).toFixed(2) + ' ms') : 'N/A', sub: topKernel ? topKernel.name : 'No kernel drift', pill: topKernel ? topKernel.status.toUpperCase() : '-', cls: topKernel && topKernel.delta_us > 200 ? 'bad' : 'neutral' }
+  ];
+  document.getElementById('kpiGrid').innerHTML = cards.map(c =>
+    '<div class="kpi-card"><div class="kpi-label">' + esc(c.label) + '</div>' +
+    '<div class="kpi-value-row"><div class="kpi-value">' + esc(c.val) + '</div><span class="pill ' + c.cls + '">' + esc(c.pill) + '</span></div>' +
+    '<div class="kpi-sub" title="' + esc(c.sub) + '">' + esc(c.sub) + '</div></div>'
+  ).join('');
+
+  // Findings
+  let findingFilter = 'ALL';
+  function renderFindings() {
+    const fEl = document.getElementById('findingFilters');
+    const sevs = ['ALL', 'CRITICAL', 'WARN', 'INFO'];
+    fEl.innerHTML = sevs.map(s =>
+      '<button class="btn ' + (findingFilter === s ? 'active' : '') + '" data-sev="' + s + '" type="button">' + s + '</button>'
+    ).join('');
+    fEl.querySelectorAll('button').forEach(b => b.addEventListener('click', () => { findingFilter = b.dataset.sev; renderFindings(); }));
+
+    const items = (TR.findings || []).filter(f => findingFilter === 'ALL' || f.severity === findingFilter);
+    const list = document.getElementById('findingsList');
+    if (!items.length) {
+      list.innerHTML = '<div class="card empty-note">No findings match the selected severity filter.</div>';
+      return;
+    }
+    list.innerHTML = items.map(f => {
+      const pCls = f.severity === 'CRITICAL' ? 'bad' : (f.severity === 'WARN' ? 'warn' : 'info');
+      const evHtml = (f.evidence && f.evidence.length)
+        ? '<ul class="finding-ev">' + f.evidence.map(e => '<li>' + esc(e) + '</li>').join('') + '</ul>' : '';
+      return '<div class="finding ' + esc(f.severity) + '">' +
+        '<div class="finding-head"><div class="finding-title"><span class="pill ' + pCls + '" style="margin-right:8px">' + esc(f.severity) + '</span>' + esc(f.title) + '</div>' +
+        '<span class="pill neutral">' + esc(f.metric) + '</span></div>' +
+        '<p class="finding-body">' + esc(f.summary) + '</p>' + evHtml +
+        '<div class="finding-rec"><strong>Recommendation:</strong> ' + esc(f.recommendation) + '</div></div>';
+    }).join('');
+  }
+  renderFindings();
+
+  function setupHiDPI(canvas, cssH) {
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(300, canvas.clientWidth || 600);
+    canvas.style.height = cssH + 'px';
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(cssH * dpr);
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { ctx, w, h: cssH };
+  }
+
+  // Primary Trendline Canvas: Latency (ms) + OLS Trendline + Active GPU % + Change-Point marker
+  const primaryCanvas = document.getElementById('primaryCanvas');
+  let primHits = [];
+  function drawPrimaryChart() {
+    const { ctx, w, h } = setupHiDPI(primaryCanvas, 270);
+    ctx.clearRect(0, 0, w, h);
+    primHits = [];
+    if (!RUNS.length) return;
+
+    const padL = 62, padR = 54, padT = 26, padB = 34;
+    const plotW = Math.max(100, w - padL - padR);
+    const plotH = Math.max(80, h - padT - padB);
+    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+    const textCol = isLight ? '#334155' : '#94a3b8';
+    const gridCol = isLight ? '#e2e8f0' : '#1e293b';
+
+    const vals = PRIM.values || RUNS.map(r => (r.primary_latency_us || 0) / 1000);
+    let minL = Infinity, maxL = -Infinity;
+    for (const v of vals) { if (v < minL) minL = v; if (v > maxL) maxL = v; }
+    if (!isFinite(minL)) { minL = 0; maxL = 1; }
+    const spanL = Math.max(maxL - minL, maxL * 0.15, 0.5);
+    const yLo = Math.max(0, minL - spanL * 0.15);
+    const yHi = maxL + spanL * 0.18;
+
+    const n = RUNS.length;
+    const xOf = i => n === 1 ? padL + plotW / 2 : padL + (i / (n - 1)) * plotW;
+    const yLat = v => h - padB - ((v - yLo) / Math.max(1e-6, yHi - yLo)) * plotH;
+    const yPct = p => h - padB - (Math.max(0, Math.min(100, p)) / 100) * plotH;
+
+    ctx.font = '11px ui-monospace, monospace';
+    for (let i = 0; i <= 4; i++) {
+      const frac = i / 4;
+      const gy = h - padB - frac * plotH;
+      const lv = yLo + frac * (yHi - yLo);
+      ctx.strokeStyle = gridCol; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(padL, gy); ctx.lineTo(w - padR, gy); ctx.stroke();
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillText(lv.toFixed(1) + 'ms', 6, gy + 4);
+      ctx.fillStyle = '#10b981';
+      ctx.fillText(Math.round(frac * 100) + '%', w - padR + 8, gy + 4);
+    }
+
+    // X-axis run labels
+    const labelEvery = Math.max(1, Math.ceil(n / Math.max(2, Math.floor(plotW / 84))));
+    RUNS.forEach((r, i) => {
+      if (i % labelEvery !== 0 && i !== n - 1 && !(CP && CP.detected && i === CP.run_index)) return;
+      const gx = xOf(i);
+      const lbl = r.label.slice(0, 12);
+      ctx.fillStyle = (CP && CP.detected && i === CP.run_index) ? '#f43f5e' : textCol;
+      ctx.fillText(lbl, Math.max(padL, Math.min(w - padR - lbl.length * 6.5, gx - lbl.length * 3.2)), h - 10);
+    });
+
+    // Change-point vertical marker
+    if (CP && CP.detected && CP.run_index >= 0 && CP.run_index < n) {
+      const cx = xOf(CP.run_index);
+      ctx.save();
+      ctx.fillStyle = 'rgba(244, 63, 94, 0.10)';
+      ctx.fillRect(cx, padT, w - padR - cx, plotH);
+      ctx.strokeStyle = '#f43f5e'; ctx.lineWidth = 2; ctx.setLineDash([5, 4]);
+      ctx.beginPath(); ctx.moveTo(cx, padT); ctx.lineTo(cx, h - padB); ctx.stroke();
+      ctx.setLineDash([]);
+      const tag = 'CP: ' + CP.run_label + ' (' + fmtDeltaPct(CP.delta_pct, CP.delta_pct_na, CP.after_mean > 0) + ')';
+      const tw = ctx.measureText(tag).width + 10;
+      const tx = Math.max(padL + 2, Math.min(w - padR - tw - 2, cx - tw / 2));
+      ctx.fillStyle = '#f43f5e';
+      ctx.fillRect(tx, 4, tw, 17);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(tag, tx + 5, 16);
+      ctx.restore();
+    }
+
+    // OLS dashed trendline
+    if (n >= 2 && isFinite(PRIM.slope_per_run) && isFinite(PRIM.intercept)) {
+      ctx.save();
+      ctx.strokeStyle = '#f59e0b'; ctx.lineWidth = 1.8; ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.moveTo(xOf(0), yLat(PRIM.intercept));
+      ctx.lineTo(xOf(n - 1), yLat(PRIM.intercept + PRIM.slope_per_run * (n - 1)));
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Active GPU % line
+    ctx.save();
+    ctx.strokeStyle = '#10b981'; ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    RUNS.forEach((r, i) => {
+      const px = xOf(i), py = yPct(r.active_gpu_pct || 0);
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+    ctx.restore();
+
+    // Primary Latency line + points
+    ctx.save();
+    ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    vals.forEach((v, i) => {
+      const px = xOf(i), py = yLat(v);
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+    vals.forEach((v, i) => {
+      const px = xOf(i), py = yLat(v);
+      const isCP = CP && CP.detected && i === CP.run_index;
+      ctx.beginPath();
+      ctx.arc(px, py, isCP ? 6 : 4.2, 0, Math.PI * 2);
+      ctx.fillStyle = isCP ? '#f43f5e' : '#38bdf8';
+      ctx.fill();
+      ctx.strokeStyle = isLight ? '#ffffff' : '#0b101b'; ctx.lineWidth = 1.5; ctx.stroke();
+      primHits.push({ x: px, y: py, idx: i, run: RUNS[i], val: v });
+    });
+    ctx.restore();
+  }
+
+  primaryCanvas.addEventListener('mousemove', e => {
+    const rect = primaryCanvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    let best = null, bestD = Infinity;
+    for (const h of primHits) {
+      const d = Math.abs(mx - h.x);
+      if (d < 24 && d < bestD) { bestD = d; best = h; }
+    }
+    if (!best) { hideTip(); return; }
+    const r = best.run;
+    showTip(e.clientX, e.clientY,
+      '<div class="tt-title">Run #' + (r.index + 1) + ': ' + esc(r.label) + '</div>' +
+      '<div class="tt-row">' + esc(TR.primary_metric_name || 'Latency') + ': ' + best.val.toFixed(2) + ' ms</div>' +
+      '<div class="tt-row">Active GPU: ' + r.active_gpu_pct.toFixed(1) + '% • Idle: ' + r.idle_pct.toFixed(1) + '%</div>' +
+      '<div class="tt-row">Sync Stall: ' + (r.sync_stall_us / 1000).toFixed(2) + ' ms • VRAM: ' + fmtBytes(r.peak_vram_bytes) + '</div>');
+  });
+  primaryCanvas.addEventListener('mouseleave', hideTip);
+
+  // Secondary Canvas: GPU Idle / Bubble % & Peak VRAM (MiB)
+  const secondaryCanvas = document.getElementById('secondaryCanvas');
+  let secHits = [];
+  function drawSecondaryChart() {
+    const { ctx, w, h } = setupHiDPI(secondaryCanvas, 270);
+    ctx.clearRect(0, 0, w, h);
+    secHits = [];
+    if (!RUNS.length) return;
+
+    const padL = 52, padR = 64, padT = 26, padB = 34;
+    const plotW = Math.max(100, w - padL - padR);
+    const plotH = Math.max(80, h - padT - padB);
+    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+    const textCol = isLight ? '#334155' : '#94a3b8';
+    const gridCol = isLight ? '#e2e8f0' : '#1e293b';
+
+    const idleVals = RUNS.map(r => r.idle_pct || 0);
+    const vramVals = RUNS.map(r => (r.peak_vram_bytes || 0) / 1048576);
+    let maxIdle = 10, maxVram = 10;
+    for (const v of idleVals) if (v > maxIdle) maxIdle = v;
+    for (const v of vramVals) if (v > maxVram) maxVram = v;
+    maxIdle = Math.min(100, Math.ceil(maxIdle * 1.25));
+    maxVram = maxVram * 1.15;
+
+    const n = RUNS.length;
+    const xOf = i => n === 1 ? padL + plotW / 2 : padL + (i / (n - 1)) * plotW;
+    const yIdle = v => h - padB - (v / Math.max(1, maxIdle)) * plotH;
+    const yVram = v => h - padB - (v / Math.max(1, maxVram)) * plotH;
+
+    ctx.font = '11px ui-monospace, monospace';
+    for (let i = 0; i <= 4; i++) {
+      const frac = i / 4;
+      const gy = h - padB - frac * plotH;
+      ctx.strokeStyle = gridCol; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(padL, gy); ctx.lineTo(w - padR, gy); ctx.stroke();
+      ctx.fillStyle = '#f43f5e';
+      ctx.fillText((frac * maxIdle).toFixed(0) + '%', 8, gy + 4);
+      if (VRAM) {
+        ctx.fillStyle = '#a78bfa';
+        ctx.fillText(Math.round(frac * maxVram) + 'M', w - padR + 8, gy + 4);
+      }
+    }
+
+    const labelEvery = Math.max(1, Math.ceil(n / Math.max(2, Math.floor(plotW / 76))));
+    RUNS.forEach((r, i) => {
+      if (i % labelEvery !== 0 && i !== n - 1) return;
+      const gx = xOf(i);
+      const lbl = r.label.slice(0, 10);
+      ctx.fillStyle = textCol;
+      ctx.fillText(lbl, Math.max(padL, Math.min(w - padR - lbl.length * 6.5, gx - lbl.length * 3.2)), h - 10);
+    });
+
+    if (VRAM) {
+      ctx.save();
+      ctx.strokeStyle = '#a78bfa'; ctx.lineWidth = 2.0; ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      vramVals.forEach((v, i) => {
+        const px = xOf(i), py = yVram(v);
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.save();
+    ctx.strokeStyle = '#f43f5e'; ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    idleVals.forEach((v, i) => {
+      const px = xOf(i), py = yIdle(v);
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+    idleVals.forEach((v, i) => {
+      const px = xOf(i), py = yIdle(v);
+      ctx.beginPath(); ctx.arc(px, py, 4, 0, Math.PI * 2);
+      ctx.fillStyle = '#f43f5e'; ctx.fill();
+      secHits.push({ x: px, idx: i, run: RUNS[i] });
+    });
+    ctx.restore();
+  }
+
+  secondaryCanvas.addEventListener('mousemove', e => {
+    const rect = secondaryCanvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    let best = null, bestD = Infinity;
+    for (const h of secHits) {
+      const d = Math.abs(mx - h.x);
+      if (d < 24 && d < bestD) { bestD = d; best = h; }
+    }
+    if (!best) { hideTip(); return; }
+    const r = best.run;
+    showTip(e.clientX, e.clientY,
+      '<div class="tt-title">Run #' + (r.index + 1) + ': ' + esc(r.label) + '</div>' +
+      '<div class="tt-row">GPU Idle / Bubble: ' + r.idle_pct.toFixed(1) + '% (Sync ' + (r.sync_stall_us/1000).toFixed(2) + ' ms)</div>' +
+      '<div class="tt-row">Peak Allocated VRAM: ' + fmtBytes(r.peak_vram_bytes) + '</div>');
+  });
+  secondaryCanvas.addEventListener('mouseleave', hideTip);
+
+  // Tables
+  let activeTab = 'runs';
+  let sortCol = 'index';
+  let sortAsc = true;
+  let searchQuery = '';
+  let lastRows = [];
+
+  const tabDefs = [
+    { id: 'runs', label: 'Run-by-Run History' },
+    { id: 'kernels', label: 'Top Drifting Kernels' }
+  ];
+  function renderTabs() {
+    const el = document.getElementById('tableTabs');
+    el.innerHTML = tabDefs.map(t =>
+      '<button class="btn ' + (activeTab === t.id ? 'active' : '') + '" data-tab="' + t.id + '" type="button">' + esc(t.label) + '</button>'
+    ).join('');
+    el.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+      activeTab = b.dataset.tab;
+      sortCol = activeTab === 'runs' ? 'index' : 'delta_us';
+      sortAsc = activeTab === 'runs';
+      renderTabs(); renderTable();
+    }));
+  }
+
+  function renderSparkline(vals) {
+    if (!vals || !vals.length) return '';
+    let mx = 0.001;
+    for (const v of vals) if (v > mx) mx = v;
+    return '<span class="spark-wrap">' + vals.map(v => {
+      const h = Math.max(2, Math.round((v / mx) * 18));
+      return '<span class="spark-bar" style="height:' + h + 'px"></span>';
+    }).join('') + '</span>';
+  }
+
+  function getTableSpec() {
+    if (activeTab === 'kernels') {
+      return {
+        rows: TR.kernels || [],
+        cols: [
+          { key: 'name', label: 'Kernel' },
+          { key: 'status', label: 'Status' },
+          { key: 'values_us', label: 'Trend', rawHtml: true, fmt: v => renderSparkline(v) },
+          { key: 'first_us', label: 'First (ms)', num: true, fmt: v => (v/1000).toFixed(2) },
+          { key: 'latest_us', label: 'Latest (ms)', num: true, fmt: v => (v/1000).toFixed(2) },
+          { key: 'delta_us', label: 'Delta (ms)', num: true, fmt: v => (v>=0?'+':'') + (v/1000).toFixed(2) },
+          { key: 'delta_pct', label: 'Delta %', num: true, fmt: (v, r) => fmtDeltaPct(v, r.delta_pct_na, r.latest_us > 0) },
+          { key: 'r2', label: 'R²', num: true, fmt: v => Number(v||0).toFixed(2) }
+        ]
+      };
+    }
+    return {
+      rows: RUNS,
+      cols: [
+        { key: 'index', label: '#', num: true, fmt: (v, r) => '#' + (v + 1) + (CP && CP.detected && v === CP.run_index ? ' ★' : '') },
+        { key: 'label', label: 'Run / Commit' },
+        { key: 'primary_latency_us', label: 'Latency (ms)', num: true, fmt: v => (v/1000).toFixed(2) },
+        { key: 'active_gpu_pct', label: 'Active %', num: true, fmt: v => v.toFixed(1) + '%' },
+        { key: 'idle_pct', label: 'Idle %', num: true, fmt: v => v.toFixed(1) + '%' },
+        { key: 'sync_stall_us', label: 'Sync (ms)', num: true, fmt: v => (v/1000).toFixed(2) },
+        { key: 'peak_vram_bytes', label: 'Peak VRAM', num: true, fmt: v => fmtBytes(v) },
+        { key: 'source_type', label: 'Source' }
+      ]
+    };
+  }
+
+  function renderTable() {
+    const spec = getTableSpec();
+    const q = searchQuery.toLowerCase();
+    const rows = spec.rows.filter(r => {
+      if (!q) return true;
+      const hay = ((r.label || '') + ' ' + (r.name || '') + ' ' + (r.status || '') + ' ' + (r.source_type || '')).toLowerCase();
+      return hay.includes(q);
+    });
+    rows.sort((a, b) => {
+      const av = a[sortCol], bv = b[sortCol];
+      if (typeof av === 'number' && typeof bv === 'number') return sortAsc ? av - bv : bv - av;
+      return sortAsc ? String(av||'').localeCompare(String(bv||'')) : String(bv||'').localeCompare(String(av||''));
+    });
+    lastRows = rows;
+
+    document.getElementById('tableHead').innerHTML = '<tr>' + spec.cols.map(c => {
+      const ariaSort = sortCol === c.key ? (sortAsc ? 'ascending' : 'descending') : 'none';
+      return '<th class="' + (c.num ? 'num' : '') + '" data-col="' + c.key + '" tabindex="0" role="button" aria-sort="' + ariaSort + '">' +
+        esc(c.label) + (sortCol === c.key ? (sortAsc ? ' ▲' : ' ▼') : '') + '</th>';
+    }).join('') + '</tr>';
+    document.querySelectorAll('#tableHead th').forEach(th => {
+      const toggle = () => {
+        const col = th.dataset.col;
+        if (col === 'values_us') return;
+        if (sortCol === col) sortAsc = !sortAsc; else { sortCol = col; sortAsc = false; }
+        renderTable();
+      };
+      th.addEventListener('click', toggle);
+      th.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } });
+    });
+
+    if (!rows.length) {
+      document.getElementById('tableBody').innerHTML = '<tr><td colspan="' + spec.cols.length + '" class="empty-note">No matching rows.</td></tr>';
+      return;
+    }
+    document.getElementById('tableBody').innerHTML = rows.slice(0, 120).map(r => '<tr>' + spec.cols.map(c => {
+      const v = r[c.key];
+      if (c.rawHtml) return '<td>' + c.fmt(v, r) + '</td>';
+      if (c.key === 'status') {
+        const cls = (v === 'creeping' || v === 'jumped' || v === 'added') ? 'bad' : (v === 'improving' ? 'good' : 'neutral');
+        return '<td><span class="pill ' + cls + '">' + esc(v) + '</span></td>';
+      }
+      const txt = c.fmt ? c.fmt(v, r) : (v == null ? '' : v);
+      if (c.key === 'name' || c.key === 'label') {
+        return '<td class="name-cell" title="' + esc(v) + '">' + esc(txt) + '</td>';
+      }
+      return '<td class="' + (c.num ? 'num' : '') + '">' + esc(txt) + '</td>';
+    }).join('') + '</tr>').join('');
+  }
+
+  let searchTimer = null;
+  document.getElementById('tableSearch').addEventListener('input', e => {
+    const v = e.target.value;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { searchQuery = v; renderTable(); }, 120);
+  });
+  document.getElementById('exportCsvBtn').addEventListener('click', () => {
+    const spec = getTableSpec();
+    const cols = spec.cols.filter(c => !c.rawHtml);
+    const lines = [cols.map(c => csvSafeCell(c.label)).join(',')];
+    for (const r of lastRows) lines.push(cols.map(c => csvSafeCell(r[c.key])).join(','));
+    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'kinetodiff-trend-' + activeTab + '.csv';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+
+  function drawAllCanvases() {
+    drawPrimaryChart();
+    drawSecondaryChart();
+  }
+
+  renderTabs();
+  renderTable();
+  drawAllCanvases();
+  window.addEventListener('resize', drawAllCanvases);
+})();
+</script>
+</body>
+</html>

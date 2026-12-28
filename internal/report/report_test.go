@@ -12,6 +12,7 @@ import (
 	"github.com/LynPtl/pt-go-kinetodiff/internal/diff"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/gate"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/parser"
+	"github.com/LynPtl/pt-go-kinetodiff/internal/trend"
 )
 
 func TestAllReportFormats(t *testing.T) {
@@ -495,5 +496,80 @@ func TestWave5BReportAndExportRegressions(t *testing.T) {
 	}
 	if math.Abs((p.EndValue-p.StartValue)-wSum) > 1e-9 {
 		t.Fatalf("P2-3: Speedscope endValue=%v != sum(weights)=%v", p.EndValue, wSum)
+	}
+}
+
+func TestTrendReportAllFormatsAndSecurity(t *testing.T) {
+	tr := &trend.TrendReport{
+		SchemaVersion:     trend.SchemaVersion,
+		SeriesName:        "trend__DATA_JSON__<script>",
+		RunCount:          3,
+		PrimaryMetricID:   "mean_step",
+		PrimaryMetricName: "Mean Step Latency",
+		PrimaryMetricUnit: "ms",
+		Runs: []trend.RunPoint{
+			{Index: 0, Label: "c1", SourceType: "report_json", PrimaryLatencyUs: 10000, ActiveGPUPct: 95, IdlePct: 5, PeakVRAMBytes: 1 << 30},
+			{Index: 1, Label: "c2", SourceType: "report_json", PrimaryLatencyUs: 10500, ActiveGPUPct: 93, IdlePct: 7, PeakVRAMBytes: 1 << 30},
+			{Index: 2, Label: "c3", SourceType: "kineto_trace", PrimaryLatencyUs: 14000, ActiveGPUPct: 82, IdlePct: 18, SyncStallUs: 3000, PeakVRAMBytes: 2 << 30},
+		},
+		Metrics: map[string]trend.MetricTrend{
+			"primary_latency": {ID: "primary_latency", Name: "Mean Step Latency", Unit: "ms", First: 10, Latest: 14, CumulativeDelta: 4, CumulativePct: 40, SlopePerRun: 2, SlopePctPerRun: 20, R2: 0.85, Direction: "regressing", Values: []float64{10, 10.5, 14}},
+			"idle_pct":        {ID: "idle_pct", Name: "GPU Idle / Bubble", Unit: "%", First: 5, Latest: 18, CumulativeDelta: 13, SlopePerRun: 6.5, R2: 0.82, Values: []float64{5, 7, 18}},
+			"peak_vram_mib":   {ID: "peak_vram_mib", Name: "Peak Allocated VRAM", Unit: "MiB", First: 1024, Latest: 2048, CumulativeDelta: 1024, CumulativePct: 100, R2: 0.75, Values: []float64{1024, 1024, 2048}},
+		},
+		PrimaryChangePoint: &trend.ChangePoint{
+			Detected: true, RunIndex: 2, RunLabel: "c3", MetricID: "primary_latency",
+			BeforeMean: 10.25, AfterMean: 14, Delta: 3.75, DeltaPct: 36.6, VarianceReductionPct: 98.0,
+		},
+		Kernels: []trend.KernelTrend{
+			{Name: "gemm`evil`|pipe", Class: "compute", FirstUs: 5000, LatestUs: 8000, DeltaUs: 3000, DeltaPct: 60, R2: 0.85, Status: "creeping", ValuesUs: []float64{5000, 5200, 8000}},
+		},
+		Warnings: []string{"skipped version.json"},
+	}
+	trend.EvaluateGate(tr, trend.GatePolicy{MaxCumulativeRegressionPct: trend.Float64Ptr(15.0)})
+
+	var buf bytes.Buffer
+	if err := WriteTrendText(&buf, tr, 10); err != nil {
+		t.Fatalf("WriteTrendText: %v", err)
+	}
+	if !strings.Contains(buf.String(), "KINETODIFF LONGITUDINAL TREND") || strings.Contains(buf.String(), "### Warnings") {
+		t.Fatalf("unexpected trend text:\n%s", buf.String())
+	}
+
+	buf.Reset()
+	if err := WriteTrendJSON(&buf, tr); err != nil {
+		t.Fatalf("WriteTrendJSON: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &parsed); err != nil {
+		t.Fatalf("invalid trend JSON: %v", err)
+	}
+
+	buf.Reset()
+	if err := WriteTrendMarkdown(&buf, tr, 10); err != nil {
+		t.Fatalf("WriteTrendMarkdown: %v", err)
+	}
+	md := buf.String()
+	if !strings.Contains(md, "CI GATE FAILED") || !strings.Contains(md, "``gemm`evil`\\|pipe``") {
+		t.Fatalf("unexpected trend markdown:\n%s", md)
+	}
+
+	buf.Reset()
+	if err := WriteTrendHTML(&buf, tr); err != nil {
+		t.Fatalf("WriteTrendHTML: %v", err)
+	}
+	htmlStr := buf.String()
+	if strings.Contains(htmlStr, `<script id="kinetodiff-data" type="application/json">__DATA_JSON__</script>`) {
+		t.Fatalf("trend HTML placeholder left unreplaced")
+	}
+	if strings.Contains(trendHTMLTemplate, "setTheme(saved)") {
+		t.Fatalf("trend.html must not contain TDZ setTheme(saved)")
+	}
+	marker := `<script id="kinetodiff-data" type="application/json">`
+	sIdx := strings.Index(htmlStr, marker)
+	rest := htmlStr[sIdx+len(marker):]
+	eIdx := strings.Index(rest, `</script>`)
+	if err := json.Unmarshal([]byte(strings.ReplaceAll(rest[:eIdx], `\/`, `/`)), &parsed); err != nil {
+		t.Fatalf("trend HTML embedded JSON failed to parse: %v", err)
 	}
 }

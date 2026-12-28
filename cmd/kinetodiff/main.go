@@ -20,6 +20,7 @@ import (
 	"github.com/LynPtl/pt-go-kinetodiff/internal/report"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/synth"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/trace"
+	"github.com/LynPtl/pt-go-kinetodiff/internal/trend"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/version"
 )
 
@@ -77,6 +78,8 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 		return runDiff(args[1:], stdin, stdout, stderr)
 	case "cluster":
 		return runCluster(args[1:], stdout, stderr)
+	case "trend":
+		return runTrend(args[1:], stdout, stderr)
 	case "export":
 		return runExport(args[1:], stdin, stdout, stderr)
 	case "gen-demo":
@@ -101,6 +104,7 @@ Usage:
   kinetodiff analyze <trace.json[.gz] | -> [flags]
   kinetodiff diff <baseline.json[.gz] | -> <candidate.json[.gz] | -> [flags]
   kinetodiff cluster <dir-or-rank-traces...> [flags]
+  kinetodiff trend <dir-or-run-files...> [flags]
   kinetodiff export <trace.json[.gz] | -> --format folded|speedscope [flags]
   kinetodiff gen-demo --out-dir <dir> [flags]
   kinetodiff version
@@ -109,8 +113,9 @@ Commands:
   analyze   Analyze a single Kineto/Chrome trace (HTA-aligned sweep-line breakdown, roofline, bubbles, occupancy, memory, diagnostics)
   diff      Semantic Before/After comparison with parallel loading, kernel normalization, and CI regression gate
   cluster   Multi-rank distributed DDP/FSDP/TP straggler, NCCL barrier skew, and Rank-0 VRAM imbalance analysis
+  trend     Longitudinal CI performance creep, OLS regression slope, and change-point detection across N commits/runs
   export    Export trace call-tree stacks to Brendan Gregg folded stacks or Speedscope v0.0.1 JSON
-  gen-demo  Generate realistic synthetic PyTorch Kineto demo traces (baseline, pathologies, or cluster-straggler)
+  gen-demo  Generate realistic synthetic PyTorch Kineto demo traces (baseline, pathologies, cluster-straggler, or trend-creep)
   version   Print version and build metadata
 
 Exit Codes:
@@ -726,6 +731,191 @@ func runCluster(args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
+func runTrend(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("trend", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	format := fs.String("format", "text", "Output format: text, json, markdown, html")
+	outPath := fs.String("out", "", "Write primary report to file instead of stdout")
+	outHTML := fs.String("out-html", "", "Write interactive HTML trend dashboard to file in the same pass")
+	outMD := fs.String("out-md", "", "Write Markdown trend summary to file in the same pass")
+	outJSON := fs.String("out-json", "", "Write JSON trend report to file in the same pass")
+	outText := fs.String("out-text", "", "Write text trend summary to file in the same pass")
+	labelsStr := fs.String("labels", "", "Optional comma-separated run/commit labels matching input order (e.g. c1,c2,c3)")
+	topN := fs.Int("top", 15, "Max drifting kernel rows in text/markdown tables")
+	kernelWaitUs := fs.Float64("kernel-wait-us", 30.0, "Max inter-kernel gap (us) classified as Kernel Wait")
+	clipToSteps := fs.Bool("clip-to-steps", false, "Clip GPU temporal/idle analysis strictly to ProfilerStep#* bounds")
+	skipWarmup := fs.Int("skip-warmup-steps", 0, "Number of initial ProfilerStep#* iterations to skip as warmup")
+	normalizeKernels := fs.Bool("normalize-kernels", true, "Normalize Triton/Inductor/CUDA JIT suffixes & hex addresses across runs")
+	noNormalizeKernels := fs.Bool("no-normalize-kernels", false, "Disable kernel name normalization across runs")
+	maxTraceBytes := fs.Int64("max-trace-bytes", parser.DefaultMaxDecompressedBytes, "Max decompressed bytes safety cap per trace")
+	workers := fs.Int("workers", 0, "Max concurrent run parse/analyze workers (0 = NumCPU)")
+
+	var (
+		maxCumReg     optionalFloatFlag
+		maxSlope      optionalFloatFlag
+		maxBubbleDrft optionalFloatFlag
+		maxVRAMDrft   optionalFloatFlag
+	)
+	fs.Var(&maxCumReg, "max-cumulative-regression-pct", "Fail if cumulative latency drift (first -> latest) exceeds X%")
+	fs.Var(&maxSlope, "max-slope-pct-per-run", "Fail if OLS regression slope exceeds X%/run when R^2 >= 0.5")
+	fs.Var(&maxBubbleDrft, "max-bubble-drift-pct", "Fail if GPU idle/bubble share drifts more than X pp")
+	fs.Var(&maxVRAMDrft, "max-vram-drift-pct", "Fail if peak allocated VRAM drifts more than X%")
+
+	reordered := reorderFlags(args, map[string]bool{
+		"clip-to-steps":        true,
+		"normalize-kernels":    true,
+		"no-normalize-kernels": true,
+	})
+	if err := fs.Parse(reordered); err != nil {
+		if err == flag.ErrHelp {
+			return exitOK
+		}
+		return exitErr
+	}
+	if fs.NArg() < 1 {
+		fmt.Fprintln(stderr, "error: trend requires a directory, glob, or >=2 run paths: kinetodiff trend <dir-or-run-files...> [flags]")
+		return exitErr
+	}
+
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+
+	normFmt, ok := normalizeFormat(*format)
+	if !ok {
+		fmt.Fprintf(stderr, "error: unsupported format %q (valid: text, json, markdown, html)\n", *format)
+		return exitErr
+	}
+	if math.IsNaN(*kernelWaitUs) || math.IsInf(*kernelWaitUs, 0) || *kernelWaitUs <= 0 {
+		fmt.Fprintf(stderr, "error: --kernel-wait-us must be a finite number > 0 (got %v)\n", *kernelWaitUs)
+		return exitErr
+	}
+	if *topN < 0 {
+		fmt.Fprintf(stderr, "error: --top must be >= 0 (got %d)\n", *topN)
+		return exitErr
+	}
+	if *skipWarmup < 0 {
+		fmt.Fprintf(stderr, "error: --skip-warmup-steps must be >= 0 (got %d)\n", *skipWarmup)
+		return exitErr
+	}
+	if *maxTraceBytes <= 0 {
+		fmt.Fprintf(stderr, "error: --max-trace-bytes must be > 0 (got %d)\n", *maxTraceBytes)
+		return exitErr
+	}
+	if *workers < 0 {
+		fmt.Fprintf(stderr, "error: --workers must be >= 0 (got %d)\n", *workers)
+		return exitErr
+	}
+
+	var gatePol trend.GatePolicy
+	if maxCumReg.set {
+		gatePol.MaxCumulativeRegressionPct = trend.Float64Ptr(maxCumReg.val)
+	}
+	if maxSlope.set {
+		gatePol.MaxSlopePctPerRun = trend.Float64Ptr(maxSlope.val)
+	}
+	if maxBubbleDrft.set {
+		gatePol.MaxBubbleDriftPct = trend.Float64Ptr(maxBubbleDrft.val)
+	}
+	if maxVRAMDrft.set {
+		gatePol.MaxVRAMDriftPct = trend.Float64Ptr(maxVRAMDrft.val)
+	}
+	if err := gatePol.Validate(); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return exitErr
+	}
+	if err := validateOutputPaths(*outPath, *outHTML, *outMD, *outJSON, *outText); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return exitErr
+	}
+
+	tOpts := trend.DefaultOptions()
+	tOpts.AnalyzeOptions.KernelWaitThresholdUs = *kernelWaitUs
+	tOpts.AnalyzeOptions.ClipToSteps = *clipToSteps
+	tOpts.AnalyzeOptions.SkipWarmupSteps = *skipWarmup
+	tOpts.ParseOptions.MaxDecompressedBytes = *maxTraceBytes
+	tOpts.NormalizeKernels = *normalizeKernels && !*noNormalizeKernels
+	if *workers > 0 {
+		tOpts.MaxWorkers = *workers
+	}
+	if strings.TrimSpace(*labelsStr) != "" {
+		tOpts.Labels = strings.Split(*labelsStr, ",")
+	}
+
+	trRep, err := trend.LoadSeries(fs.Args(), tOpts)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return exitErr
+	}
+
+	var gateRes *diff.GateSummary
+	if gatePol.HasRules() {
+		gateRes = trend.EvaluateGate(trRep, gatePol)
+	}
+
+	writeTrendFmt := func(w io.Writer, f string) error {
+		switch f {
+		case "text":
+			return report.WriteTrendText(w, trRep, *topN)
+		case "json":
+			return report.WriteTrendJSON(w, trRep)
+		case "markdown":
+			return report.WriteTrendMarkdown(w, trRep, *topN)
+		case "html":
+			return report.WriteTrendHTML(w, trRep)
+		default:
+			return fmt.Errorf("unsupported format %q", f)
+		}
+	}
+
+	hasMulti := *outHTML != "" || *outMD != "" || *outJSON != "" || *outText != ""
+	if hasMulti {
+		if *outHTML != "" {
+			if err := writeReportFile(*outHTML, func(w io.Writer) error { return writeTrendFmt(w, "html") }); err != nil {
+				fmt.Fprintf(stderr, "error writing trend HTML report: %v\n", err)
+				return exitErr
+			}
+		}
+		if *outMD != "" {
+			if err := writeReportFile(*outMD, func(w io.Writer) error { return writeTrendFmt(w, "markdown") }); err != nil {
+				fmt.Fprintf(stderr, "error writing trend Markdown report: %v\n", err)
+				return exitErr
+			}
+		}
+		if *outJSON != "" {
+			if err := writeReportFile(*outJSON, func(w io.Writer) error { return writeTrendFmt(w, "json") }); err != nil {
+				fmt.Fprintf(stderr, "error writing trend JSON report: %v\n", err)
+				return exitErr
+			}
+		}
+		if *outText != "" {
+			if err := writeReportFile(*outText, func(w io.Writer) error { return writeTrendFmt(w, "text") }); err != nil {
+				fmt.Fprintf(stderr, "error writing trend text report: %v\n", err)
+				return exitErr
+			}
+		}
+	}
+
+	if !hasMulti || *outPath != "" || visited["format"] {
+		if *outPath != "" {
+			if err := writeReportFile(*outPath, func(w io.Writer) error { return writeTrendFmt(w, normFmt) }); err != nil {
+				fmt.Fprintf(stderr, "error writing trend report: %v\n", err)
+				return exitErr
+			}
+		} else {
+			if err := writeTrendFmt(stdout, normFmt); err != nil {
+				fmt.Fprintf(stderr, "error writing trend report: %v\n", err)
+				return exitErr
+			}
+		}
+	}
+
+	if gateRes != nil && !gateRes.Passed {
+		return exitGateFail
+	}
+	return exitOK
+}
+
 func runExport(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("export", flag.ContinueOnError)
 	fs.SetOutput(stderr)
@@ -841,11 +1031,12 @@ func runGenDemo(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 
 	outDir := fs.String("out-dir", "", "Output directory for generated demo traces (required)")
-	scenarioStr := fs.String("scenario", "all", "Scenario: all, baseline, sync-leak, tiny-kernels, dataloader-starve, comm-overlap, cluster-straggler")
+	scenarioStr := fs.String("scenario", "all", "Scenario: all, baseline, sync-leak, tiny-kernels, dataloader-starve, comm-overlap, cluster-straggler, trend-creep")
 	scaleStr := fs.String("scale", "small", "Scale: small (~2MB) or large (~60MB)")
 	seed := fs.Int64("seed", 42, "Deterministic PRNG seed")
 	gz := fs.Bool("gzip", false, "Write gzip-compressed .json.gz traces")
 	ranks := fs.Int("ranks", 4, "Number of distributed ranks for cluster-straggler scenario (2..64)")
+	runs := fs.Int("runs", 8, "Number of chronological runs for trend-creep scenario (2..64)")
 
 	reordered := reorderFlags(args, map[string]bool{"gzip": true})
 	if err := fs.Parse(reordered); err != nil {
@@ -875,6 +1066,7 @@ func runGenDemo(args []string, stdout, stderr io.Writer) int {
 		Seed:     *seed,
 		Gzip:     *gz,
 		Ranks:    *ranks,
+		Runs:     *runs,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
