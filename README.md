@@ -2,7 +2,23 @@
 
 **Zero-dependency, high-speed Go streaming analyzer, semantic Before/After `TraceDiff` engine, CI performance regression gate, and air-gapped interactive HTML report generator for PyTorch Kineto / Chrome traces (`*.json`, `*.json.gz`).**
 
-Built to compete directly with heavy Python trace analyzers (Meta HTA, AMD TraceLens) while delivering **366+ MB/s streaming parse throughput**, **208+ MB/s end-to-end analysis**, compact pointer-free memory footprint, deterministic CI exit codes, and single-file interactive visualizations.
+Validated head-to-head against **Meta Holistic Trace Analysis (HTA)** on real **NVIDIA Tesla T4 PyTorch 2.14.1+cu130** traces — delivering **23x–69x faster execution**, **17x–61x lower Peak RSS**, **477 MB/s streaming JSON parse throughput**, deterministic CI regression gating, and single-file interactive visualizations.
+
+---
+
+## Real NVIDIA Tesla T4 Head-to-Head: `kinetodiff` vs Meta HTA
+
+Measured on **Google Colab NVIDIA Tesla T4** (`PyTorch 2.14.1+cu130`, `HolisticTraceAnalysis`, Linux amd64) using identical real Transformer AMP training traces in isolated subprocesses (`/usr/bin/time -v` for exact Peak RSS):
+
+| Real PyTorch T4 Trace | Uncompressed Size | `kinetodiff` Time | Meta HTA Time | Speedup | `kinetodiff` Peak RSS | Meta HTA Peak RSS | RAM Savings | Compute % (`kd` / `HTA`) | Idle % (`kd` / `HTA`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `real_baseline` (3 steps) | 9.58 MiB | **0.080 s** | 5.558 s | **69.2x** | **12.6 MiB** | 771.4 MiB | **61.4x less** | 95.9% / 95.0% | 2.8% / 4.0% |
+| `real_sync_leak` (`.item()`/`.cpu()`) | 9.66 MiB | **0.080 s** | 3.834 s | **48.0x** | **13.0 MiB** | 766.3 MiB | **58.9x less** | 92.6% / 91.4% | 6.1% / 7.4% |
+| `real_unfused_ops` (tiny kernels) | 11.59 MiB | **0.086 s** | 4.929 s | **57.4x** | **14.0 MiB** | 769.0 MiB | **54.9x less** | 96.3% / 95.0% | 2.6% / 4.0% |
+| `real_host_starve` (CPU/DataLoader) | 9.60 MiB | **0.077 s** | 4.038 s | **52.1x** | **13.9 MiB** | 766.1 MiB | **54.9x less** | 64.3% / 60.4% | 34.7% / 38.8% |
+| `real_large_bench` (20 steps, 8L) | **84.49 MiB** | **0.542 s** | 12.545 s | **23.1x** | **60.6 MiB** | **1,011.6 MiB** | **16.7x less** | **95.4% / 94.3%** | **3.2% / 4.5%** |
+
+> **Methodology note on small (~1 pp) boundary deltas:** Meta HTA trims incomplete boundary iterations around `ProfilerStep#*`, whereas `kinetodiff` analyzes the full profiled GPU window by default *and* reports exact per-step `ProfilerStep#*` breakdowns (`Mean`, `P50`, `P95`, `Max`, `Jitter CV%`). On `real_host_starve`, idle root-cause share aligns within **0.8 pp** (`kinetodiff` Host+Sync = `95.2%` vs Meta HTA `host_wait` = `96.0%`).
 
 ---
 
@@ -10,24 +26,25 @@ Built to compete directly with heavy Python trace analyzers (Meta HTA, AMD Trace
 
 - **Streaming Zero-Dependency Kineto Parser (`internal/parser`, `internal/trace`)**
   - Auto-detects gzip streams via magic bytes (`0x1f 0x8b`); handles both Kineto wrapper objects (`traceEvents`, `deviceProperties`, `distributedInfo`) and raw JSON arrays.
-  - Custom 256 KiB direct-buffer JSON byte scanner with zero-copy string/number fast paths and `StringTable` interning into flat, pointer-free `Event` structs (GC `noscan`).
-  - Handles scientific notation timestamps, out-of-order events, negative durations, `B`/`E` stack pairing per `(pid, tid)`, metadata tracks, `[memory]` instant samples, and graceful recovery of truncated/corrupted trace tails.
+  - Custom 256 KiB direct-buffer JSON byte scanner with inline `nextNonWS`, zero-copy string/number fast paths, file-size-guided slice preallocation, and `StringTable` interning into flat, pointer-free `Event` structs (GC `noscan`).
+  - Handles scientific notation timestamps, out-of-order events, negative durations, `B`/`E` stack pairing per `(pid, tid)`, `ac2g` async CPU-to-GPU flow arrows (`ph: "s"`/`"f"`), metadata tracks, `[memory]` instant samples (filtering CUDA `Device Type: 1` from CPU allocs), and graceful recovery of truncated/corrupted trace tails.
 - **CUPTI Correlation & Host-to-Device Attribution (`internal/correlate`)**
-  - Sweep-line stack reconstructs per-thread CPU operator containment trees and exact CPU self-time.
-  - Links `user_annotation` / `python_function` / `cpu_op` → `cuda_runtime` / `cuda_driver` → GPU `kernel` / `gpu_memcpy` / `gpu_memset` via `correlation` (with `External id` fallback).
-  - Computes per-kernel launch queue latency (`kernel.ts - runtime.ts`, mean/P50/P95/P99) and attributes explicit host-device sync calls (`cudaStreamSynchronize`, `cudaDeviceSynchronize`, blocking `cudaMemcpy`) to their owning PyTorch operator and call path.
+  - Sweep-line stack reconstructs per-thread CPU operator containment trees and exact CPU self-time (excluding `gpu_user_annotation` tracks from host trees).
+  - Links `user_annotation` / `python_function` / `cpu_op` → `cuda_runtime` / `cuda_driver` (`cudaLaunchKernel`, `cudaGraphLaunch`, `cuLaunchKernel`, etc.) → GPU `kernel` / `gpu_memcpy` / `gpu_memset` via `correlation`, with **`ac2g` flow fallback** and **`External id` fallback**.
+  - Computes per-kernel launch queue latency (`kernel.ts - runtime.ts`, mean/P50/P95/P99) and attributes explicit host-device sync calls (`cudaStreamSynchronize`, `cudaDeviceSynchronize`, blocking `cudaMemcpy`) directly to their owning PyTorch operator (e.g., `aten::_local_scalar_dense` for `.item()`).
 - **Meta-HTA-Aligned Performance Engine (`internal/analyze`)**
   - **Exact Sweep-Line Interval Union** per GPU device (never double-counts concurrent streams): `Compute`, `Non-Overlapped Comm`, `Non-Overlapped Memory`, `Active GPU`, and `Idle (GPU Bubble)`.
   - **GPU Idle / Bubble Taxonomy**: `Host Wait` (CPU/DataLoader/GIL starvation), `Kernel Wait` (short inter-kernel gaps, default `<= 30us`), and `Sync Stall` (explicit host-device synchronization queue drains).
+  - **Per-Step (`ProfilerStep#*`) Performance & Jitter Breakdown**: exact per-step duration, GPU active %, compute %, idle %, sync stall, kernel count, and step-to-step variance (`Jitter CV%`).
   - **Exact Comm-Compute Overlap Ratio**: `|Comm ∩ Compute| / |Comm|`.
   - **Small-Kernel Fragmentation & Launch-Bound Detection**: `<10us` / `<20us` / `<50us` shares, host launch overhead ratio, and top launch-bound CPU ops.
-  - **Peak VRAM & Spike Attribution**: tracks allocated vs reserved bytes, caching allocator fragmentation ratio, and pinpoints the exact CPU operator active at peak VRAM.
+  - **Peak VRAM & Spike Attribution**: tracks allocated vs reserved bytes, caching allocator fragmentation ratio, and pinpoints the exact CPU operator & call stack active at peak VRAM.
   - **Automated Root-Cause Diagnosis**: severity-ranked (`CRITICAL`, `WARN`, `INFO`) findings with exact metrics, evidence, and concrete PyTorch/CUDA optimization recommendations.
 - **Semantic Before/After `TraceDiff` & CI Regression Gate (`internal/diff`, `internal/gate`)**
-  - Compares Baseline vs Candidate across Executive KPIs, temporal categories, per-kernel latency distributions (`P50`/`P95`/`P99`, `added`/`removed`/`regressed`/`improved`), per-CPU-op attributed GPU & sync deltas, and merged differential call trees.
+  - Compares Baseline vs Candidate across Executive KPIs, per-step latency & jitter, temporal categories, per-kernel latency distributions (`P50`/`P95`/`P99`, `added`/`removed`/`regressed`/`improved`), per-CPU-op attributed GPU & sync deltas, and merged differential call trees.
   - Configurable CI thresholds via CLI flags or JSON `--policy` file with deterministic exit codes: `0` (pass), `1` (regression gate failed), `2` (usage/parse error).
 - **Multi-Format Outputs & Air-Gapped Interactive HTML (`internal/report`)**
-  - `text` (aligned terminal tables & progress bars), `json` (versioned schema `1.0`), `markdown` (GitHub PR Comment ready), and single-file `html` (zero external CDNs, dark/light theme, interactive Canvas Timeline & GPU Bubble Minimap with zoom/pan, Memory Timeline, searchable/sortable tables with CSV export, and interactive Flamegraph / Differential Call-Tree).
+  - `text` (aligned terminal tables & progress bars), `json` (versioned schema `1.0`), `markdown` (GitHub PR Comment ready), and single-file `html` (zero external CDNs, dark/light theme, CI gate banner, KPI cards, HTA stacked bars, root-cause findings, interactive Canvas Timeline & GPU Bubble Minimap with zoom/pan/bubble jump, Per-Step Jitter Chart, Memory Timeline, searchable/sortable tables with CSV export, and interactive Flamegraph / Differential Call-Tree).
 
 ---
 
@@ -35,10 +52,10 @@ Built to compete directly with heavy Python trace analyzers (Meta HTA, AMD Trace
 
 ```mermaid
 flowchart LR
-    A["PyTorch Kineto Trace<br/>(.json / .json.gz)"] --> B["internal/parser<br/>Streaming Byte Scanner +<br/>StringTable Interning"]
-    B --> C["internal/trace<br/>Pointer-Free []Event +<br/>[]MemoryEvent"]
-    C --> D["internal/correlate<br/>Sweep-Line CPU Tree +<br/>CUPTI Correlation"]
-    D --> E["internal/analyze<br/>Exact Sweep-Line Union +<br/>Idle Taxonomy + Diagnostics"]
+    A["PyTorch Kineto Trace<br/>(.json / .json.gz)"] --> B["internal/parser<br/>Zero-Copy Byte Scanner +<br/>Size-Guided Prealloc"]
+    B --> C["internal/trace<br/>Pointer-Free []Event +<br/>[]MemoryEvent + []FlowEvent"]
+    C --> D["internal/correlate<br/>Sweep-Line CPU Tree +<br/>CUPTI / ac2g / External ID"]
+    D --> E["internal/analyze<br/>Exact Sweep-Line Union +<br/>Idle Taxonomy + ProfilerSteps"]
     E --> F["internal/diff<br/>Semantic Before/After Diff +<br/>Differential Call-Tree"]
     F --> G["internal/gate<br/>CI Regression Policy Engine"]
     E --> H["internal/report<br/>text | json | markdown | html"]
@@ -61,60 +78,56 @@ go build -o kinetodiff ./cmd/kinetodiff
 
 ## Quickstart
 
-### 1. Generate Synthetic PyTorch Kineto Demo Traces
+### 1. Analyze Real Included Tesla T4 PyTorch Traces (or Generate Synthetic Demos)
 
 ```bash
-# Generate baseline + 4 realistic pathologies (sync-leak, tiny-kernels, dataloader-starve, comm-overlap)
+# Analyze a real NVIDIA Tesla T4 PyTorch 2.14 trace included in testdata/real/
+kinetodiff analyze testdata/real/real_host_starve.pt.trace.json.gz
+
+# Self-contained interactive HTML report (works 100% offline)
+kinetodiff analyze testdata/real/real_host_starve.pt.trace.json.gz --format html --out analyze_report.html
+
+# Or generate synthetic demos across all 5 scenarios
 kinetodiff gen-demo --out-dir ./demo-traces --scenario all --scale small
 ```
 
-### 2. Single-Trace Analysis
+### 2. Before / After TraceDiff & CI Performance Gate
 
 ```bash
-# Terminal summary
-kinetodiff analyze ./demo-traces/sync-leak_small.json
-
-# Self-contained interactive HTML report (works 100% offline)
-kinetodiff analyze ./demo-traces/sync-leak_small.json --format html --out analyze_report.html
-
-# Structured JSON (schema v1.0)
-kinetodiff analyze ./demo-traces/sync-leak_small.json --format json --out analyze.json
-```
-
-### 3. Before / After TraceDiff & CI Performance Gate
-
-```bash
-# Compare Baseline vs Candidate with CI regression thresholds
-kinetodiff diff ./demo-traces/baseline_small.json ./demo-traces/sync-leak_small.json \
+# Catch hidden .item() / .cpu() sync regressions even when GPU boost clocks shift wall time!
+kinetodiff diff \
+  testdata/real/real_baseline.pt.trace.json.gz \
+  testdata/real/real_sync_leak.pt.trace.json.gz \
   --format html --out diff_report.html \
-  --max-wall-regression-pct 5.0 \
-  --max-bubble-increase-pct 3.0 \
-  --max-sync-increase-ms 2.0 \
-  --max-memory-increase-pct 10.0 \
-  --max-kernel-regression-pct 15.0 \
-  --min-overlap-pct 50.0
-
-# Generate GitHub PR comment Markdown using a JSON policy file
-kinetodiff diff baseline.json.gz candidate.json.gz \
-  --policy .github/kinetodiff-policy.json \
-  --format markdown --out pr_comment.md
+  --max-bubble-increase-pct 2.0 \
+  --max-sync-increase-ms 0.5
 ```
 
-Example `.github/kinetodiff-policy.json`:
+### Sample Real `kinetodiff diff --format markdown` Output (T4 Baseline vs Sync Leak)
 
-```json
-{
-  "max_wall_regression_pct": 5.0,
-  "max_bubble_increase_pct": 3.0,
-  "max_sync_increase_ms": 2.0,
-  "max_memory_increase_pct": 10.0,
-  "max_kernel_regression_pct": 15.0,
-  "kernel_min_impact_ms": 0.5,
-  "min_overlap_pct": 55.0
-}
+> Even though Tesla T4 GPU boost clock made the second run 7% shorter overall (which a naive wall-clock timer would miss!), `kinetodiff`'s CI gate catches the hidden `.item()` / `.cpu()` synchronization leak immediately:
+
+```markdown
+## kinetodiff Performance Diff — CI GATE FAILED
+
+### CI Regression Gate
+| Status | Rule | Actual | Threshold | Details |
+|---|---|---|---|---|
+| **FAIL** | `max_bubble_increase_pct` | `+3.24 pp` | `<= +2.00 pp` | GPU idle/bubble changed by +3.24 pp (limit <= +2.00 pp) |
+| **FAIL** | `max_sync_increase_ms` | `+1.02 ms` | `<= +0.50 ms` | Sync stall changed by +1.02 ms (limit <= +0.50 ms) |
+
+### Executive KPI Summary
+| Metric | Baseline | Candidate | Delta | Status |
+|---|---:|---:|---:|---|
+| GPU Active | 97.17 % | 93.94 % | -3.24 % (-3.3%) | REGRESSED |
+| GPU Bubble / Idle | 2.83 % | 6.06 % | +3.24 % (+114.4%) | REGRESSED |
+| Host Wait | 0.00 % | 2.26 % | +2.26 % (+100.0%) | REGRESSED |
+| Sync Stall | 2.12 ms | 3.14 ms | +1.02 ms (+48.0%) | REGRESSED |
+| Peak Allocated VRAM | 730.81 MiB | 730.81 MiB | +0.00 MiB (+0.0%) | NEUTRAL |
+| Mean Step Time | 46.77 ms | 43.36 ms | -3.41 ms (-7.3%) | IMPROVED |
 ```
 
-### 4. GitHub Actions CI Regression Gate Snippet
+### 3. GitHub Actions CI Regression Gate Snippet
 
 ```yaml
 name: GPU Performance Regression Gate
@@ -157,7 +170,7 @@ jobs:
 
 ## Cross-Validation Against Meta HTA
 
-Validate `kinetodiff` metrics side-by-side against Meta Holistic Trace Analysis (`HolisticTraceAnalysis`) on real PyTorch traces:
+Run `scripts/compare_hta.py` to validate `kinetodiff` metrics side-by-side against Meta Holistic Trace Analysis on any real PyTorch trace directory:
 
 ```bash
 python scripts/compare_hta.py \
@@ -169,27 +182,21 @@ python scripts/compare_hta.py \
 
 ---
 
-## Measured Benchmarks
+## Go Micro-Benchmarks (`pprof` Pass #2)
 
-Measured on **12th Gen Intel Core i7-12650H** (Windows amd64, Go 1.27.5) on a realistic **59.87 MiB** uncompressed (**4.34 MiB** gzipped) synthetic PyTorch Kineto training trace (`synth.ScaleLarge`, 600 steps × 28 layers):
+Measured on **12th Gen Intel Core i7-12650H** (Windows amd64, Go 1.27.5) on a **59.87 MiB** uncompressed (**4.34 MiB** gzipped) multi-step Kineto trace (`synth.ScaleLarge`, 600 steps × 28 layers):
 
-| Benchmark | Trace Size | Latency | Throughput | Alloc / op | Allocs / op |
-|---|---:|---:|---:|---:|---:|
-| `BenchmarkParseLargeTrace` (JSON streaming) | 59.87 MiB | **171.2 ms** | **366.7 MB/s** | 183.6 MiB | **764** |
-| `BenchmarkParseGzipLargeTrace` (`.json.gz`) | 59.87 MiB | **229.3 ms** | **273.8 MB/s** | 184.0 MiB | **8,299** |
-| `BenchmarkEndToEndLargeTrace` (Parse + Correlate + HTA Analyze + CallTree + Timeline + Diagnostics) | 59.87 MiB | **301.8 ms** | **208.0 MB/s** | 242.6 MiB | **35,293** |
+| Benchmark | Wave 1 | Wave 2 (`pprof` Pass #2) | Improvement |
+|---|---:|---:|---:|
+| `BenchmarkParseLargeTrace` (JSON streaming) | 366.7 MB/s (`171.2 ms`, 183.6 MiB alloc) | **477.0 MB/s** (**131.6 ms**, **41.7 MiB** alloc, 722 allocs) | **+30.1% faster, -77.3% alloc** |
+| `BenchmarkParseGzipLargeTrace` (`.json.gz`) | 273.8 MB/s (`229.3 ms`, 184.0 MiB alloc) | **328.9 MB/s** (**190.9 ms**, **42.7 MiB** alloc, 8,257 allocs) | **+20.1% faster, -76.8% alloc** |
+| `BenchmarkEndToEndLargeTrace` (Full pipeline + Per-Step) | 208.0 MB/s (`301.8 ms`, 242.6 MiB alloc) | **227.8 MB/s** (**275.6 ms**, **107.8 MiB** alloc, 35,885 allocs) | **+9.5% faster, -55.6% alloc** |
 
-Run locally:
-
-```bash
-go test -v -run '^$' -bench Benchmark -benchmem ./internal/analyze
-```
-
-### Fuzz & Correctness Verification
+### Verification & Fuzzing
 
 ```bash
 go vet ./...
-go test ./...
+go test -race -count=1 ./...    # verified passing on Linux amd64 & CI
 go test -fuzz=FuzzParseTrace -fuzztime=10s ./internal/parser
 go test -fuzz=FuzzSweepLine -fuzztime=10s ./internal/analyze
 ```
