@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/LynPtl/pt-go-kinetodiff/internal/parser"
+	"github.com/LynPtl/pt-go-kinetodiff/internal/trace"
 )
 
 func TestSweepLineExactUnionOverlapAndSubtract(t *testing.T) {
@@ -383,4 +384,141 @@ func FuzzSweepLine(f *testing.F) {
 			t.Fatalf("conservation violated: diff(%v) + inter(%v) != base(%v)", dd, iab, da)
 		}
 	})
+}
+
+func TestWave4BAnalyzeRegressionsAndRoofline(t *testing.T) {
+	// P1-1: ClipToSteps + SkipWarmupSteps=1 must exclude warmup memory spike, warmup-only kernel,
+	// warmup CallTree node, and clip spillover kernel durations consistently!
+	clipJSON := `{
+		"deviceProperties": [{
+			"id": 0, "name": "Tesla T4", "computeMajor": 7, "computeMinor": 5,
+			"numSms": 40, "maxThreadsPerMultiprocessor": 1024, "regsPerMultiprocessor": 65536,
+			"sharedMemPerMultiprocessor": 65536, "warpSize": 32
+		}],
+		"traceEvents": [
+			{"ph":"X","cat":"user_annotation","name":"ProfilerStep#1","pid":1,"tid":1,"ts":100,"dur":900},
+			{"ph":"X","cat":"cpu_op","name":"warmup_only_op","pid":1,"tid":1,"ts":150,"dur":300},
+			{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":200,"dur":20,"args":{"correlation":1}},
+			{"ph":"X","cat":"kernel","name":"warmup_kernel","pid":0,"tid":7,"ts":220,"dur":400,"args":{"device":0,"stream":7,"correlation":1}},
+			{"ph":"i","cat":"cpu_instant_event","name":"[memory]","pid":1,"tid":1,"ts":300,"args":{"Device Type":1,"Device Id":0,"Bytes":2147483648,"Total Allocated":2147483648,"Total Reserved":2147483648}},
+
+			{"ph":"X","cat":"user_annotation","name":"ProfilerStep#2","pid":1,"tid":1,"ts":2000,"dur":1000},
+			{"ph":"X","cat":"cpu_op","name":"aten::mm","pid":1,"tid":1,"ts":2050,"dur":100,"args":{"Input Dims":[[1024,1024],[1024,1024]],"External id":10}},
+			{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":2060,"dur":15,"args":{"correlation":2,"External id":10}},
+			{"ph":"X","cat":"kernel","name":"turing_fp16_s1688gemm_128x128","pid":0,"tid":7,"ts":2100,"dur":1500,"args":{"device":0,"stream":7,"correlation":2,"External id":10,"grid":[64,1,1],"block":[256,1,1],"registers per thread":64,"shared memory":16384}},
+			{"ph":"i","cat":"cpu_instant_event","name":"[memory]","pid":1,"tid":1,"ts":2200,"args":{"Device Type":1,"Device Id":0,"Bytes":268435456,"Total Allocated":268435456,"Total Reserved":300000000}}
+		]
+	}`
+	tr, err := parser.ParseReader(strings.NewReader(clipJSON))
+	if err != nil {
+		t.Fatalf("ParseBytes: %v", err)
+	}
+	opts := DefaultOptions()
+	opts.ClipToSteps = true
+	opts.SkipWarmupSteps = 1
+	rep := Analyze(tr, opts)
+
+	// Warmup 2 GiB memory spike must NOT leak into clipped MemorySummary (only 256 MiB inside Step 2).
+	if rep.Memory.PeakAllocatedBytes != 268435456 {
+		t.Fatalf("P1-1: warmup memory spike leaked into clipped report: got %d, want 268435456", rep.Memory.PeakAllocatedBytes)
+	}
+	// Warmup kernel must be absent, and Step 2 spillover kernel (2100..3600 clipped to 2000..3000) must be 900 us!
+	if len(rep.Kernels) != 1 || rep.Kernels[0].Name != "turing_fp16_s1688gemm_128x128" {
+		t.Fatalf("P1-1: expected only Step 2 kernel in clipped report, got %+v", rep.Kernels)
+	}
+	if math.Abs(rep.Kernels[0].TotalUs-900.0) > 1e-6 {
+		t.Fatalf("P1-1: spillover kernel duration = %.2f us, want 900.0 us", rep.Kernels[0].TotalUs)
+	}
+	// CallTree must NOT contain ProfilerStep#1 or warmup_only_op.
+	if rep.CallTree != nil {
+		for _, ch := range rep.CallTree.Children {
+			if ch.Name == "ProfilerStep#1" || ch.Name == "warmup_only_op" {
+				t.Fatalf("P1-1: skipped warmup node %q leaked into CallTree", ch.Name)
+			}
+		}
+	}
+
+	// B1 Roofline check on the same T4 trace (aten::mm 1024x1024x1024 in fp16 over 900 us):
+	// FLOPs = 2*1024^3 = 2.147483648e9; Bytes = 2*(3*1024^2) = 6,291,456; AI = 341.33 FLOPs/Byte > T4 ridge 216.7 -> compute_bound!
+	if !rep.Roofline.HasRoofline || len(rep.Roofline.Points) != 1 {
+		t.Fatalf("B1: expected 1 roofline point, got %+v", rep.Roofline)
+	}
+	pt := rep.Roofline.Points[0]
+	if pt.Bound != "compute_bound" || pt.Precision != "fp16" {
+		t.Fatalf("B1: expected fp16 compute_bound point, got %+v", pt)
+	}
+	if math.Abs(pt.ArithmeticIntensity-341.333) > 0.5 {
+		t.Fatalf("B1: AI = %.2f, want ~341.33", pt.ArithmeticIntensity)
+	}
+	if rep.Roofline.GPU.PeakFP16TFLOPS != 65.0 || rep.Roofline.GPU.PeakHBMBandwidthGBs != 300.0 {
+		t.Fatalf("B1: unexpected T4 GPU spec: %+v", rep.Roofline.GPU)
+	}
+
+	// P2-4: Clamped --skip-warmup-steps and 0-step --clip-to-steps emit warnings.
+	optsClamp := DefaultOptions()
+	optsClamp.ClipToSteps = true
+	optsClamp.SkipWarmupSteps = 99
+	repClamp := Analyze(tr, optsClamp)
+	if repClamp.SkippedWarmupSteps != 1 || len(repClamp.TraceStats.Warnings) == 0 {
+		t.Fatalf("P2-4: expected clamped warning, got skipped=%d warnings=%v", repClamp.SkippedWarmupSteps, repClamp.TraceStats.Warnings)
+	}
+	trNoSteps, _ := parser.ParseReader(strings.NewReader(`{"traceEvents":[{"ph":"X","cat":"kernel","name":"k","pid":0,"tid":7,"ts":10,"dur":100,"args":{"device":0,"stream":7}}]}`))
+	repNoSteps := Analyze(trNoSteps, opts)
+	if len(repNoSteps.TraceStats.Warnings) == 0 {
+		t.Fatalf("P2-4: expected warning when --clip-to-steps finds 0 steps")
+	}
+}
+
+func TestWave4BOccupancyLongestSampleSubpartitionAndOverflow(t *testing.T) {
+	// P1-4: Verify longest-duration KernelDetail sampling (first call tiny warmup grid=[1,1,1],
+	// second call main grid=[160,1,1]), 4-subpartition register occupancy, shmem granularity rounding,
+	// sm_87 maxBlocksPerSM=16, and overflow-safe int64 TotalBlocks.
+	dpT4 := &trace.DeviceProperty{
+		Name: "Tesla T4", ComputeMajor: 7, ComputeMinor: 5,
+		NumSMs: 40, MaxThreadsPerMP: 1024, RegsPerMP: 65536, SharedMemPerMP: 65536, WarpSize: 32,
+	}
+	// Overflowing grid must saturate safely to MaxInt64, never wrap negative!
+	ksOverflow := KernelStat{
+		Class: "compute", SampleGrid: [3]int32{2147483647, 2147483647, 2147483647},
+		SampleBlock: [3]int32{256, 1, 1}, RegistersPerThread: 32,
+	}
+	computeKernelHardwareMetrics(&ksOverflow, dpT4)
+	if ksOverflow.TotalBlocks <= 0 {
+		t.Fatalf("P1-4: grid multiplication overflowed to %d", ksOverflow.TotalBlocks)
+	}
+
+	// sm_87 (Orin) must cap maxBlocksPerSM at 16 (block=32 -> 1 warp -> 16 blocks = 16/48 warps = 33.33%).
+	dpOrin := &trace.DeviceProperty{
+		Name: "Orin", ComputeMajor: 8, ComputeMinor: 7,
+		NumSMs: 16, MaxThreadsPerMP: 1536, RegsPerMP: 65536, SharedMemPerMP: 167936, WarpSize: 32,
+	}
+	ksOrin := KernelStat{Class: "compute", SampleGrid: [3]int32{64, 1, 1}, SampleBlock: [3]int32{32, 1, 1}}
+	computeKernelHardwareMetrics(&ksOrin, dpOrin)
+	if ksOrin.OccupancyLimiter != "block_slots" || math.Abs(ksOrin.TheoreticalOccupancyPct-33.3333) > 0.1 {
+		t.Fatalf("P1-4: sm_87 occupancy = %.2f%% (%s), want ~33.33%% (block_slots)", ksOrin.TheoreticalOccupancyPct, ksOrin.OccupancyLimiter)
+	}
+
+	// sm_75 shmem 256B granularity rounding: 32769 bytes rounds up to 33024 -> only 1 block fits in 65536!
+	ksShmem := KernelStat{Class: "compute", SampleGrid: [3]int32{40, 1, 1}, SampleBlock: [3]int32{256, 1, 1}, SharedMemoryBytes: 32769}
+	computeKernelHardwareMetrics(&ksShmem, dpT4)
+	if ksShmem.OccupancyLimiter != "shared_memory" || math.Abs(ksShmem.TheoreticalOccupancyPct-25.0) > 0.1 {
+		t.Fatalf("P1-4: shmem rounding occupancy = %.2f%% (%s), want 25.0%% (shared_memory)", ksShmem.TheoreticalOccupancyPct, ksShmem.OccupancyLimiter)
+	}
+
+	// Longest-duration sampling: call 1 has dur=10us grid=[1,1,1], call 2 has dur=5000us grid=[160,1,1].
+	raw := `{
+		"deviceProperties":[{"id":0,"name":"Tesla T4","computeMajor":7,"computeMinor":5,"numSms":40,"maxThreadsPerMultiprocessor":1024,"regsPerMultiprocessor":65536,"sharedMemPerMultiprocessor":65536,"warpSize":32}],
+		"traceEvents":[
+			{"ph":"X","cat":"kernel","name":"my_gemm","pid":0,"tid":7,"ts":100,"dur":10,"args":{"device":0,"stream":7,"grid":[1,1,1],"block":[256,1,1],"registers per thread":32}},
+			{"ph":"X","cat":"kernel","name":"my_gemm","pid":0,"tid":7,"ts":200,"dur":5000,"args":{"device":0,"stream":7,"grid":[160,1,1],"block":[256,1,1],"registers per thread":32}}
+		]
+	}`
+	tr, err := parser.ParseReader(strings.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := Analyze(tr, DefaultOptions())
+	if len(rep.Kernels) != 1 || rep.Kernels[0].TotalBlocks != 160 || rep.Kernels[0].WaveEfficiencyPct != 100.0 {
+		t.Fatalf("P1-4: expected longest invocation grid=[160,1,1] (100%% wave eff), got %+v", rep.Kernels[0])
+	}
 }

@@ -108,6 +108,29 @@ func TestRealT4PyTorchTracesAndHTAParity(t *testing.T) {
 	if drSync.Executive.IdlePctDeltaPP < 2.0 {
 		t.Errorf("expected >2 pp idle jump in baseline->sync_leak diff, got %.2f pp", drSync.Executive.IdlePctDeltaPP)
 	}
+
+	// 7. Hardware Roofline Engine verification on real Tesla T4 Transformer trace!
+	if !base.Roofline.HasRoofline || base.Roofline.AnalyzedKernels < 5 {
+		t.Fatalf("expected Roofline analysis with >=5 kernels on real_baseline, got %+v", base.Roofline)
+	}
+	if base.Roofline.GPU.PeakFP16TFLOPS != 65.0 || base.Roofline.GPU.PeakHBMBandwidthGBs != 300.0 {
+		t.Errorf("expected Tesla T4 roofline spec (65 TFLOPS, 300 GB/s), got %+v", base.Roofline.GPU)
+	}
+	if base.Roofline.ComputeBoundCount == 0 || base.Roofline.MemoryBoundCount == 0 {
+		t.Errorf("expected both compute-bound (GEMM/FMHA) and memory-bound (LayerNorm/elementwise) kernels on real_baseline, got compute=%d mem=%d",
+			base.Roofline.ComputeBoundCount, base.Roofline.MemoryBoundCount)
+	}
+	if base.Roofline.WeightedTFLOPS <= 5.0 || base.Roofline.WeightedTFLOPS > 80.0 {
+		t.Errorf("unexpected real T4 weighted TFLOPS: %.2f", base.Roofline.WeightedTFLOPS)
+	}
+	t.Logf("Real T4 Roofline: %d kernels (%d compute-bound, %d memory-bound), weighted=%.2f TFLOPS (%.1f%% MFU), mean AI=%.1f F/B",
+		base.Roofline.AnalyzedKernels, base.Roofline.ComputeBoundCount, base.Roofline.MemoryBoundCount,
+		base.Roofline.WeightedTFLOPS, base.Roofline.WeightedMFUPct, base.Roofline.MeanIntensity)
+	for i := 0; i < len(base.Roofline.Points) && i < 6; i++ {
+		p := base.Roofline.Points[i]
+		t.Logf("  Roofline[%d]: %s (%s, %s) -> %.2f TFLOPS (%.1f%% MFU), AI=%.1f F/B, %.1f GB/s [%s]",
+			i, p.KernelName[:min(42, len(p.KernelName))], p.OwnerOp, p.Precision, p.AchievedTFLOPS, p.HardwareMFUPct, p.ArithmeticIntensity, p.AchievedBandwidthGBs, p.Bound)
+	}
 }
 
 func TestRealT4ClipToStepsHTAParity(t *testing.T) {

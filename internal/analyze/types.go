@@ -319,5 +319,6 @@ type Report struct {
 	SyncCalls          []SyncCallStat         `json:"sync_calls,omitempty"`
 	CallTree           *CallTreeNode          `json:"call_tree,omitempty"`
 	Timeline           TimelineData           `json:"timeline"`
+	Roofline           RooflineSummary        `json:"roofline"`
 	Findings           []Finding              `json:"findings"`
 }

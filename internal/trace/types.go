@@ -268,6 +268,9 @@ type DeviceProperty struct {
 	SharedMemPerBlock  int    `json:"sharedMemPerBlock"`
 	SharedMemPerMP     int    `json:"sharedMemPerMultiprocessor"`
 	NumSMs             int    `json:"numSms"`
+	MemoryClockRate    int64  `json:"memoryClockRate,omitempty"`
+	MemoryBusWidth     int    `json:"memoryBusWidth,omitempty"`
+	ClockRate          int64  `json:"clockRate,omitempty"`
 	DeviceType         string `json:"deviceType,omitempty"`
 }
 

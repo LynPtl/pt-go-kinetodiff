@@ -1,6 +1,7 @@
 package analyze
 
 import (
+	"fmt"
 	"math"
 	"sort"
 
@@ -52,10 +53,16 @@ func Analyze(tr *trace.Trace, opts Options) *Report {
 	hasClipHostBounds := false
 	hasClipGPUBounds := false
 	effectiveSkip := 0
+	if opts.ClipToSteps && len(rawSteps) == 0 {
+		rep.TraceStats.Warnings = append(rep.TraceStats.Warnings,
+			"--clip-to-steps requested but no ProfilerStep#* events found; analyzing full trace")
+	}
 	if opts.ClipToSteps && len(rawSteps) > 0 {
 		effectiveSkip = opts.SkipWarmupSteps
 		if effectiveSkip >= len(rawSteps) {
 			effectiveSkip = len(rawSteps) - 1
+			rep.TraceStats.Warnings = append(rep.TraceStats.Warnings,
+				fmt.Sprintf("--skip-warmup-steps=%d exceeds total steps (%d); clamped to %d", opts.SkipWarmupSteps, len(rawSteps), effectiveSkip))
 		}
 		retained := rawSteps[effectiveSkip:]
 		clipStart := math.Inf(1)
@@ -109,12 +116,19 @@ func Analyze(tr *trace.Trace, opts Options) *Report {
 				hasClipGPUBounds = true
 			}
 		}
-	} else if opts.SkipWarmupSteps > 0 && len(rawSteps) > 0 {
-		effectiveSkip = opts.SkipWarmupSteps
-		if effectiveSkip >= len(rawSteps) {
-			effectiveSkip = len(rawSteps) - 1
+	} else if opts.SkipWarmupSteps > 0 {
+		if len(rawSteps) == 0 {
+			rep.TraceStats.Warnings = append(rep.TraceStats.Warnings,
+				fmt.Sprintf("--skip-warmup-steps=%d ignored: no ProfilerStep#* events found", opts.SkipWarmupSteps))
+		} else {
+			effectiveSkip = opts.SkipWarmupSteps
+			if effectiveSkip >= len(rawSteps) {
+				effectiveSkip = len(rawSteps) - 1
+				rep.TraceStats.Warnings = append(rep.TraceStats.Warnings,
+					fmt.Sprintf("--skip-warmup-steps=%d exceeds total steps (%d); clamped to %d", opts.SkipWarmupSteps, len(rawSteps), effectiveSkip))
+			}
+			rep.SkippedWarmupSteps = effectiveSkip
 		}
-		rep.SkippedWarmupSteps = effectiveSkip
 	}
 
 	// Global trace wall bounds & device GPU event bucketing.
@@ -124,6 +138,10 @@ func Analyze(tr *trace.Trace, opts Options) *Report {
 	gpuEnd := math.Inf(-1)
 
 	devGPUEvents := make(map[int32][]int32, 4)
+	var gpuIncluded []bool
+	if len(clipWindows) > 0 {
+		gpuIncluded = make([]bool, len(events))
+	}
 
 	for i := range events {
 		ev := &events[i]
@@ -151,6 +169,12 @@ func Analyze(tr *trace.Trace, opts Options) *Report {
 				} else if ev.End() <= clipWindows[0].Start || ev.TS >= clipWindows[len(clipWindows)-1].End {
 					continue
 				}
+			}
+			if len(clipWindows) > 0 {
+				if intersectSingleWindow(clipWindows, ev.TS, ev.End()) <= 0 {
+					continue
+				}
+				gpuIncluded[i] = true
 			}
 			dev := ev.Device
 			if !ev.HasDevice() {
@@ -547,16 +571,19 @@ func Analyze(tr *trace.Trace, opts Options) *Report {
 	rep.Steps = buildStepSummary(tr, rawSteps, devStepData, effectiveSkip)
 
 	// Per-kernel (with occupancy, wave efficiency, bandwidth), small-kernel, per-CPU-op, and sync breakdowns.
-	buildKernelAndOpBreakdowns(rep, tr, idx, devPropsByID, clipWindows)
+	buildKernelAndOpBreakdowns(rep, tr, idx, devPropsByID, gpuIncluded, clipWindows)
 
 	// Memory peak & spike attribution + per-device downsampled memory timeline + running-sum fallback.
-	buildMemorySummary(rep, tr, idx)
+	buildMemorySummary(rep, tr, idx, clipWindows)
 
 	// Aggregated hierarchical Call-Tree / Flamegraph (full rollup up to depth 128).
-	rep.CallTree = buildCallTree(tr, idx)
+	rep.CallTree = buildCallTree(tr, idx, gpuIncluded, clipWindows)
 
 	// Compact interactive Timeline payload.
-	rep.Timeline = buildTimelineData(rep, tr, idx, allBubbles, opts.MaxTimelineSpans, clipWindows)
+	rep.Timeline = buildTimelineData(rep, tr, idx, allBubbles, opts.MaxTimelineSpans, gpuIncluded, clipWindows)
+
+	// Hardware Roofline & Arithmetic Intensity Engine.
+	rep.Roofline = buildRooflineSummary(tr, idx, gpuIncluded, clipWindows)
 
 	// Automated Root-Cause Diagnosis Engine.
 	rep.Findings = diagnose(rep)
@@ -653,22 +680,23 @@ func overlapsClipWindows(clipWindows []Interval, start, end float64) bool {
 	return intersectSingleWindow(clipWindows, start, end) > 0
 }
 
-func buildKernelAndOpBreakdowns(rep *Report, tr *trace.Trace, idx *correlate.Index, devPropsByID map[int32]*trace.DeviceProperty, clipWindows []Interval) {
+func buildKernelAndOpBreakdowns(rep *Report, tr *trace.Trace, idx *correlate.Index, devPropsByID map[int32]*trace.DeviceProperty, gpuIncluded []bool, clipWindows []Interval) {
 	type kernelAcc struct {
-		name      string
-		class     string
-		durs      []float64
-		totalUs   float64
-		latSum    float64
-		latCount  int
-		bytes     int64
-		regs      int32
-		shmem     int32
-		grid      [3]int32
-		block     [3]int32
-		deviceID  int32
-		hasDetail bool
-		owners    map[string]int
+		name         string
+		class        string
+		durs         []float64
+		totalUs      float64
+		latSum       float64
+		latCount     int
+		bytes        int64
+		regs         int32
+		shmem        int32
+		grid         [3]int32
+		block        [3]int32
+		deviceID     int32
+		hasDetail    bool
+		maxDetailDur float64
+		owners       map[string]int
 	}
 
 	type opAcc struct {
@@ -717,8 +745,17 @@ func buildKernelAndOpBreakdowns(rep *Report, tr *trace.Trace, idx *correlate.Ind
 		if ev.Phase != trace.PhaseComplete {
 			continue
 		}
-		if len(clipWindows) > 0 && !overlapsClipWindows(clipWindows, ev.TS, ev.End()) {
-			continue
+		effDur := ev.Dur
+		if len(clipWindows) > 0 {
+			if ev.Kind.IsGPU() {
+				if !gpuIncluded[i] {
+					continue
+				}
+			}
+			effDur = intersectSingleWindow(clipWindows, ev.TS, ev.End())
+			if effDur <= 0 {
+				continue
+			}
 		}
 
 		// CPU Op aggregation
@@ -729,8 +766,12 @@ func buildKernelAndOpBreakdowns(rep *Report, tr *trace.Trace, idx *correlate.Ind
 			}
 			oa := getOp(name)
 			oa.calls++
-			oa.totalCPUUs += ev.Dur
-			oa.selfCPUUs += idx.SelfTimeUs[i]
+			oa.totalCPUUs += effDur
+			selfUs := idx.SelfTimeUs[i]
+			if len(clipWindows) > 0 && selfUs > effDur {
+				selfUs = effDur
+			}
+			oa.selfCPUUs += selfUs
 			if oa.inputDimsSamp == "" && ev.InputDimsID != 0 {
 				oa.inputDimsSamp = tr.Strings.Get(ev.InputDimsID)
 			}
@@ -740,9 +781,9 @@ func buildKernelAndOpBreakdowns(rep *Report, tr *trace.Trace, idx *correlate.Ind
 		if ev.Kind == trace.KindCUDARuntime || ev.Kind == trace.KindCUDADriver {
 			name := tr.EventName(*ev)
 			if isLaunchAPI(name) {
-				smallStats.HostLaunchTotalUs += ev.Dur
+				smallStats.HostLaunchTotalUs += effDur
 				if owner := idx.OwnerCPUOp[i]; owner >= 0 {
-					getOp(tr.EventName(events[owner])).hostLaunchUs += ev.Dur
+					getOp(tr.EventName(events[owner])).hostLaunchUs += effDur
 				}
 			}
 			if ev.IsSync() {
@@ -751,7 +792,7 @@ func buildKernelAndOpBreakdowns(rep *Report, tr *trace.Trace, idx *correlate.Ind
 					ownerName = tr.EventName(events[owner])
 					oa := getOp(ownerName)
 					oa.syncCount++
-					oa.syncTotalUs += ev.Dur
+					oa.syncTotalUs += effDur
 				}
 				key := name + "\x00" + ownerName
 				sa, ok := syncMap[key]
@@ -764,9 +805,9 @@ func buildKernelAndOpBreakdowns(rep *Report, tr *trace.Trace, idx *correlate.Ind
 					syncMap[key] = sa
 				}
 				sa.calls++
-				sa.totalUs += ev.Dur
-				if ev.Dur > sa.maxUs {
-					sa.maxUs = ev.Dur
+				sa.totalUs += effDur
+				if effDur > sa.maxUs {
+					sa.maxUs = effDur
 				}
 			}
 		}
@@ -787,10 +828,18 @@ func buildKernelAndOpBreakdowns(rep *Report, tr *trace.Trace, idx *correlate.Ind
 				}
 				kMap[ev.NameID] = ka
 			}
-			ka.durs = append(ka.durs, ev.Dur)
-			ka.totalUs += ev.Dur
-			ka.bytes += ev.Bytes
-			if !ka.hasDetail {
+			ka.durs = append(ka.durs, effDur)
+			ka.totalUs += effDur
+			if ev.Bytes > 0 {
+				if len(clipWindows) > 0 && ev.Dur > 0 && effDur < ev.Dur {
+					ka.bytes += int64(math.Round(float64(ev.Bytes) * (effDur / ev.Dur)))
+				} else {
+					ka.bytes += ev.Bytes
+				}
+			}
+			// Sample KernelDetail from the longest-duration invocation so tiny warmup shapes
+			// never poison occupancy/wave efficiency metrics (Wave 4B P1-4).
+			if !ka.hasDetail || effDur > ka.maxDetailDur {
 				if kd, ok := tr.KernelDetailFor(*ev); ok {
 					ka.regs = kd.RegistersPerThread
 					ka.shmem = kd.SharedMemory
@@ -798,6 +847,7 @@ func buildKernelAndOpBreakdowns(rep *Report, tr *trace.Trace, idx *correlate.Ind
 					ka.block = kd.Block
 					ka.deviceID = dev
 					ka.hasDetail = true
+					ka.maxDetailDur = effDur
 				}
 			}
 			if lat := idx.LaunchLatencyUs[i]; !math.IsNaN(lat) && lat >= 0 {
@@ -808,15 +858,15 @@ func buildKernelAndOpBreakdowns(rep *Report, tr *trace.Trace, idx *correlate.Ind
 			// Small-kernel fragmentation metrics (computed on kernel events).
 			if ev.Kind == trace.KindKernel {
 				smallStats.TotalKernels++
-				totalKernelDur += ev.Dur
-				if ev.Dur < 10.0 {
+				totalKernelDur += effDur
+				if effDur < 10.0 {
 					smallStats.Under10UsCount++
 				}
-				if ev.Dur < 20.0 {
+				if effDur < 20.0 {
 					smallStats.Under20UsCount++
-					under20UsTime += ev.Dur
+					under20UsTime += effDur
 				}
-				if ev.Dur < 50.0 {
+				if effDur < 50.0 {
 					smallStats.Under50UsCount++
 				}
 			}
@@ -826,8 +876,8 @@ func buildKernelAndOpBreakdowns(rep *Report, tr *trace.Trace, idx *correlate.Ind
 				ka.owners[ownerName]++
 				oa := getOp(ownerName)
 				oa.gpuCount++
-				oa.gpuTotalUs += ev.Dur
-				if ev.Kind == trace.KindKernel && ev.Dur < 20.0 {
+				oa.gpuTotalUs += effDur
+				if ev.Kind == trace.KindKernel && effDur < 20.0 {
 					oa.smallCount++
 				}
 			}
@@ -1019,7 +1069,7 @@ func computeKernelHardwareMetrics(ks *KernelStat, dp *trace.DeviceProperty) {
 		ks.AchievedBandwidthGBs = sanitizeFloat(float64(ks.TotalBytes) / (ks.TotalUs * 1000.0))
 	}
 
-	// Grid total blocks.
+	// Grid total blocks (overflow-safe int64 multiplication).
 	if ks.SampleGrid[0] > 0 {
 		gx := int64(ks.SampleGrid[0])
 		gy := int64(ks.SampleGrid[1])
@@ -1030,7 +1080,7 @@ func computeKernelHardwareMetrics(ks *KernelStat, dp *trace.DeviceProperty) {
 		if gz <= 0 {
 			gz = 1
 		}
-		ks.TotalBlocks = gx * gy * gz
+		ks.TotalBlocks = mulInt64Safe(mulInt64Safe(gx, gy), gz)
 	}
 
 	if dp == nil || dp.MaxThreadsPerMP <= 0 || ks.SampleBlock[0] <= 0 {
@@ -1040,19 +1090,20 @@ func computeKernelHardwareMetrics(ks *KernelStat, dp *trace.DeviceProperty) {
 	if warpSize <= 0 {
 		warpSize = 32
 	}
-	bx := int(ks.SampleBlock[0])
-	by := int(ks.SampleBlock[1])
+	bx := int64(ks.SampleBlock[0])
+	by := int64(ks.SampleBlock[1])
 	if by <= 0 {
 		by = 1
 	}
-	bz := int(ks.SampleBlock[2])
+	bz := int64(ks.SampleBlock[2])
 	if bz <= 0 {
 		bz = 1
 	}
-	threadsPerBlock := bx * by * bz
-	if threadsPerBlock <= 0 || threadsPerBlock > dp.MaxThreadsPerMP {
+	tpb64 := mulInt64Safe(mulInt64Safe(bx, by), bz)
+	if tpb64 <= 0 || tpb64 > int64(dp.MaxThreadsPerMP) {
 		return
 	}
+	threadsPerBlock := int(tpb64)
 
 	warpsPerBlock := (threadsPerBlock + warpSize - 1) / warpSize
 	maxWarpsPerSM := dp.MaxThreadsPerMP / warpSize
@@ -1060,11 +1111,11 @@ func computeKernelHardwareMetrics(ks *KernelStat, dp *trace.DeviceProperty) {
 		return
 	}
 
-	// Architecture-aware max resident blocks per SM (sm_75 Turing = 16, sm_86/89 = 16/24, sm_80/90 = 32).
+	// Architecture-aware max resident blocks per SM (sm_75 Turing = 16, sm_86/87 = 16, sm_89 = 24, sm_80/90/100 = 32).
 	maxBlocksPerSM := 32
 	if dp.ComputeMajor == 7 && dp.ComputeMinor == 5 {
 		maxBlocksPerSM = 16
-	} else if dp.ComputeMajor == 8 && dp.ComputeMinor == 6 {
+	} else if dp.ComputeMajor == 8 && (dp.ComputeMinor == 6 || dp.ComputeMinor == 7) {
 		maxBlocksPerSM = 16
 	} else if dp.ComputeMajor == 8 && dp.ComputeMinor == 9 {
 		maxBlocksPerSM = 24
@@ -1078,26 +1129,39 @@ func computeKernelHardwareMetrics(ks *KernelStat, dp *trace.DeviceProperty) {
 	}
 	activeBlocks := blocksByThreads
 
-	// Register limit (256-register allocation granularity per warp on NVIDIA GPUs).
+	// NVIDIA 4-subpartition register-file occupancy (256-register allocation granularity per warp).
 	if ks.RegistersPerThread > 0 && dp.RegsPerMP > 0 {
 		regsPerWarp := int(ks.RegistersPerThread) * warpSize
 		regsPerWarp = ((regsPerWarp + 255) / 256) * 256
-		regsPerBlock := regsPerWarp * warpsPerBlock
-		if regsPerBlock > 0 {
-			blocksByRegs := dp.RegsPerMP / regsPerBlock
-			if blocksByRegs < activeBlocks {
-				activeBlocks = blocksByRegs
+		if regsPerWarp > 0 {
+			regsPerSub := dp.RegsPerMP / 4
+			if regsPerSub >= regsPerWarp {
+				maxWarpsByRegs := (regsPerSub / regsPerWarp) * 4
+				blocksByRegs := maxWarpsByRegs / warpsPerBlock
+				if blocksByRegs < activeBlocks {
+					activeBlocks = blocksByRegs
+					limiter = "registers"
+				}
+			} else {
+				activeBlocks = 0
 				limiter = "registers"
 			}
 		}
 	}
 
-	// Shared memory limit.
+	// Shared memory limit with hardware allocation granularity rounding (256B on sm_7x, 128B on sm_8x+).
 	if ks.SharedMemoryBytes > 0 && dp.SharedMemPerMP > 0 {
-		blocksByShmem := dp.SharedMemPerMP / int(ks.SharedMemoryBytes)
-		if blocksByShmem < activeBlocks {
-			activeBlocks = blocksByShmem
-			limiter = "shared_memory"
+		gran := 128
+		if dp.ComputeMajor == 7 {
+			gran = 256
+		}
+		roundedShmem := ((int(ks.SharedMemoryBytes) + gran - 1) / gran) * gran
+		if roundedShmem > 0 {
+			blocksByShmem := dp.SharedMemPerMP / roundedShmem
+			if blocksByShmem < activeBlocks {
+				activeBlocks = blocksByShmem
+				limiter = "shared_memory"
+			}
 		}
 	}
 
@@ -1112,19 +1176,42 @@ func computeKernelHardwareMetrics(ks *KernelStat, dp *trace.DeviceProperty) {
 	ks.TheoreticalOccupancyPct = sanitizeFloat(occ)
 	ks.OccupancyLimiter = limiter
 
-	// Wave quantization efficiency across SMs.
+	// Wave quantization efficiency across SMs (overflow-safe).
 	if ks.TotalBlocks > 0 && dp.NumSMs > 0 {
-		fullWave := int64(dp.NumSMs) * int64(activeBlocks)
+		fullWave := mulInt64Safe(int64(dp.NumSMs), int64(activeBlocks))
 		if fullWave > 0 {
-			waves := (ks.TotalBlocks + fullWave - 1) / fullWave
-			if waves > 0 {
-				ks.WaveEfficiencyPct = sanitizeFloat(float64(ks.TotalBlocks) / float64(waves*fullWave) * 100.0)
+			waves := (ks.TotalBlocks-1)/fullWave + 1
+			waveCap := mulInt64Safe(waves, fullWave)
+			if waves > 0 && waveCap > 0 {
+				ks.WaveEfficiencyPct = sanitizeFloat(float64(ks.TotalBlocks) / float64(waveCap) * 100.0)
 			}
 		}
 	}
 }
 
-func buildMemorySummary(rep *Report, tr *trace.Trace, idx *correlate.Index) {
+func mulInt64Safe(a, b int64) int64 {
+	if a <= 0 || b <= 0 {
+		return 0
+	}
+	if a > math.MaxInt64/b {
+		return math.MaxInt64
+	}
+	return a * b
+}
+
+func pointInClipWindows(clipWindows []Interval, ts float64) bool {
+	if len(clipWindows) == 0 {
+		return true
+	}
+	for _, w := range clipWindows {
+		if ts >= w.Start && ts <= w.End {
+			return true
+		}
+	}
+	return false
+}
+
+func buildMemorySummary(rep *Report, tr *trace.Trace, idx *correlate.Index, clipWindows []Interval) {
 	if len(tr.MemoryEvents) == 0 {
 		return
 	}
@@ -1138,7 +1225,6 @@ func buildMemorySummary(rep *Report, tr *trace.Trace, idx *correlate.Index) {
 	}
 
 	byDev := make(map[int32][]trace.MemoryEvent, 4)
-	totalFiltered := 0
 	for _, m := range tr.MemoryEvents {
 		// When GPU memory events exist, exclude CPU (DeviceType==0) and unknown-device CPU events (DeviceType<0 && Device<0).
 		if hasGPU && (m.DeviceType == 0 || (m.DeviceType < 0 && m.Device < 0)) {
@@ -1146,9 +1232,8 @@ func buildMemorySummary(rep *Report, tr *trace.Trace, idx *correlate.Index) {
 		}
 		dev := m.Device
 		byDev[dev] = append(byDev[dev], m)
-		totalFiltered++
 	}
-	if totalFiltered == 0 {
+	if len(byDev) == 0 {
 		return
 	}
 
@@ -1173,37 +1258,52 @@ func buildMemorySummary(rep *Report, tr *trace.Trace, idx *correlate.Index) {
 
 	results := make([]devMemResult, 0, len(devKeys))
 	bestDevIdx := 0
+	totalFiltered := 0
 
 	for _, dev := range devKeys {
-		evs := byDev[dev]
-		sort.SliceStable(evs, func(i, j int) bool {
-			return evs[i].TS < evs[j].TS
+		allEvs := byDev[dev]
+		sort.SliceStable(allEvs, func(i, j int) bool {
+			return allEvs[i].TS < allEvs[j].TS
 		})
 
 		hasExplicitTotal := false
-		for _, m := range evs {
+		for _, m := range allEvs {
 			if m.TotalAllocated > 0 || m.TotalReserved > 0 {
 				hasExplicitTotal = true
 				break
 			}
 		}
 
-		allocSeries := make([]int64, len(evs))
-		resSeries := make([]int64, len(evs))
+		// Accumulate running sum across all events so pre-window baseline is preserved,
+		// then retain only events falling within clipWindows (if active).
+		evs := make([]trace.MemoryEvent, 0, len(allEvs))
+		allocSeries := make([]int64, 0, len(allEvs))
+		resSeries := make([]int64, 0, len(allEvs))
 		var running int64
-		for i, m := range evs {
+		for _, m := range allEvs {
+			var allocVal, resVal int64
 			if hasExplicitTotal {
-				allocSeries[i] = m.TotalAllocated
-				resSeries[i] = m.TotalReserved
+				allocVal = m.TotalAllocated
+				resVal = m.TotalReserved
 			} else {
 				running += m.Bytes
 				if running < 0 {
 					running = 0
 				}
-				allocSeries[i] = running
-				resSeries[i] = running
+				allocVal = running
+				resVal = running
 			}
+			if !pointInClipWindows(clipWindows, m.TS) {
+				continue
+			}
+			evs = append(evs, m)
+			allocSeries = append(allocSeries, allocVal)
+			resSeries = append(resSeries, resVal)
 		}
+		if len(evs) == 0 {
+			continue
+		}
+		totalFiltered += len(evs)
 
 		var dms DeviceMemorySummary
 		dms.DeviceID = dev
@@ -1294,6 +1394,9 @@ func buildMemorySummary(rep *Report, tr *trace.Trace, idx *correlate.Index) {
 		}
 	}
 
+	if len(results) == 0 {
+		return
+	}
 	best := results[bestDevIdx]
 	ms := MemorySummary{
 		HasMemoryEvents:     true,
@@ -1332,7 +1435,7 @@ func buildMemorySummary(rep *Report, tr *trace.Trace, idx *correlate.Index) {
 	rep.Memory = ms
 }
 
-func buildCallTree(tr *trace.Trace, idx *correlate.Index) *CallTreeNode {
+func buildCallTree(tr *trace.Trace, idx *correlate.Index, gpuIncluded []bool, clipWindows []Interval) *CallTreeNode {
 	events := tr.Events
 	n := len(events)
 	if n == 0 {
@@ -1342,6 +1445,8 @@ func buildCallTree(tr *trace.Trace, idx *correlate.Index) *CallTreeNode {
 	childrenOf := make([][]int32, n)
 	gpuDurOf := make([]float64, n)
 	syncDurOf := make([]float64, n)
+	effDurOf := make([]float64, n)
+	includedHost := make([]bool, n)
 	var roots []int32
 
 	for i := range events {
@@ -1350,29 +1455,61 @@ func buildCallTree(tr *trace.Trace, idx *correlate.Index) *CallTreeNode {
 			continue
 		}
 		if ev.Kind.IsGPU() {
+			if len(clipWindows) > 0 && !gpuIncluded[i] {
+				continue
+			}
+			d := ev.Dur
+			if len(clipWindows) > 0 {
+				d = intersectSingleWindow(clipWindows, ev.TS, ev.End())
+				if d <= 0 {
+					continue
+				}
+			}
 			if owner := idx.OwnerCPUOp[i]; owner >= 0 {
-				gpuDurOf[owner] += ev.Dur
+				gpuDurOf[owner] += d
 			}
 			continue
 		}
 		if ev.Kind == trace.KindCUDARuntime || ev.Kind == trace.KindCUDADriver {
 			if ev.IsSync() {
+				d := ev.Dur
+				if len(clipWindows) > 0 {
+					d = intersectSingleWindow(clipWindows, ev.TS, ev.End())
+					if d <= 0 {
+						continue
+					}
+				}
 				if owner := idx.OwnerCPUOp[i]; owner >= 0 {
-					syncDurOf[owner] += ev.Dur
+					syncDurOf[owner] += d
 				}
 			}
 			continue
 		}
 		if ev.Kind == trace.KindCPUOp || ev.Kind == trace.KindUserAnnotation || ev.Kind == trace.KindPythonFunc {
-			p := idx.ParentIdx[i]
-			for p >= 0 && (events[p].Kind == trace.KindCUDARuntime || events[p].Kind == trace.KindCUDADriver) {
-				p = idx.ParentIdx[p]
+			d := ev.Dur
+			if len(clipWindows) > 0 {
+				d = intersectSingleWindow(clipWindows, ev.TS, ev.End())
+				if d <= 0 {
+					continue
+				}
 			}
-			if p >= 0 {
-				childrenOf[p] = append(childrenOf[p], int32(i))
-			} else {
-				roots = append(roots, int32(i))
-			}
+			effDurOf[i] = d
+			includedHost[i] = true
+		}
+	}
+
+	for i := range events {
+		if !includedHost[i] {
+			continue
+		}
+		p := idx.ParentIdx[i]
+		for p >= 0 && (!includedHost[p] || events[p].Kind == trace.KindCUDARuntime || events[p].Kind == trace.KindCUDADriver) {
+			p = idx.ParentIdx[p]
+		}
+		if p >= 0 {
+			childrenOf[p] = append(childrenOf[p], int32(i))
+		} else {
+			roots = append(roots, int32(i))
 		}
 	}
 
@@ -1430,8 +1567,13 @@ func buildCallTree(tr *trace.Trace, idx *correlate.Index) *CallTreeNode {
 			parent.childMap[name] = ag
 		}
 		ag.node.Calls++
-		ag.node.TotalCPUUs += ev.Dur
-		ag.node.SelfCPUUs += idx.SelfTimeUs[evIdx]
+		d := effDurOf[evIdx]
+		ag.node.TotalCPUUs += d
+		selfUs := idx.SelfTimeUs[evIdx]
+		if len(clipWindows) > 0 && selfUs > d {
+			selfUs = d
+		}
+		ag.node.SelfCPUUs += selfUs
 
 		subGPU := gpuDurOf[evIdx]
 		subSync := syncDurOf[evIdx]
@@ -1455,7 +1597,7 @@ func buildCallTree(tr *trace.Trace, idx *correlate.Index) *CallTreeNode {
 
 	for _, rIdx := range roots {
 		cg, cs := walk(rIdx, rootAgg, 1)
-		rootAgg.node.TotalCPUUs += events[rIdx].Dur
+		rootAgg.node.TotalCPUUs += effDurOf[rIdx]
 		rootAgg.node.GPUUs += cg
 		rootAgg.node.SyncUs += cs
 		rootAgg.node.Calls++
@@ -1499,7 +1641,7 @@ func buildCallTree(tr *trace.Trace, idx *correlate.Index) *CallTreeNode {
 	return materialize(rootAgg, 0)
 }
 
-func buildTimelineData(rep *Report, tr *trace.Trace, idx *correlate.Index, bubbles []BubbleEvent, maxSpans int, clipWindows []Interval) TimelineData {
+func buildTimelineData(rep *Report, tr *trace.Trace, idx *correlate.Index, bubbles []BubbleEvent, maxSpans int, gpuIncluded []bool, clipWindows []Interval) TimelineData {
 	events := tr.Events
 	base := rep.GPUStartUs
 
@@ -1507,7 +1649,7 @@ func buildTimelineData(rep *Report, tr *trace.Trace, idx *correlate.Index, bubbl
 	for i := range events {
 		ev := &events[i]
 		if ev.Phase == trace.PhaseComplete && ev.Kind.IsGPU() && ev.Dur > 0 {
-			if len(clipWindows) > 0 && !overlapsClipWindows(clipWindows, ev.TS, ev.End()) {
+			if len(clipWindows) > 0 && !gpuIncluded[i] {
 				continue
 			}
 			gpuIndices = append(gpuIndices, int32(i))

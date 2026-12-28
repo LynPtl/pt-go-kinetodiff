@@ -160,6 +160,7 @@ func diagnose(r *Report) []Finding {
 	if len(r.DeviceProps) > 0 && len(r.Kernels) > 0 {
 		var occEv []string
 		var occShareSum float64
+		totalOccMatches := 0
 		for _, k := range r.Kernels {
 			if k.Class != "compute" || k.ShareOfActivePct < 4.0 {
 				continue
@@ -167,6 +168,7 @@ func diagnose(r *Report) []Finding {
 			lowOcc := k.TheoreticalOccupancyPct > 0 && k.TheoreticalOccupancyPct < 30.0
 			lowWave := k.WaveEfficiencyPct > 0 && k.WaveEfficiencyPct < 55.0
 			if lowOcc || lowWave {
+				totalOccMatches++
 				occShareSum += k.ShareOfActivePct
 				if len(occEv) < 4 {
 					occEv = append(occEv, fmt.Sprintf("%s (%.1f%% share): occ=%.1f%% (limit=%s), wave=%.1f%%, grid=%v block=%v regs=%d shmem=%s",
@@ -175,7 +177,7 @@ func diagnose(r *Report) []Finding {
 				}
 			}
 		}
-		if len(occEv) > 0 {
+		if totalOccMatches > 0 {
 			sev := SeverityInfo
 			if occShareSum >= 25.0 {
 				sev = SeverityWarn
@@ -185,10 +187,33 @@ func diagnose(r *Report) []Finding {
 				Severity:       sev,
 				Category:       "GPU Hardware Efficiency",
 				Title:          "Low Theoretical Occupancy or SM Wave Quantization Detected",
-				Metric:         fmt.Sprintf("%d hotspot kernels (%.1f%% active GPU share)", len(occEv), occShareSum),
+				Metric:         fmt.Sprintf("%d hotspot kernels (%.1f%% active GPU share)", totalOccMatches, occShareSum),
 				Summary:        "One or more major compute kernels under-utilize GPU SMs due to register/shared-memory occupancy limits or partial tail waves.",
 				Evidence:       occEv,
 				Recommendation: "Increase batch/sequence tiling to fill all SMs (avoid grid < numSms), tune Triton num_warps/num_stages or block dimensions to reduce register/shared-memory pressure, or pad GEMM dimensions to multiples of 8/16/64 for Tensor Core wave alignment.",
+			})
+		}
+	}
+
+	// 5b. Hardware Roofline / Low MFU Advisor
+	if r.Roofline.HasRoofline && r.Roofline.AnalyzedKernels > 0 && r.Roofline.TotalKernelUs >= 1000.0 {
+		var lowMfuEv []string
+		for _, p := range r.Roofline.Points {
+			if p.Bound == "compute_bound" && p.HardwareMFUPct < 25.0 && p.TotalUs >= 500.0 && len(lowMfuEv) < 3 {
+				lowMfuEv = append(lowMfuEv, fmt.Sprintf("%s (%s, %s): %.1f TFLOPS (%.1f%% MFU, AI=%.1f F/B, %s)",
+					shortName(p.KernelName, 36), p.OwnerOp, p.Precision, p.AchievedTFLOPS, p.HardwareMFUPct, p.ArithmeticIntensity, p.InputDimsSample))
+			}
+		}
+		if len(lowMfuEv) > 0 {
+			findings = append(findings, Finding{
+				ID:             "roofline_low_mfu",
+				Severity:       SeverityInfo,
+				Category:       "GPU Roofline",
+				Title:          "Compute-Bound Kernels Below 25% Hardware MFU",
+				Metric:         fmt.Sprintf("%.1f TFLOPS weighted (%.1f%% MFU on %s)", r.Roofline.WeightedTFLOPS, r.Roofline.WeightedMFUPct, r.Roofline.GPU.Name),
+				Summary:        fmt.Sprintf("Analyzed %d shape-annotated kernels (%d compute-bound, %d memory-bound) against %s peak %.0f TFLOPS FP16 / %.0f GB/s HBM.", r.Roofline.AnalyzedKernels, r.Roofline.ComputeBoundCount, r.Roofline.MemoryBoundCount, r.Roofline.GPU.Name, r.Roofline.GPU.PeakFP16TFLOPS, r.Roofline.GPU.PeakHBMBandwidthGBs),
+				Evidence:       lowMfuEv,
+				Recommendation: "Ensure matrix dimensions M/N/K are multiples of 8/16/64 for Tensor Core alignment, enable BF16/FP16 autocast or TF32, and fuse small GEMMs or increase batch size to saturate SMs.",
 			})
 		}
 	}
