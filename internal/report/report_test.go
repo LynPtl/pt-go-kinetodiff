@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/LynPtl/pt-go-kinetodiff/internal/analyze"
+	"github.com/LynPtl/pt-go-kinetodiff/internal/cluster"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/diff"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/gate"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/parser"
@@ -201,5 +202,84 @@ func TestDiffHTMLDeduplicatesAndCapsPayload(t *testing.T) {
 	// Ensure caller's dr was NOT mutated.
 	if len(dr.Kernels) != 30 || len(dr.Baseline.Kernels) != 30 {
 		t.Fatalf("WriteDiffHTMLWithLimit mutated caller DiffReport")
+	}
+}
+
+func TestClusterReportAllFormatsAndSecurity(t *testing.T) {
+	cr := &cluster.ClusterReport{
+		SchemaVersion: cluster.SchemaVersion,
+		ClusterName:   "cluster__DATA_JSON__<script>",
+		WorldSize:     2,
+		Backend:       "nccl",
+		Ranks: []cluster.RankSummary{
+			{Rank: 0, TraceName: "r0", ActiveGPUPct: 92, ComputeUs: 10000, CommUs: 4000, PeakVRAMBytes: 10 << 30},
+			{Rank: 1, TraceName: "r1", ActiveGPUPct: 95, ComputeUs: 13000, CommUs: 1000, PeakVRAMBytes: 8 << 30, IsPrimaryStraggler: true},
+		},
+		Imbalance: cluster.ImbalanceMetrics{
+			ClusterActiveGPUPct:      93.5,
+			ComputeMinUs:             10000,
+			ComputeMaxUs:             13000,
+			ComputeSkewPct:           30.0,
+			ComputeMinRank:           0,
+			ComputeMaxRank:           1,
+			HasComm:                  true,
+			CommSkewPct:              300.0,
+			TotalWastedBarrierWaitUs: 3000,
+			HasMemory:                true,
+			PeakVRAMMinBytes:         8 << 30,
+			PeakVRAMMaxBytes:         10 << 30,
+			PeakVRAMImbalancePct:     25.0,
+			PeakVRAMMinRank:          1,
+			PeakVRAMMaxRank:          0,
+		},
+		Straggler: cluster.StragglerAnalysis{
+			Type:                 cluster.StragglerPersistent,
+			PrimaryStragglerRank: 1,
+			SlowestStepSharePct:  100,
+			StepsAnalyzed:        3,
+		},
+		Collectives: []cluster.CollectiveSkewStat{
+			{Name: "ncclAllReduce`evil`", Family: "AllReduce", RanksPresent: 2, TotalCalls: 10, MinTotalUs: 1000, MaxTotalUs: 4000, MinRank: 1, MaxRank: 0, SkewPct: 300, WastedWaitUs: 3000},
+		},
+	}
+	cluster.EvaluateGate(cr, cluster.GatePolicy{MaxComputeSkewPct: cluster.Float64Ptr(15.0)})
+
+	var buf bytes.Buffer
+	if err := WriteClusterText(&buf, cr); err != nil || !strings.Contains(buf.String(), "KINETODIFF CLUSTER ANALYSIS") {
+		t.Fatalf("WriteClusterText failed: %v", err)
+	}
+
+	buf.Reset()
+	if err := WriteClusterJSON(&buf, cr); err != nil {
+		t.Fatalf("WriteClusterJSON failed: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &parsed); err != nil {
+		t.Fatalf("invalid cluster JSON: %v", err)
+	}
+
+	buf.Reset()
+	if err := WriteClusterMarkdown(&buf, cr); err != nil {
+		t.Fatalf("WriteClusterMarkdown failed: %v", err)
+	}
+	md := buf.String()
+	if !strings.Contains(md, "CI GATE FAILED") || !strings.Contains(md, "`` ncclAllReduce`evil` ``") {
+		t.Fatalf("unexpected cluster Markdown:\n%s", md)
+	}
+
+	buf.Reset()
+	if err := WriteClusterHTML(&buf, cr); err != nil {
+		t.Fatalf("WriteClusterHTML failed: %v", err)
+	}
+	htmlStr := buf.String()
+	if strings.Contains(htmlStr, `<script id="kinetodiff-data" type="application/json">__DATA_JSON__</script>`) {
+		t.Fatalf("cluster HTML placeholder left unreplaced when ClusterName contains __DATA_JSON__")
+	}
+	marker := `<script id="kinetodiff-data" type="application/json">`
+	sIdx := strings.Index(htmlStr, marker)
+	rest := htmlStr[sIdx+len(marker):]
+	eIdx := strings.Index(rest, `</script>`)
+	if err := json.Unmarshal([]byte(strings.ReplaceAll(rest[:eIdx], `\/`, `/`)), &parsed); err != nil {
+		t.Fatalf("cluster HTML embedded JSON failed to parse: %v", err)
 	}
 }
