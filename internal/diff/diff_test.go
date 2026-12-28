@@ -156,4 +156,34 @@ func TestKernelNameNormalizationAndNoiseFloors(t *testing.T) {
 			t.Errorf("host_wait 0->2.5%% should set DeltaPctNA=true, got %+v", k)
 		}
 	}
+
+	// Wave 5B P0-3: Precision/dtype suffixes MUST NOT be stripped by reTrailingHexHash!
+	dtypeCases := []string{
+		"cutlass_gemm_f16f16f32",
+		"cutlass_gemm_f32f32f32",
+		"custom_attn_bf16bf16",
+		"custom_attn_bf16f32bf16",
+		"fp8_gemm_e4m3e4m3",
+		"fp8_gemm_e5m2e4m3",
+	}
+	for _, name := range dtypeCases {
+		if got := NormalizeKernelName(name); got != name {
+			t.Errorf("P0-3: NormalizeKernelName(%q) = %q, must preserve dtype suffix", name, got)
+		}
+	}
+	// Verify FP16->FP32 regression does NOT collapse into unchanged during Compare.
+	bPrec := &analyze.Report{
+		TraceName:   "fp16",
+		GPUWindowUs: 1000,
+		Kernels:     []analyze.KernelStat{{Name: "cutlass_gemm_f16f16f32", Class: "compute", Calls: 1, TotalUs: 1000}},
+	}
+	cPrec := &analyze.Report{
+		TraceName:   "fp32",
+		GPUWindowUs: 1000,
+		Kernels:     []analyze.KernelStat{{Name: "cutlass_gemm_f32f32f32", Class: "compute", Calls: 1, TotalUs: 1000}},
+	}
+	drPrec := Compare(bPrec, cPrec, DefaultOptions())
+	if len(drPrec.Kernels) != 2 {
+		t.Fatalf("P0-3: FP16 and FP32 kernels collapsed into %d entry: %+v", len(drPrec.Kernels), drPrec.Kernels)
+	}
 }

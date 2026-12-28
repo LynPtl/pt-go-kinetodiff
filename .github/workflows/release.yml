@@ -63,6 +63,10 @@ jobs:
           VERSION="${GITHUB_REF_NAME}"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
             VERSION="${INPUT_TAG:-v0.0.0-dev}"
+            if [[ ! "${VERSION}" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+              echo "Invalid tag input: ${VERSION}" >&2
+              exit 1
+            fi
           fi
           COMMIT="${GITHUB_SHA:0:8}"
           DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -71,13 +75,13 @@ jobs:
           mkdir -p dist/stage
           BIN="kinetodiff${{ matrix.ext }}"
           go build -trimpath -ldflags "${LDFLAGS}" -o "dist/stage/${BIN}" ./cmd/kinetodiff
-          cp README.md dist/stage/
+          cp README.md LICENSE dist/stage/
 
           ASSET_BASE="kinetodiff_${VERSION}_${GOOS}_${GOARCH}"
           if [ "${{ matrix.archive }}" = "zip" ]; then
-            (cd dist/stage && zip -9 "../${ASSET_BASE}.zip" "${BIN}" README.md)
+            (cd dist/stage && zip -9 "../${ASSET_BASE}.zip" "${BIN}" README.md LICENSE)
           else
-            tar -C dist/stage -czf "dist/${ASSET_BASE}.tar.gz" "${BIN}" README.md
+            tar -C dist/stage -czf "dist/${ASSET_BASE}.tar.gz" "${BIN}" README.md LICENSE
           fi
           rm -rf dist/stage
 

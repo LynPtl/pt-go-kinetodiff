@@ -162,6 +162,36 @@ func (c KernelClass) String() string {
 	}
 }
 
+// InputDtype encodes the primary tensor element type from Kineto cpu_op "Input type".
+type InputDtype uint8
+
+const (
+	DtypeUnknown InputDtype = iota
+	DtypeFP16
+	DtypeBF16
+	DtypeFP32
+	DtypeFP64
+	DtypeFP8
+)
+
+// String returns the canonical roofline precision tag.
+func (d InputDtype) String() string {
+	switch d {
+	case DtypeFP16:
+		return "fp16"
+	case DtypeBF16:
+		return "bf16"
+	case DtypeFP32:
+		return "fp32"
+	case DtypeFP64:
+		return "fp64"
+	case DtypeFP8:
+		return "fp8"
+	default:
+		return ""
+	}
+}
+
 // Event flags bitmask.
 const (
 	FlagHasCorrelation uint8 = 1 << iota
@@ -196,6 +226,7 @@ type Event struct {
 	Kind             EventKind
 	KernelClass      KernelClass
 	Flags            uint8
+	InputDtype       InputDtype
 }
 
 // End returns the end timestamp (TS + Dur) of the event in microseconds.

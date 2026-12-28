@@ -170,8 +170,8 @@ func LoadAndAnalyze(inputs []string, opts Options) (*ClusterReport, error) {
 				tr, perr := parser.ParseFileWithOptions(it.path, opts.ParseOptions)
 				if perr != nil {
 					// When scanning a directory/glob, skip sibling non-trace JSON files (e.g. policy.json,
-					// cluster_report.json) with a warning instead of aborting the whole cluster run (P1-6).
-					if it.fromDirScan && strings.Contains(perr.Error(), `missing required "traceEvents"`) {
+					// cluster_report.json, numeric arrays [1,2,3]) with a warning instead of aborting (P1-6, P1-7).
+					if it.fromDirScan && isNonTraceDirFileErr(perr) {
 						results[idx] = parsedItem{
 							path:    it.path,
 							skipped: true,
@@ -182,6 +182,16 @@ func LoadAndAnalyze(inputs []string, opts Options) (*ClusterReport, error) {
 					results[idx] = parsedItem{path: it.path, err: perr}
 					fatalErr.Store(true)
 					return
+				}
+				// P1-7: Skip non-trace sibling JSON arrays (e.g. metrics.json = [{"step":1}]) that parsed
+				// as empty raw arrays with zero trace events, memory samples, or flows.
+				if it.fromDirScan && tr.Stats.CompleteEvents == 0 && tr.Stats.MemoryEvents == 0 && len(tr.Flows) == 0 {
+					results[idx] = parsedItem{
+						path:    it.path,
+						skipped: true,
+						skipMsg: fmt.Sprintf("skipped empty/non-trace JSON file %q during directory scan", filepath.Base(it.path)),
+					}
+					continue
 				}
 				rep := analyze.Analyze(tr, opts.AnalyzeOptions)
 				results[idx] = parsedItem{path: it.path, rep: rep}
@@ -370,20 +380,18 @@ func AnalyzeReports(clusterName string, inputs []RankInput) *ClusterReport {
 		return cr
 	}
 
-	// Detect step-count mismatch across ranks early so users know capture windows diverged.
+	// Detect step-count mismatch across ranks early (including 0-step vs >0-step ranks, P2-5).
 	if cr.WorldSize >= 2 {
 		minSteps, maxSteps := math.MaxInt, 0
 		for _, r := range cr.Ranks {
-			if r.StepCount > 0 {
-				if r.StepCount < minSteps {
-					minSteps = r.StepCount
-				}
-				if r.StepCount > maxSteps {
-					maxSteps = r.StepCount
-				}
+			if r.StepCount < minSteps {
+				minSteps = r.StepCount
+			}
+			if r.StepCount > maxSteps {
+				maxSteps = r.StepCount
 			}
 		}
-		if minSteps < math.MaxInt && maxSteps > minSteps {
+		if maxSteps > 0 && maxSteps > minSteps {
 			cr.Warnings = append(cr.Warnings,
 				fmt.Sprintf("mismatched ProfilerStep counts across ranks (%d..%d steps); use --clip-to-steps or align profiler windows for exact whole-trace comparisons", minSteps, maxSteps))
 		}
@@ -798,11 +806,16 @@ func buildStragglerAnalysis(inputs []RankInput, ranks []RankSummary, im Imbalanc
 			significantSkewSteps++
 		}
 
-		// P0-3: Only vote slowR on steps with meaningful skew (>= 5%) and a clear non-tied slowest rank!
-		// Never vote Rank 0 on exact-tie steps (skew == 0%).
-		clearSlowest := slowR >= 0 && skew >= 5.0 && maxTieCount == 1
-		if clearSlowest {
-			slowCount[slowR]++
+		// P0-3 & P1-6: Vote slowest rank(s) on steps with meaningful skew (>= 5%) whenever
+		// NOT all ranks are tied (1 <= maxTieCount < len(list)). This blocks Rank-0 bias on
+		// 0%-skew ties while still detecting degraded multi-GPU nodes where 2+ ranks lag equally!
+		hasClearStragglerSet := slowR >= 0 && skew >= 5.0 && maxTieCount >= 1 && maxTieCount < len(list)
+		if hasClearStragglerSet {
+			for _, rs := range list {
+				if math.Abs(valOf(rs.stat)-maxV) <= 1e-6 {
+					slowCount[rs.rank]++
+				}
+			}
 		} else {
 			slowR = -1
 		}
@@ -819,7 +832,7 @@ func buildStragglerAnalysis(inputs []RankInput, ranks []RankSummary, im Imbalanc
 				ActivePct:      sanitizeFloat(rs.stat.GPUActivePct),
 				DeltaFromMinUs: deltaUs,
 				DeltaFromMinPc: deltaPct,
-				IsSlowest:      clearSlowest && rs.rank == slowR,
+				IsSlowest:      hasClearStragglerSet && math.Abs(v-maxV) <= 1e-6,
 			})
 		}
 
@@ -1109,4 +1122,16 @@ func cvPercent(vals []float64) float64 {
 		varSum += d * d
 	}
 	return sanitizeFloat(math.Sqrt(varSum/float64(len(vals))) / mean * 100.0)
+}
+
+// isNonTraceDirFileErr reports whether a parse error during directory scanning indicates
+// a sibling non-trace JSON file (policy.json, numeric array [1,2,3], etc.) rather than I/O or limit errors.
+func isNonTraceDirFileErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, `missing required "traceEvents"`) ||
+		strings.Contains(msg, `expected event object '{'`) ||
+		strings.Contains(msg, `expected JSON object '{' or array '['`)
 }

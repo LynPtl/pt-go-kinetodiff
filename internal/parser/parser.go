@@ -2,6 +2,7 @@ package parser
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"encoding/json"
 	"errors"
@@ -772,6 +773,8 @@ func (p *streamParser) parseArgsObject(
 			argTag = 15
 		case "name":
 			argTag = 16
+		case "Input type":
+			argTag = 17
 		}
 		if err := p.sc.expectByte(':'); err != nil {
 			return err
@@ -941,6 +944,13 @@ func (p *streamParser) parseArgsObject(
 				*metaArgName = append((*metaArgName)[:0], val...)
 				*hasMetaArgName = true
 			}
+		case 17:
+			raw, err := p.sc.readCompactJSON(p.sc.shapeBuf, 256)
+			if err != nil {
+				return err
+			}
+			p.sc.shapeBuf = raw
+			ev.InputDtype = classifyInputTypeBytes(raw)
 		default:
 			if err := p.sc.skipValue(); err != nil {
 				return err
@@ -1083,4 +1093,30 @@ func (p *streamParser) lookupCached(ph trace.Phase, catID, nameID uint32) classC
 func (p *streamParser) classifyCached(ph trace.Phase, catID, nameID uint32) (trace.EventKind, trace.KernelClass, bool) {
 	e := p.lookupCached(ph, catID, nameID)
 	return e.kind, e.kclass, e.isSync
+}
+
+// classifyInputTypeBytes extracts the primary floating-point tensor precision from Kineto
+// cpu_op args["Input type"] (e.g. `["c10::Half","c10::Half"]`, `["c10::BFloat16"]`, `["float"]`)
+// with zero heap allocations.
+func classifyInputTypeBytes(raw []byte) trace.InputDtype {
+	if len(raw) == 0 {
+		return trace.DtypeUnknown
+	}
+	if bytes.Contains(raw, []byte("Float8")) || bytes.Contains(raw, []byte("float8")) ||
+		bytes.Contains(raw, []byte("e4m3")) || bytes.Contains(raw, []byte("e5m2")) {
+		return trace.DtypeFP8
+	}
+	if bytes.Contains(raw, []byte("BFloat16")) || bytes.Contains(raw, []byte("bfloat16")) {
+		return trace.DtypeBF16
+	}
+	if bytes.Contains(raw, []byte("Half")) || bytes.Contains(raw, []byte("float16")) || bytes.Contains(raw, []byte("fp16")) {
+		return trace.DtypeFP16
+	}
+	if bytes.Contains(raw, []byte("float")) || bytes.Contains(raw, []byte("Float")) {
+		return trace.DtypeFP32
+	}
+	if bytes.Contains(raw, []byte("double")) || bytes.Contains(raw, []byte("Double")) {
+		return trace.DtypeFP64
+	}
+	return trace.DtypeUnknown
 }

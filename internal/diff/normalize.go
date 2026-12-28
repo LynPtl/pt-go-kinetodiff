@@ -48,22 +48,45 @@ func NormalizeKernelName(name string) string {
 	}
 
 	// Strip trailing 8+ char hex hash suffixes (lowercase or uppercase JIT cache keys) while
-	// preserving short dimension/version tokens like _v1, _128x64, _nn, _fp16.
+	// preserving short dimension/version tokens (_v1, _128x64, _nn, _fp16) and real CUDA/CUTLASS
+	// precision/dtype tuples (_f16f16f32, _bf16bf16, _f32f32f32, _bf16f32bf16, _e4m3, _e5m2).
 	if idx := reTrailingHexHash.FindStringIndex(s); idx != nil {
 		suf := s[idx[0]+1 : idx[1]]
-		hasHexLetter := false
-		for i := 0; i < len(suf); i++ {
-			c := suf[i]
-			if (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
-				hasHexLetter = true
-				break
+		if !isDtypeToken(suf) {
+			hasHexLetter := false
+			for i := 0; i < len(suf); i++ {
+				c := suf[i]
+				if (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
+					hasHexLetter = true
+					break
+				}
 			}
-		}
-		if hasHexLetter || len(suf) >= 10 {
-			s = s[:idx[0]]
+			if hasHexLetter || len(suf) >= 10 {
+				s = s[:idx[0]]
+			}
 		}
 	}
 	return s
+}
+
+// isDtypeToken reports whether a trailing hex-like suffix is actually a concatenation of
+// GPU precision/dtype specifiers (e.g., bf16bf16, f16f16f32, f32f32f32, bf16f32bf16, e4m3e4m3).
+func isDtypeToken(suf string) bool {
+	ls := strings.ToLower(suf)
+	for len(ls) > 0 {
+		matched := false
+		for _, tok := range []string{"bf16", "f16", "f32", "f64", "b16", "e4m3", "e5m2", "f8"} {
+			if strings.HasPrefix(ls, tok) {
+				ls = ls[len(tok):]
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
 }
 
 // aggregateNormalizedKernels merges KernelStats whose normalized names collide.

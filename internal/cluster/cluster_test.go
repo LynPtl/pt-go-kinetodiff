@@ -328,6 +328,56 @@ func TestWave4BClusterRegressions(t *testing.T) {
 	if crDedup.WorldSize != 1 {
 		t.Fatalf("P1-6 dedup: expected WorldSize=1 for duplicate paths, got %d", crDedup.WorldSize)
 	}
+
+	// Wave 5B P1-6: Degraded 2-GPU node (Ranks 2 & 3 both tied at +100% skew) must detect
+	// PERSISTENT_STRAGGLER instead of falsely emitting cluster_balanced!
+	crTwoStrag := AnalyzeReports("two-stragglers", []RankInput{
+		{Rank: 0, Report: makeRankReport(0, 4, []float64{5000, 5000}, 4000, 0, 90.0)},
+		{Rank: 1, Report: makeRankReport(1, 4, []float64{5000, 5000}, 4000, 0, 90.0)},
+		{Rank: 2, Report: makeRankReport(2, 4, []float64{10000, 10000}, 1000, 0, 95.0)},
+		{Rank: 3, Report: makeRankReport(3, 4, []float64{10000, 10000}, 1000, 0, 95.0)},
+	})
+	if crTwoStrag.Straggler.Type != StragglerPersistent {
+		t.Fatalf("P1-6: expected PERSISTENT_STRAGGLER when Ranks 2&3 lag +100%%, got %+v", crTwoStrag.Straggler)
+	}
+	for _, f := range crTwoStrag.Findings {
+		if f.ID == "cluster_balanced" {
+			t.Fatalf("P1-6: falsely emitted cluster_balanced on +100%% skew cluster")
+		}
+	}
+
+	// Wave 5B P1-7: Sibling JSON arrays (metrics.json = [{"step":1}], nums.json = [1,2,3])
+	// in a cluster directory must be skipped with warnings instead of injecting ghost ranks or aborting!
+	arrDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(arrDir, "rank_0.json"), []byte(traceOmitRank), 0o644)
+	_ = os.WriteFile(filepath.Join(arrDir, "rank_1.json"), []byte(traceOmitRank), 0o644)
+	_ = os.WriteFile(filepath.Join(arrDir, "metrics.json"), []byte(`[{"step":1,"loss":0.42}]`), 0o644)
+	_ = os.WriteFile(filepath.Join(arrDir, "nums.json"), []byte(`[1, 2, 3]`), 0o644)
+	crArr, err := LoadAndAnalyze([]string{arrDir}, DefaultOptions())
+	if err != nil {
+		t.Fatalf("P1-7: LoadAndAnalyze failed on dir with sibling JSON arrays: %v", err)
+	}
+	if crArr.WorldSize != 2 || crArr.Imbalance.ComputeMinZero {
+		t.Fatalf("P1-7: ghost rank injected from sibling JSON array: world=%d minZero=%v", crArr.WorldSize, crArr.Imbalance.ComputeMinZero)
+	}
+	if len(crArr.Warnings) < 2 {
+		t.Fatalf("P1-7: expected >=2 warnings for skipped JSON arrays, got %v", crArr.Warnings)
+	}
+
+	// Wave 5B P2-5: 0-step rank vs 2-step rank must emit step-count mismatch warning.
+	crZeroStep := AnalyzeReports("zero-step-mismatch", []RankInput{
+		{Rank: 0, Report: makeRankReport(0, 2, nil, 0, 0, 90.0)},
+		{Rank: 1, Report: makeRankReport(1, 2, []float64{10000, 10000}, 0, 0, 90.0)},
+	})
+	foundStepWarn := false
+	for _, w := range crZeroStep.Warnings {
+		if len(w) > 0 && w[0] == 'm' {
+			foundStepWarn = true
+		}
+	}
+	if !foundStepWarn {
+		t.Fatalf("P2-5: expected step-count mismatch warning for 0 vs 2 steps, got %v", crZeroStep.Warnings)
+	}
 }
 
 func FuzzCluster(f *testing.F) {
