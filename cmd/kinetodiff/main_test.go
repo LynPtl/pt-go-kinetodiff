@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -71,5 +73,122 @@ func TestCLIEndToEndGenDemoAnalyzeDiffAndGate(t *testing.T) {
 	errBuf.Reset()
 	if code := run([]string{"version"}, &out, &errBuf); code != exitOK || !strings.Contains(out.String(), "kinetodiff") {
 		t.Fatalf("version failed: code=%d out=%q", code, out.String())
+	}
+}
+
+func TestCLIValidationHelpStdinMultiOutputAndGateRepros(t *testing.T) {
+	dir := t.TempDir()
+
+	// P1-11 Repro #1: `kinetodiff diff --help` must NOT print "(default NaN)".
+	var out, errBuf bytes.Buffer
+	code := run([]string{"diff", "--help"}, &out, &errBuf)
+	if code != exitOK {
+		t.Fatalf("diff --help returned %d", code)
+	}
+	if strings.Contains(errBuf.String(), "NaN") {
+		t.Fatalf("diff --help still prints NaN sentinel:\n%s", errBuf.String())
+	}
+
+	// P0-1: NaN / +Inf CLI gate flags must be rejected with exitErr (2).
+	errBuf.Reset()
+	if code := run([]string{"diff", "a.json", "b.json", "--max-wall-regression-pct", "NaN"}, &out, &errBuf); code != exitErr {
+		t.Fatalf("expected exitErr for NaN gate flag, got %d", code)
+	}
+	errBuf.Reset()
+	if code := run([]string{"diff", "a.json", "b.json", "--max-wall-regression-pct", "+Inf"}, &out, &errBuf); code != exitErr {
+		t.Fatalf("expected exitErr for +Inf gate flag, got %d", code)
+	}
+
+	// P1-11: Invalid --format must fail BEFORE creating/truncating --out!
+	badOut := filepath.Join(dir, "should_not_exist.txt")
+	errBuf.Reset()
+	if code := run([]string{"analyze", "nonexistent.json", "--format", "invalid", "--out", badOut}, &out, &errBuf); code != exitErr {
+		t.Fatalf("expected exitErr for invalid format, got %d", code)
+	}
+	if _, err := os.Stat(badOut); !os.IsNotExist(err) {
+		t.Fatalf("invalid --format should not create --out file %q", badOut)
+	}
+
+	// P1-11: Negative --kernel-wait-us and --top must return exitErr (2).
+	if code := run([]string{"analyze", "a.json", "--kernel-wait-us", "-10"}, &out, &errBuf); code != exitErr {
+		t.Fatalf("expected exitErr for negative --kernel-wait-us, got %d", code)
+	}
+	if code := run([]string{"analyze", "a.json", "--top", "-5"}, &out, &errBuf); code != exitErr {
+		t.Fatalf("expected exitErr for negative --top, got %d", code)
+	}
+
+	// P1-11 Repro #9: Non-trace JSON object (missing traceEvents) must fail with exitErr (2).
+	notTrace := filepath.Join(dir, "policy.json")
+	_ = os.WriteFile(notTrace, []byte(`{"hello":"world"}`), 0o644)
+	if code := run([]string{"analyze", notTrace}, &out, &errBuf); code != exitErr {
+		t.Fatalf("expected exitErr for JSON without traceEvents, got %d", code)
+	}
+
+	// P1-11: Stdin ('-') support + P2-4 single-pass multi-output (--out-html, --out-md, --out-json).
+	sample := `{"traceEvents":[
+		{"ph":"X","cat":"user_annotation","name":"ProfilerStep#1","pid":1,"tid":1,"ts":100,"dur":500},
+		{"ph":"X","cat":"kernel","name":"k1","pid":0,"tid":7,"ts":120,"dur":300,"args":{"device":0,"stream":7}}
+	]}`
+	aHTML := filepath.Join(dir, "a.html")
+	aMD := filepath.Join(dir, "a.md")
+	aJSON := filepath.Join(dir, "a.json")
+	out.Reset()
+	errBuf.Reset()
+	code = runWithStdin(
+		[]string{"analyze", "-", "--clip-to-steps", "--out-html", aHTML, "--out-md", aMD, "--out-json", aJSON},
+		strings.NewReader(sample), &out, &errBuf,
+	)
+	if code != exitOK {
+		t.Fatalf("stdin multi-output analyze failed (code=%d): %s", code, errBuf.String())
+	}
+	for _, p := range []string{aHTML, aMD, aJSON} {
+		data, err := os.ReadFile(p)
+		if err != nil || len(data) == 0 {
+			t.Fatalf("expected non-empty multi-output file %s: err=%v", p, err)
+		}
+	}
+	var parsed map[string]any
+	jBytes, _ := os.ReadFile(aJSON)
+	if err := json.Unmarshal(jBytes, &parsed); err != nil {
+		t.Fatalf("invalid JSON from --out-json: %v", err)
+	}
+
+	// P0-1 Repro #6: Typo policy file must return exitErr (2), NEVER silently exit 0!
+	baseFile := filepath.Join(dir, "base.json")
+	candFile := filepath.Join(dir, "cand.json")
+	_ = os.WriteFile(baseFile, []byte(sample), 0o644)
+	candAdded := `{"traceEvents":[
+		{"ph":"X","cat":"user_annotation","name":"ProfilerStep#1","pid":1,"tid":1,"ts":100,"dur":250000},
+		{"ph":"X","cat":"kernel","name":"k1","pid":0,"tid":7,"ts":120,"dur":300,"args":{"device":0,"stream":7}},
+		{"ph":"X","cat":"kernel","name":"slow_new_200ms","pid":0,"tid":7,"ts":500,"dur":200000,"args":{"device":0,"stream":7}}
+	]}`
+	_ = os.WriteFile(candFile, []byte(candAdded), 0o644)
+
+	typoPol := filepath.Join(dir, "typo_policy.json")
+	_ = os.WriteFile(typoPol, []byte(`{"max_wall_regression_pcnt": 0.1}`), 0o644)
+	errBuf.Reset()
+	if code := run([]string{"diff", baseFile, candFile, "--policy", typoPol}, &out, &errBuf); code != exitErr {
+		t.Fatalf("P0-1 Repro #6: typo policy returned %d, want exitErr (2)", code)
+	}
+
+	// P0-2 Repro #11 + P2-4 multi-output diff: Brand-new 200ms kernel MUST fail gate (exit 1) AND still emit all multi-output files!
+	dHTML := filepath.Join(dir, "d.html")
+	dMD := filepath.Join(dir, "d.md")
+	dJSON := filepath.Join(dir, "d.json")
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{
+		"diff", baseFile, candFile,
+		"--max-kernel-regression-pct", "5.0",
+		"--out-html", dHTML, "--out-md", dMD, "--out-json", dJSON,
+	}, &out, &errBuf)
+	if code != exitGateFail {
+		t.Fatalf("P0-2 Repro #11: brand-new 200ms kernel returned %d, want exitGateFail (1); stderr=%s", code, errBuf.String())
+	}
+	for _, p := range []string{dHTML, dMD, dJSON} {
+		data, err := os.ReadFile(p)
+		if err != nil || len(data) == 0 {
+			t.Fatalf("expected multi-output diff file %s even when gate fails: err=%v", p, err)
+		}
 	}
 }

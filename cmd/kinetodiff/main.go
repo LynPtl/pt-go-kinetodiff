@@ -7,7 +7,9 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/LynPtl/pt-go-kinetodiff/internal/analyze"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/diff"
@@ -15,6 +17,7 @@ import (
 	"github.com/LynPtl/pt-go-kinetodiff/internal/parser"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/report"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/synth"
+	"github.com/LynPtl/pt-go-kinetodiff/internal/trace"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/version"
 )
 
@@ -24,11 +27,42 @@ const (
 	exitErr      = 2
 )
 
+// optionalFloatFlag implements flag.Value for optional numeric thresholds
+// without printing "(default NaN)" in --help, and rejecting NaN/Inf values.
+type optionalFloatFlag struct {
+	set bool
+	val float64
+}
+
+func (f *optionalFloatFlag) String() string {
+	if f == nil || !f.set {
+		return ""
+	}
+	return strconv.FormatFloat(f.val, 'f', -1, 64)
+}
+
+func (f *optionalFloatFlag) Set(s string) error {
+	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil {
+		return fmt.Errorf("invalid number %q", s)
+	}
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return fmt.Errorf("value must be finite (got %q)", s)
+	}
+	f.val = v
+	f.set = true
+	return nil
+}
+
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	os.Exit(runWithStdin(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	return runWithStdin(args, os.Stdin, stdout, stderr)
+}
+
+func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		printUsage(stderr)
 		return exitErr
@@ -36,9 +70,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	switch args[0] {
 	case "analyze":
-		return runAnalyze(args[1:], stdout, stderr)
+		return runAnalyze(args[1:], stdin, stdout, stderr)
 	case "diff":
-		return runDiff(args[1:], stdout, stderr)
+		return runDiff(args[1:], stdin, stdout, stderr)
 	case "gen-demo":
 		return runGenDemo(args[1:], stdout, stderr)
 	case "version", "--version", "-v":
@@ -58,14 +92,14 @@ func printUsage(w io.Writer) {
 	fmt.Fprint(w, `kinetodiff — High-speed PyTorch Kineto trace analyzer, Before/After TraceDiff engine, and CI regression gate.
 
 Usage:
-  kinetodiff analyze <trace.json[.gz]> [flags]
-  kinetodiff diff <baseline.json[.gz]> <candidate.json[.gz]> [flags]
+  kinetodiff analyze <trace.json[.gz] | -> [flags]
+  kinetodiff diff <baseline.json[.gz] | -> <candidate.json[.gz] | -> [flags]
   kinetodiff gen-demo --out-dir <dir> [flags]
   kinetodiff version
 
 Commands:
-  analyze   Analyze a single Kineto/Chrome trace (HTA-aligned sweep-line breakdown, bubbles, memory, diagnostics)
-  diff      Semantic Before/After comparison with optional CI performance regression gate
+  analyze   Analyze a single Kineto/Chrome trace (HTA-aligned sweep-line breakdown, bubbles, occupancy, memory, diagnostics)
+  diff      Semantic Before/After comparison with parallel loading, kernel normalization, and CI regression gate
   gen-demo  Generate realistic synthetic PyTorch Kineto demo traces (baseline + pathologies)
   version   Print version and build metadata
 
@@ -78,16 +112,55 @@ Run 'kinetodiff <command> --help' for command-specific flags.
 `)
 }
 
-func runAnalyze(args []string, stdout, stderr io.Writer) int {
+func normalizeFormat(f string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(f)) {
+	case "text", "txt":
+		return "text", true
+	case "json":
+		return "json", true
+	case "markdown", "md":
+		return "markdown", true
+	case "html":
+		return "html", true
+	default:
+		return "", false
+	}
+}
+
+func parseTraceInput(path string, stdin io.Reader, opts parser.ParseOptions) (*trace.Trace, error) {
+	if path == "-" {
+		tr, err := parser.ParseReaderWithOptions(stdin, 0, opts)
+		if err != nil {
+			return nil, fmt.Errorf("parse trace from stdin: %w", err)
+		}
+		if tr.TraceName == "" {
+			tr.TraceName = "stdin"
+		}
+		return tr, nil
+	}
+	return parser.ParseFileWithOptions(path, opts)
+}
+
+func runAnalyze(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("analyze", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
 	format := fs.String("format", "text", "Output format: text, json, markdown, html")
-	outPath := fs.String("out", "", "Write report to file instead of stdout")
+	outPath := fs.String("out", "", "Write primary report to file instead of stdout")
+	outHTML := fs.String("out-html", "", "Write interactive HTML report to file in the same pass")
+	outMD := fs.String("out-md", "", "Write Markdown report to file in the same pass")
+	outJSON := fs.String("out-json", "", "Write JSON report to file in the same pass")
+	outText := fs.String("out-text", "", "Write text report to file in the same pass")
 	kernelWaitUs := fs.Float64("kernel-wait-us", 30.0, "Max inter-kernel gap (us) classified as Kernel Wait")
-	topN := fs.Int("top", 20, "Max rows in text/markdown summary tables")
+	topN := fs.Int("top", 20, "Max rows in summary tables (0 = default/all)")
+	clipToSteps := fs.Bool("clip-to-steps", false, "Clip GPU temporal/idle analysis strictly to ProfilerStep#* bounds (HTA parity)")
+	skipWarmup := fs.Int("skip-warmup-steps", 0, "Number of initial ProfilerStep#* iterations to skip as warmup")
+	maxTraceBytes := fs.Int64("max-trace-bytes", parser.DefaultMaxDecompressedBytes, "Max decompressed trace bytes safety cap")
 
-	reordered := reorderFlags(args, map[string]bool{})
+	boolFlags := map[string]bool{
+		"clip-to-steps": true,
+	}
+	reordered := reorderFlags(args, boolFlags)
 	if err := fs.Parse(reordered); err != nil {
 		if err == flag.ErrHelp {
 			return exitOK
@@ -95,12 +168,42 @@ func runAnalyze(args []string, stdout, stderr io.Writer) int {
 		return exitErr
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(stderr, "error: analyze requires exactly 1 trace path: kinetodiff analyze <trace> [flags]")
+		fmt.Fprintln(stderr, "error: analyze requires exactly 1 trace path (or '-' for stdin): kinetodiff analyze <trace> [flags]")
 		return exitErr
 	}
 
+	// Track which flags were explicitly set.
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+
+	// Pre-validate all flags BEFORE parsing or touching any output files.
+	normFmt, ok := normalizeFormat(*format)
+	if !ok {
+		fmt.Fprintf(stderr, "error: unsupported format %q (valid: text, json, markdown, html)\n", *format)
+		return exitErr
+	}
+	if math.IsNaN(*kernelWaitUs) || math.IsInf(*kernelWaitUs, 0) || *kernelWaitUs <= 0 {
+		fmt.Fprintf(stderr, "error: --kernel-wait-us must be a finite number > 0 (got %v)\n", *kernelWaitUs)
+		return exitErr
+	}
+	if *topN < 0 {
+		fmt.Fprintf(stderr, "error: --top must be >= 0 (got %d)\n", *topN)
+		return exitErr
+	}
+	if *skipWarmup < 0 {
+		fmt.Fprintf(stderr, "error: --skip-warmup-steps must be >= 0 (got %d)\n", *skipWarmup)
+		return exitErr
+	}
+	if *maxTraceBytes <= 0 {
+		fmt.Fprintf(stderr, "error: --max-trace-bytes must be > 0 (got %d)\n", *maxTraceBytes)
+		return exitErr
+	}
+
+	pOpts := parser.DefaultParseOptions()
+	pOpts.MaxDecompressedBytes = *maxTraceBytes
+
 	tracePath := fs.Arg(0)
-	tr, err := parser.ParseFile(tracePath)
+	tr, err := parseTraceInput(tracePath, stdin, pOpts)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return exitErr
@@ -109,55 +212,122 @@ func runAnalyze(args []string, stdout, stderr io.Writer) int {
 	opts := analyze.DefaultOptions()
 	opts.KernelWaitThresholdUs = *kernelWaitUs
 	opts.TopN = *topN
+	opts.ClipToSteps = *clipToSteps
+	opts.SkipWarmupSteps = *skipWarmup
 	rep := analyze.Analyze(tr, opts)
 
-	dst, cleanup, err := openOutput(*outPath, stdout)
-	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return exitErr
+	htmlLimit := report.DefaultHTMLMaxTableRows
+	if visited["top"] && *topN > 0 {
+		htmlLimit = *topN
 	}
-	defer cleanup()
 
-	switch strings.ToLower(*format) {
-	case "text", "txt":
-		err = report.WriteAnalyzeText(dst, rep, *topN)
-	case "json":
-		err = report.WriteAnalyzeJSON(dst, rep)
-	case "markdown", "md":
-		err = report.WriteAnalyzeMarkdown(dst, rep, *topN)
-	case "html":
-		err = report.WriteAnalyzeHTML(dst, rep)
-	default:
-		fmt.Fprintf(stderr, "error: unsupported format %q (valid: text, json, markdown, html)\n", *format)
-		return exitErr
+	writeAnalyzeFmt := func(w io.Writer, f string) error {
+		switch f {
+		case "text":
+			return report.WriteAnalyzeText(w, rep, *topN)
+		case "json":
+			return report.WriteAnalyzeJSON(w, rep)
+		case "markdown":
+			return report.WriteAnalyzeMarkdown(w, rep, *topN)
+		case "html":
+			return report.WriteAnalyzeHTMLWithLimit(w, rep, htmlLimit)
+		default:
+			return fmt.Errorf("unsupported format %q", f)
+		}
 	}
-	if err != nil {
-		fmt.Fprintf(stderr, "error writing report: %v\n", err)
-		return exitErr
+
+	hasMulti := *outHTML != "" || *outMD != "" || *outJSON != "" || *outText != ""
+	if hasMulti {
+		if *outHTML != "" {
+			if err := writeReportFile(*outHTML, func(w io.Writer) error { return writeAnalyzeFmt(w, "html") }); err != nil {
+				fmt.Fprintf(stderr, "error writing HTML report: %v\n", err)
+				return exitErr
+			}
+		}
+		if *outMD != "" {
+			if err := writeReportFile(*outMD, func(w io.Writer) error { return writeAnalyzeFmt(w, "markdown") }); err != nil {
+				fmt.Fprintf(stderr, "error writing Markdown report: %v\n", err)
+				return exitErr
+			}
+		}
+		if *outJSON != "" {
+			if err := writeReportFile(*outJSON, func(w io.Writer) error { return writeAnalyzeFmt(w, "json") }); err != nil {
+				fmt.Fprintf(stderr, "error writing JSON report: %v\n", err)
+				return exitErr
+			}
+		}
+		if *outText != "" {
+			if err := writeReportFile(*outText, func(w io.Writer) error { return writeAnalyzeFmt(w, "text") }); err != nil {
+				fmt.Fprintf(stderr, "error writing text report: %v\n", err)
+				return exitErr
+			}
+		}
 	}
+
+	// Write primary output unless suppressed by multi-output flags with no explicit --out or --format.
+	if !hasMulti || *outPath != "" || visited["format"] {
+		if *outPath != "" {
+			if err := writeReportFile(*outPath, func(w io.Writer) error { return writeAnalyzeFmt(w, normFmt) }); err != nil {
+				fmt.Fprintf(stderr, "error writing report: %v\n", err)
+				return exitErr
+			}
+		} else {
+			if err := writeAnalyzeFmt(stdout, normFmt); err != nil {
+				fmt.Fprintf(stderr, "error writing report: %v\n", err)
+				return exitErr
+			}
+		}
+	}
+
 	return exitOK
 }
 
-func runDiff(args []string, stdout, stderr io.Writer) int {
+func runDiff(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
 	format := fs.String("format", "text", "Output format: text, json, markdown, html")
-	outPath := fs.String("out", "", "Write report to file instead of stdout")
+	outPath := fs.String("out", "", "Write primary report to file instead of stdout")
+	outHTML := fs.String("out-html", "", "Write interactive HTML diff report to file in the same pass")
+	outMD := fs.String("out-md", "", "Write Markdown diff report to file in the same pass")
+	outJSON := fs.String("out-json", "", "Write JSON diff report to file in the same pass")
+	outText := fs.String("out-text", "", "Write text diff report to file in the same pass")
 	policyPath := fs.String("policy", "", "Path to JSON CI gate policy file")
 	kernelWaitUs := fs.Float64("kernel-wait-us", 30.0, "Max inter-kernel gap (us) classified as Kernel Wait")
-	topN := fs.Int("top", 25, "Max rows in text/markdown summary tables")
+	topN := fs.Int("top", 25, "Max rows in summary tables (0 = default/all)")
+	clipToSteps := fs.Bool("clip-to-steps", false, "Clip GPU temporal/idle analysis strictly to ProfilerStep#* bounds")
+	skipWarmup := fs.Int("skip-warmup-steps", 0, "Number of initial ProfilerStep#* iterations to skip as warmup")
+	normalizeKernels := fs.Bool("normalize-kernels", true, "Normalize Triton/Inductor/CUDA JIT suffixes & hex addresses when matching kernels")
+	noNormalizeKernels := fs.Bool("no-normalize-kernels", false, "Disable kernel name normalization (match raw kernel symbols)")
+	maxTraceBytes := fs.Int64("max-trace-bytes", parser.DefaultMaxDecompressedBytes, "Max decompressed trace bytes safety cap")
 
-	unset := math.NaN()
-	maxWallReg := fs.Float64("max-wall-regression-pct", unset, "Fail if GPU window / wall time regresses more than X%")
-	maxBubbleInc := fs.Float64("max-bubble-increase-pct", unset, "Fail if GPU idle/bubble % increases by more than X pp")
-	maxSyncInc := fs.Float64("max-sync-increase-ms", unset, "Fail if Sync Stall time increases by more than X ms")
-	maxMemInc := fs.Float64("max-memory-increase-pct", unset, "Fail if peak allocated VRAM increases by more than X%")
-	maxKernelReg := fs.Float64("max-kernel-regression-pct", unset, "Fail if any significant kernel regresses more than X%")
-	kernelMinImpact := fs.Float64("kernel-min-impact-ms", unset, "Min absolute kernel delta (ms) for max-kernel-regression-pct (default 0.5)")
-	minOverlap := fs.Float64("min-overlap-pct", unset, "Fail if comm-compute overlap drops below X%")
+	var (
+		maxWallReg      optionalFloatFlag
+		maxBubbleInc    optionalFloatFlag
+		maxSyncInc      optionalFloatFlag
+		maxMemInc       optionalFloatFlag
+		maxKernelReg    optionalFloatFlag
+		kernelMinImpact optionalFloatFlag
+		kernelMinBase   optionalFloatFlag
+		maxAddedKernel  optionalFloatFlag
+		minOverlap      optionalFloatFlag
+	)
+	fs.Var(&maxWallReg, "max-wall-regression-pct", "Fail if GPU window / wall time regresses more than X%")
+	fs.Var(&maxBubbleInc, "max-bubble-increase-pct", "Fail if GPU idle/bubble % increases by more than X pp")
+	fs.Var(&maxSyncInc, "max-sync-increase-ms", "Fail if Sync Stall time increases by more than X ms")
+	fs.Var(&maxMemInc, "max-memory-increase-pct", "Fail if peak allocated VRAM increases by more than X%")
+	fs.Var(&maxKernelReg, "max-kernel-regression-pct", "Fail if any significant or newly added kernel regresses more than X%")
+	fs.Var(&kernelMinImpact, "kernel-min-impact-ms", "Min absolute kernel delta (ms) for max-kernel-regression-pct (default 0.5)")
+	fs.Var(&kernelMinBase, "kernel-min-base-ms", "Min baseline kernel time (ms) for % kernel regression gate (default 0.1)")
+	fs.Var(&maxAddedKernel, "max-added-kernel-ms", "Fail if any newly added kernel exceeds X ms total GPU time")
+	fs.Var(&minOverlap, "min-overlap-pct", "Fail if comm-compute overlap drops below X%")
 
-	reordered := reorderFlags(args, map[string]bool{})
+	boolFlags := map[string]bool{
+		"clip-to-steps":        true,
+		"normalize-kernels":    true,
+		"no-normalize-kernels": true,
+	}
+	reordered := reorderFlags(args, boolFlags)
 	if err := fs.Parse(reordered); err != nil {
 		if err == flag.ErrHelp {
 			return exitOK
@@ -166,6 +336,38 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 	}
 	if fs.NArg() != 2 {
 		fmt.Fprintln(stderr, "error: diff requires exactly 2 trace paths: kinetodiff diff <baseline> <candidate> [flags]")
+		return exitErr
+	}
+
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+
+	// Pre-validate all flags and policy BEFORE parsing or creating output files.
+	normFmt, ok := normalizeFormat(*format)
+	if !ok {
+		fmt.Fprintf(stderr, "error: unsupported format %q (valid: text, json, markdown, html)\n", *format)
+		return exitErr
+	}
+	if math.IsNaN(*kernelWaitUs) || math.IsInf(*kernelWaitUs, 0) || *kernelWaitUs <= 0 {
+		fmt.Fprintf(stderr, "error: --kernel-wait-us must be a finite number > 0 (got %v)\n", *kernelWaitUs)
+		return exitErr
+	}
+	if *topN < 0 {
+		fmt.Fprintf(stderr, "error: --top must be >= 0 (got %d)\n", *topN)
+		return exitErr
+	}
+	if *skipWarmup < 0 {
+		fmt.Fprintf(stderr, "error: --skip-warmup-steps must be >= 0 (got %d)\n", *skipWarmup)
+		return exitErr
+	}
+	if *maxTraceBytes <= 0 {
+		fmt.Fprintf(stderr, "error: --max-trace-bytes must be > 0 (got %d)\n", *maxTraceBytes)
+		return exitErr
+	}
+	basePath := fs.Arg(0)
+	candPath := fs.Arg(1)
+	if basePath == "-" && candPath == "-" {
+		fmt.Fprintln(stderr, "error: cannot read both baseline and candidate from stdin ('-')")
 		return exitErr
 	}
 
@@ -179,75 +381,156 @@ func runDiff(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	// CLI flags override policy file values.
-	if !math.IsNaN(*maxWallReg) {
-		policy.MaxWallRegressionPct = gate.Float64Ptr(*maxWallReg)
+	if maxWallReg.set {
+		policy.MaxWallRegressionPct = gate.Float64Ptr(maxWallReg.val)
 	}
-	if !math.IsNaN(*maxBubbleInc) {
-		policy.MaxBubbleIncreasePct = gate.Float64Ptr(*maxBubbleInc)
+	if maxBubbleInc.set {
+		policy.MaxBubbleIncreasePct = gate.Float64Ptr(maxBubbleInc.val)
 	}
-	if !math.IsNaN(*maxSyncInc) {
-		policy.MaxSyncIncreaseMs = gate.Float64Ptr(*maxSyncInc)
+	if maxSyncInc.set {
+		policy.MaxSyncIncreaseMs = gate.Float64Ptr(maxSyncInc.val)
 	}
-	if !math.IsNaN(*maxMemInc) {
-		policy.MaxMemoryIncreasePct = gate.Float64Ptr(*maxMemInc)
+	if maxMemInc.set {
+		policy.MaxMemoryIncreasePct = gate.Float64Ptr(maxMemInc.val)
 	}
-	if !math.IsNaN(*maxKernelReg) {
-		policy.MaxKernelRegressionPct = gate.Float64Ptr(*maxKernelReg)
+	if maxKernelReg.set {
+		policy.MaxKernelRegressionPct = gate.Float64Ptr(maxKernelReg.val)
 	}
-	if !math.IsNaN(*kernelMinImpact) {
-		policy.KernelMinImpactMs = gate.Float64Ptr(*kernelMinImpact)
+	if kernelMinImpact.set {
+		policy.KernelMinImpactMs = gate.Float64Ptr(kernelMinImpact.val)
 	}
-	if !math.IsNaN(*minOverlap) {
-		policy.MinOverlapPct = gate.Float64Ptr(*minOverlap)
+	if kernelMinBase.set {
+		policy.KernelMinBaseMs = gate.Float64Ptr(kernelMinBase.val)
+	}
+	if maxAddedKernel.set {
+		policy.MaxAddedKernelMs = gate.Float64Ptr(maxAddedKernel.val)
+	}
+	if minOverlap.set {
+		policy.MinOverlapPct = gate.Float64Ptr(minOverlap.val)
+	}
+	if err := policy.Validate(); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return exitErr
 	}
 
-	baseTr, err := parser.ParseFile(fs.Arg(0))
-	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return exitErr
-	}
-	candTr, err := parser.ParseFile(fs.Arg(1))
-	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return exitErr
-	}
+	pOpts := parser.DefaultParseOptions()
+	pOpts.MaxDecompressedBytes = *maxTraceBytes
 
 	aOpts := analyze.DefaultOptions()
 	aOpts.KernelWaitThresholdUs = *kernelWaitUs
 	aOpts.TopN = *topN
+	aOpts.ClipToSteps = *clipToSteps
+	aOpts.SkipWarmupSteps = *skipWarmup
 
-	baseRep := analyze.Analyze(baseTr, aOpts)
-	candRep := analyze.Analyze(candTr, aOpts)
-	dr := diff.Compare(baseRep, candRep, diff.DefaultOptions())
+	// Load and analyze baseline and candidate in parallel (except when either reads from stdin).
+	var baseRep, candRep *analyze.Report
+	var baseErr, candErr error
+
+	loadAndAnalyze := func(path string) (*analyze.Report, error) {
+		tr, err := parseTraceInput(path, stdin, pOpts)
+		if err != nil {
+			return nil, err
+		}
+		return analyze.Analyze(tr, aOpts), nil
+	}
+
+	if basePath == "-" || candPath == "-" {
+		baseRep, baseErr = loadAndAnalyze(basePath)
+		if baseErr == nil {
+			candRep, candErr = loadAndAnalyze(candPath)
+		}
+	} else {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			baseRep, baseErr = loadAndAnalyze(basePath)
+		}()
+		go func() {
+			defer wg.Done()
+			candRep, candErr = loadAndAnalyze(candPath)
+		}()
+		wg.Wait()
+	}
+
+	if baseErr != nil {
+		fmt.Fprintf(stderr, "error: %v\n", baseErr)
+		return exitErr
+	}
+	if candErr != nil {
+		fmt.Fprintf(stderr, "error: %v\n", candErr)
+		return exitErr
+	}
+
+	dOpts := diff.DefaultOptions()
+	dOpts.NormalizeKernels = *normalizeKernels && !*noNormalizeKernels
+	dr := diff.Compare(baseRep, candRep, dOpts)
 
 	var gateRes *diff.GateSummary
 	if policy.HasRules() {
 		gateRes = gate.Evaluate(dr, policy)
 	}
 
-	dst, cleanup, err := openOutput(*outPath, stdout)
-	if err != nil {
-		fmt.Fprintf(stderr, "error: %v\n", err)
-		return exitErr
+	htmlLimit := report.DefaultHTMLMaxTableRows
+	if visited["top"] && *topN > 0 {
+		htmlLimit = *topN
 	}
-	defer cleanup()
 
-	switch strings.ToLower(*format) {
-	case "text", "txt":
-		err = report.WriteDiffText(dst, dr, *topN)
-	case "json":
-		err = report.WriteDiffJSON(dst, dr)
-	case "markdown", "md":
-		err = report.WriteDiffMarkdown(dst, dr, *topN)
-	case "html":
-		err = report.WriteDiffHTML(dst, dr)
-	default:
-		fmt.Fprintf(stderr, "error: unsupported format %q (valid: text, json, markdown, html)\n", *format)
-		return exitErr
+	writeDiffFmt := func(w io.Writer, f string) error {
+		switch f {
+		case "text":
+			return report.WriteDiffText(w, dr, *topN)
+		case "json":
+			return report.WriteDiffJSON(w, dr)
+		case "markdown":
+			return report.WriteDiffMarkdown(w, dr, *topN)
+		case "html":
+			return report.WriteDiffHTMLWithLimit(w, dr, htmlLimit)
+		default:
+			return fmt.Errorf("unsupported format %q", f)
+		}
 	}
-	if err != nil {
-		fmt.Fprintf(stderr, "error writing report: %v\n", err)
-		return exitErr
+
+	hasMulti := *outHTML != "" || *outMD != "" || *outJSON != "" || *outText != ""
+	if hasMulti {
+		if *outHTML != "" {
+			if err := writeReportFile(*outHTML, func(w io.Writer) error { return writeDiffFmt(w, "html") }); err != nil {
+				fmt.Fprintf(stderr, "error writing HTML report: %v\n", err)
+				return exitErr
+			}
+		}
+		if *outMD != "" {
+			if err := writeReportFile(*outMD, func(w io.Writer) error { return writeDiffFmt(w, "markdown") }); err != nil {
+				fmt.Fprintf(stderr, "error writing Markdown report: %v\n", err)
+				return exitErr
+			}
+		}
+		if *outJSON != "" {
+			if err := writeReportFile(*outJSON, func(w io.Writer) error { return writeDiffFmt(w, "json") }); err != nil {
+				fmt.Fprintf(stderr, "error writing JSON report: %v\n", err)
+				return exitErr
+			}
+		}
+		if *outText != "" {
+			if err := writeReportFile(*outText, func(w io.Writer) error { return writeDiffFmt(w, "text") }); err != nil {
+				fmt.Fprintf(stderr, "error writing text report: %v\n", err)
+				return exitErr
+			}
+		}
+	}
+
+	if !hasMulti || *outPath != "" || visited["format"] {
+		if *outPath != "" {
+			if err := writeReportFile(*outPath, func(w io.Writer) error { return writeDiffFmt(w, normFmt) }); err != nil {
+				fmt.Fprintf(stderr, "error writing report: %v\n", err)
+				return exitErr
+			}
+		} else {
+			if err := writeDiffFmt(stdout, normFmt); err != nil {
+				fmt.Fprintf(stderr, "error writing report: %v\n", err)
+				return exitErr
+			}
+		}
 	}
 
 	if gateRes != nil && !gateRes.Passed {
@@ -309,20 +592,25 @@ func runGenDemo(args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-func openOutput(outPath string, fallback io.Writer) (io.Writer, func(), error) {
-	if outPath == "" {
-		return fallback, func() {}, nil
-	}
+func writeReportFile(outPath string, fn func(w io.Writer) error) error {
 	if dir := filepath.Dir(outPath); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, func() {}, fmt.Errorf("create output directory %q: %w", dir, err)
+			return fmt.Errorf("create output directory %q: %w", dir, err)
 		}
 	}
 	f, err := os.Create(outPath)
 	if err != nil {
-		return nil, func() {}, fmt.Errorf("create output file %q: %w", outPath, err)
+		return fmt.Errorf("create output file %q: %w", outPath, err)
 	}
-	return f, func() { _ = f.Close() }, nil
+	wErr := fn(f)
+	cErr := f.Close()
+	if wErr != nil {
+		return wErr
+	}
+	if cErr != nil {
+		return fmt.Errorf("close output file %q: %w", outPath, cErr)
+	}
+	return nil
 }
 
 // reorderFlags moves flags before positional arguments so users can write

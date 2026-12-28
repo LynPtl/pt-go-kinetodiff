@@ -18,7 +18,7 @@ Measured on **Google Colab NVIDIA Tesla T4** (`PyTorch 2.14.1+cu130`, `HolisticT
 | `real_host_starve` (CPU/DataLoader) | 9.60 MiB | **0.077 s** | 4.038 s | **52.1x** | **13.9 MiB** | 766.1 MiB | **54.9x less** | 64.3% / 60.4% | 34.7% / 38.8% |
 | `real_large_bench` (20 steps, 8L) | **84.49 MiB** | **0.542 s** | 12.545 s | **23.1x** | **60.6 MiB** | **1,011.6 MiB** | **16.7x less** | **95.4% / 94.3%** | **3.2% / 4.5%** |
 
-> **Methodology note on small (~1 pp) boundary deltas:** Meta HTA trims incomplete boundary iterations around `ProfilerStep#*`, whereas `kinetodiff` analyzes the full profiled GPU window by default *and* reports exact per-step `ProfilerStep#*` breakdowns (`Mean`, `P50`, `P95`, `Max`, `Jitter CV%`). On `real_host_starve`, idle root-cause share aligns within **0.8 pp** (`kinetodiff` Host+Sync = `95.2%` vs Meta HTA `host_wait` = `96.0%`).
+> **Methodology note on small (~1 pp) boundary deltas:** Meta HTA trims incomplete boundary iterations around `ProfilerStep#*`, whereas `kinetodiff` analyzes the full profiled GPU window by default *and* supports `--clip-to-steps` (with optional `--skip-warmup-steps N`) for HTA-exact iteration-window alignment alongside exact per-step `ProfilerStep#*` breakdowns (`Mean`, `P50`, `P95`, `Max`, `Jitter CV%`). On `real_host_starve`, `--clip-to-steps` reduces the idle delta vs Meta HTA from `4.05 pp` down to **`1.41 pp`**, and idle root-cause share aligns within **0.8 pp** (`kinetodiff` Host+Sync = `95.2%` vs Meta HTA `host_wait` = `96.0%`).
 
 ---
 
@@ -39,12 +39,15 @@ Measured on **Google Colab NVIDIA Tesla T4** (`PyTorch 2.14.1+cu130`, `HolisticT
   - **Exact Comm-Compute Overlap Ratio**: `|Comm ∩ Compute| / |Comm|`.
   - **Small-Kernel Fragmentation & Launch-Bound Detection**: `<10us` / `<20us` / `<50us` shares, host launch overhead ratio, and top launch-bound CPU ops.
   - **Peak VRAM & Spike Attribution**: tracks allocated vs reserved bytes, caching allocator fragmentation ratio, and pinpoints the exact CPU operator & call stack active at peak VRAM.
+  - **GPU Occupancy, Wave Quantization & Bandwidth Advisor**: computes theoretical warp occupancy % and bottleneck limiter (`threads` / `registers` / `shared_memory` / `block_slots`), SM wave quantization efficiency from `deviceProperties` + `KernelDetail`, and achieved `gpu_memcpy` bandwidth (`GB/s`).
+  - **Optional HTA-Exact Step Clipping**: `--clip-to-steps` and `--skip-warmup-steps N` restrict GPU temporal and idle analysis strictly to complete `ProfilerStep#*` iteration windows.
   - **Automated Root-Cause Diagnosis**: severity-ranked (`CRITICAL`, `WARN`, `INFO`) findings with exact metrics, evidence, and concrete PyTorch/CUDA optimization recommendations.
 - **Semantic Before/After `TraceDiff` & CI Regression Gate (`internal/diff`, `internal/gate`)**
-  - Compares Baseline vs Candidate across Executive KPIs, per-step latency & jitter, temporal categories, per-kernel latency distributions (`P50`/`P95`/`P99`, `added`/`removed`/`regressed`/`improved`), per-CPU-op attributed GPU & sync deltas, and merged differential call trees.
-  - Configurable CI thresholds via CLI flags or JSON `--policy` file with deterministic exit codes: `0` (pass), `1` (regression gate failed), `2` (usage/parse error).
-- **Multi-Format Outputs & Air-Gapped Interactive HTML (`internal/report`)**
-  - `text` (aligned terminal tables & progress bars), `json` (versioned schema `1.0`), `markdown` (GitHub PR Comment ready), and single-file `html` (zero external CDNs, dark/light theme, CI gate banner, KPI cards, HTA stacked bars, root-cause findings, interactive Canvas Timeline & GPU Bubble Minimap with zoom/pan/bubble jump, Per-Step Jitter Chart, Memory Timeline, searchable/sortable tables with CSV export, and interactive Flamegraph / Differential Call-Tree).
+  - Loads and analyzes Baseline and Candidate traces **in parallel**, normalizes PyTorch/Triton/Inductor JIT kernel hash suffixes & hex addresses (`--normalize-kernels`, opt-out via `--no-normalize-kernels`), and compares Executive KPIs, per-step latency & jitter, temporal categories, per-kernel latency distributions (`P50`/`P95`/`P99`, `added`/`removed`/`regressed`/`improved`), per-CPU-op attributed GPU & sync deltas, and merged differential call trees.
+  - Strictly validated CI thresholds (`DisallowUnknownFields()`, range/NaN checks, newly added slow-kernel gating, `kernel_min_base_ms` noise floor) via CLI flags or JSON `--policy` file with deterministic exit codes: `0` (pass), `1` (regression gate failed), `2` (usage/parse/policy error).
+- **Single-Pass Multi-Format Outputs & Air-Gapped Interactive HTML (`internal/report`)**
+  - `text` (aligned terminal tables & progress bars), `json` (versioned schema `1.0`), `markdown` (GitHub PR Comment safe with dynamic code fences & HTML escaping), and single-file `html` (zero external CDNs, dark/light theme, CI gate banner, KPI cards, HTA stacked bars, root-cause findings, interactive Canvas Timeline & GPU Bubble Minimap with zoom/pan/bubble jump, Per-Step Jitter Chart, Memory Timeline with hover tooltips, keyboard-accessible searchable/sortable tables with safe CSV export, and interactive Flamegraph / Differential Call-Tree).
+  - Emit multiple report formats in a **single parse pass** via `--out-md`, `--out-html`, `--out-json`, and `--out-text`, plus stdin (`-`) streaming and `--max-trace-bytes` DoS safety cap.
 
 ---
 
@@ -129,6 +132,8 @@ kinetodiff diff \
 
 ### 3. GitHub Actions CI Regression Gate Snippet
 
+Single-pass multi-output (`--out-md` + `--out-html`) parses both traces once in parallel, always uploads the interactive HTML report even when the gate fails, and captures the exit code safely under `bash -eo pipefail`:
+
 ```yaml
 name: GPU Performance Regression Gate
 on: [pull_request]
@@ -142,19 +147,21 @@ jobs:
         with:
           go-version: '1.24'
       - name: Build kinetodiff
-        run: go build -o kinetodiff ./cmd/kinetodiff
-      - name: Run TraceDiff CI Gate
+        run: CGO_ENABLED=0 go build -trimpath -o kinetodiff ./cmd/kinetodiff
+      - name: Run TraceDiff CI Gate (Single-Pass Markdown + HTML)
         id: gate
-        continue-on-error: true
         run: |
+          rc=0
           ./kinetodiff diff artifacts/baseline.json.gz artifacts/candidate.json.gz \
             --policy .github/kinetodiff-policy.json \
-            --format markdown --out diff_summary.md
-          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
-          ./kinetodiff diff artifacts/baseline.json.gz artifacts/candidate.json.gz \
-            --policy .github/kinetodiff-policy.json \
-            --format html --out diff_report.html || true
+            --out-md diff_summary.md \
+            --out-html diff_report.html || rc=$?
+          echo "exit_code=${rc}" >> "$GITHUB_OUTPUT"
+          if [ -f diff_summary.md ]; then
+            cat diff_summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Upload Interactive HTML Report
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: kinetodiff-html-report
@@ -162,8 +169,8 @@ jobs:
       - name: Enforce Gate Verdict
         if: steps.gate.outputs.exit_code != '0'
         run: |
-          cat diff_summary.md >> "$GITHUB_STEP_SUMMARY"
-          exit 1
+          echo "kinetodiff gate exited with code ${{ steps.gate.outputs.exit_code }}"
+          exit "${{ steps.gate.outputs.exit_code }}"
 ```
 
 ---
