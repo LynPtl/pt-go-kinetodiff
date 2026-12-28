@@ -193,3 +193,79 @@ func TestRealT4ClipToStepsHTAParity(t *testing.T) {
 		t.Fatalf("expected 2 steps with SkippedWarmupSteps=1, got count=%d skipped=%d", rep.Steps.StepCount, rep.SkippedWarmupSteps)
 	}
 }
+
+func TestRealT4TorchCompileTritonAndCUDAGraphTraces(t *testing.T) {
+	// 1. Real PyTorch 2.14.1+cu130 torch.compile (Inductor/Triton) on Tesla T4.
+	tritonRep := loadRealTrace(t, "real_compiled_triton.pt.trace.json.gz")
+	if len(tritonRep.DeviceProps) == 0 || tritonRep.DeviceProps[0].Name != "Tesla T4" {
+		t.Fatalf("real_compiled_triton: expected Tesla T4 deviceProperties, got %+v", tritonRep.DeviceProps)
+	}
+	tritonKernelCount := 0
+	normalizedChanged := 0
+	for _, k := range tritonRep.Kernels {
+		if len(k.Name) >= 7 && k.Name[:7] == "triton_" {
+			tritonKernelCount++
+			if diff.NormalizeKernelName(k.Name) != k.Name {
+				normalizedChanged++
+			}
+		}
+	}
+	if tritonKernelCount < 5 || normalizedChanged < 5 {
+		t.Fatalf("real_compiled_triton: expected >=5 Triton kernels with suffix normalization, got triton=%d normalized=%d", tritonKernelCount, normalizedChanged)
+	}
+	if !tritonRep.Roofline.HasRoofline || tritonRep.Roofline.AnalyzedKernels < 3 {
+		t.Fatalf("real_compiled_triton: expected Roofline points on real compiled T4 trace, got %+v", tritonRep.Roofline)
+	}
+	tbT := tritonRep.Temporal
+	sumT := tbT.ComputePct + tbT.NonOverlappedCommPct + tbT.NonOverlappedMemPct + tbT.NonOverlappedOtherPct + tbT.IdlePct
+	if math.Abs(sumT-100.0) > 1e-6 {
+		t.Errorf("real_compiled_triton: exclusive temporal pct sum = %.6f, want 100.0", sumT)
+	}
+	t.Logf("Real T4 torch.compile (Triton): %d unique Triton kernels (%d normalized), Active=%.1f%%, Correlated=%d/%d, Roofline=%d kernels (%.2f TFLOPS, %.1f%% MFU)",
+		tritonKernelCount, normalizedChanged, tritonRep.Temporal.ActiveGPUPct,
+		tritonRep.CorrelateStats.CorrelatedGPUEvents, tritonRep.CorrelateStats.TotalGPUEvents,
+		tritonRep.Roofline.AnalyzedKernels, tritonRep.Roofline.WeightedTFLOPS, tritonRep.Roofline.WeightedMFUPct)
+	for i := 0; i < len(tritonRep.Roofline.Points) && i < 5; i++ {
+		p := tritonRep.Roofline.Points[i]
+		t.Logf("  Triton Roofline[%d]: %s (%s, %s) -> %.2f TFLOPS (%.1f%% MFU), AI=%.1f F/B [%s]",
+			i, p.KernelName[:min(42, len(p.KernelName))], p.OwnerOp, p.Precision, p.AchievedTFLOPS, p.HardwareMFUPct, p.ArithmeticIntensity, p.Bound)
+	}
+
+	// 2. Real PyTorch 2.14.1+cu130 torch.cuda.CUDAGraph capture+replay on Tesla T4.
+	graphPath := filepath.Join("..", "..", "testdata", "real", "real_cuda_graph.pt.trace.json.gz")
+	graphTr, err := parser.ParseFile(graphPath)
+	if err != nil {
+		t.Fatalf("ParseFile(real_cuda_graph): %v", err)
+	}
+	graphRep := analyze.Analyze(graphTr, analyze.DefaultOptions())
+	if graphRep.SmallKernels.TotalKernels < 300 {
+		t.Fatalf("real_cuda_graph: expected >=300 replayed GPU kernels, got %d", graphRep.SmallKernels.TotalKernels)
+	}
+	if graphRep.CorrelateStats.CorrelatedGPUEvents < 300 {
+		t.Fatalf("real_cuda_graph: expected >=300 GPU kernels correlated via cudaGraphLaunch, got %d/%d",
+			graphRep.CorrelateStats.CorrelatedGPUEvents, graphRep.CorrelateStats.TotalGPUEvents)
+	}
+	if graphRep.CorrelateStats.AttributedGPUEvents < 300 {
+		t.Fatalf("real_cuda_graph: expected >=300 GPU kernels attributed to cuda_graph_step via cudaGraphLaunch, got %d",
+			graphRep.CorrelateStats.AttributedGPUEvents)
+	}
+	foundGraphStepOp := false
+	for _, op := range graphRep.CPUOps {
+		if op.Name == "cuda_graph_step" && op.GPUKernelCount >= 300 {
+			foundGraphStepOp = true
+			break
+		}
+	}
+	if !foundGraphStepOp {
+		t.Fatalf("real_cuda_graph: expected cuda_graph_step CPU op to own >=300 GPU kernels via cudaGraphLaunch, got %+v", graphRep.CPUOps)
+	}
+	tb := graphRep.Temporal
+	sum := tb.ComputePct + tb.NonOverlappedCommPct + tb.NonOverlappedMemPct + tb.NonOverlappedOtherPct + tb.IdlePct
+	if math.Abs(sum-100.0) > 1e-6 {
+		t.Errorf("real_cuda_graph: exclusive temporal pct sum = %.6f, want 100.0", sum)
+	}
+	t.Logf("Real T4 CUDAGraph: %d kernels, Correlated=%d/%d, Attributed=%d, Active=%.1f%%, Idle=%.1f%%, LaunchRatio=%.3fx",
+		graphRep.SmallKernels.TotalKernels, graphRep.CorrelateStats.CorrelatedGPUEvents,
+		graphRep.CorrelateStats.TotalGPUEvents, graphRep.CorrelateStats.AttributedGPUEvents,
+		graphRep.Temporal.ActiveGPUPct, graphRep.Temporal.IdlePct, graphRep.SmallKernels.LaunchOverheadRatio)
+}
