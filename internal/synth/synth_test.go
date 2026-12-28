@@ -20,7 +20,7 @@ func TestAllSyntheticScenariosTriggerExpectedPathologies(t *testing.T) {
 			t.Fatalf("ParseReader(%s): %v", sc, err)
 		}
 		if tr.Stats.TruncatedTail {
-			t.Fatalf("scenario %s produced truncated trace", sc)
+			t.Fatalf("scenario %s produced truncated trace: warnings=%v", sc, tr.Stats.Warnings)
 		}
 		return analyze.Analyze(tr, analyze.DefaultOptions())
 	}

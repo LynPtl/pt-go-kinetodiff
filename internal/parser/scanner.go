@@ -1,7 +1,6 @@
 package parser
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -17,25 +16,20 @@ const (
 )
 
 var (
-	errSyntax     = errors.New("json syntax error")
-	errMaxDepth   = errors.New("json nesting depth exceeded")
-	errUnexpected = errors.New("unexpected token")
+	errSyntax   = errors.New("json syntax error")
+	errMaxDepth = errors.New("json nesting depth exceeded")
 )
 
-type countingReader struct {
-	r io.Reader
-	n int64
-}
-
-func (c *countingReader) Read(p []byte) (int, error) {
-	n, err := c.r.Read(p)
-	c.n += int64(n)
-	return n, err
-}
-
-// scanner is a zero-allocation streaming JSON token reader over bufio.Reader.
+// scanner is a zero-allocation streaming JSON byte scanner with a direct 256KB ring buffer.
+// On the common unescaped fast path, strings and numbers are returned as zero-copy sub-slices
+// of the internal buffer (valid until the next read call).
 type scanner struct {
-	br       *bufio.Reader
+	r        io.Reader
+	buf      []byte
+	pos      int
+	end      int
+	eof      bool
+	bytesRd  int64
 	numBuf   []byte
 	keyBuf   []byte
 	strBuf   []byte
@@ -43,9 +37,10 @@ type scanner struct {
 	depth    int
 }
 
-func newScanner(br *bufio.Reader) *scanner {
+func newScanner(r io.Reader) *scanner {
 	return &scanner{
-		br:       br,
+		r:        r,
+		buf:      make([]byte, scannerBufSize),
 		numBuf:   make([]byte, 0, 64),
 		keyBuf:   make([]byte, 0, 64),
 		strBuf:   make([]byte, 0, 256),
@@ -53,42 +48,94 @@ func newScanner(br *bufio.Reader) *scanner {
 	}
 }
 
-// skipBOM consumes a UTF-8 BOM if present at the start of the stream.
-func (s *scanner) skipBOM() {
-	b, err := s.br.Peek(3)
-	if err == nil && len(b) == 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF {
-		_, _ = s.br.Discard(3)
+func (s *scanner) refill() error {
+	if s.eof {
+		return io.EOF
+	}
+	s.pos = 0
+	s.end = 0
+	for {
+		n, err := s.r.Read(s.buf)
+		if n > 0 {
+			s.end = n
+			s.bytesRd += int64(n)
+			if err == io.EOF {
+				s.eof = true
+			}
+			return nil
+		}
+		if err != nil {
+			if err == io.EOF {
+				s.eof = true
+			}
+			return err
+		}
 	}
 }
 
-// nextNonWS consumes whitespace and returns the next byte (already consumed).
+func (s *scanner) readByte() (byte, error) {
+	if s.pos >= s.end {
+		if err := s.refill(); err != nil {
+			return 0, err
+		}
+	}
+	b := s.buf[s.pos]
+	s.pos++
+	return b, nil
+}
+
+func (s *scanner) unreadByte() {
+	if s.pos > 0 {
+		s.pos--
+	}
+}
+
+func (s *scanner) skipBOM() {
+	if s.pos >= s.end {
+		if err := s.refill(); err != nil {
+			return
+		}
+	}
+	if s.end-s.pos >= 3 && s.buf[s.pos] == 0xEF && s.buf[s.pos+1] == 0xBB && s.buf[s.pos+2] == 0xBF {
+		s.pos += 3
+	}
+}
+
+// nextNonWS skips JSON whitespace directly in the L1-resident slice and returns the next byte.
 func (s *scanner) nextNonWS() (byte, error) {
 	for {
-		b, err := s.br.ReadByte()
-		if err != nil {
-			return 0, err
+		buf := s.buf
+		pos := s.pos
+		end := s.end
+		for pos < end {
+			b := buf[pos]
+			pos++
+			if b > ' ' {
+				s.pos = pos
+				return b, nil
+			}
+			if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+				s.pos = pos
+				return b, nil
+			}
 		}
-		if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
-			return b, nil
+		s.pos = pos
+		if err := s.refill(); err != nil {
+			return 0, err
 		}
 	}
 }
 
-// peekNonWS consumes whitespace and peeks the next non-whitespace byte without consuming it.
+// peekNonWS skips whitespace and returns the next byte without consuming it.
 func (s *scanner) peekNonWS() (byte, error) {
-	for {
-		b, err := s.br.ReadByte()
-		if err != nil {
-			return 0, err
-		}
-		if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
-			_ = s.br.UnreadByte()
-			return b, nil
-		}
+	b, err := s.nextNonWS()
+	if err != nil {
+		return 0, err
 	}
+	s.pos--
+	return b, nil
 }
 
-// expectByte skips whitespace and verifies the next byte equals want.
 func (s *scanner) expectByte(want byte) error {
 	b, err := s.nextNonWS()
 	if err != nil {
@@ -100,7 +147,9 @@ func (s *scanner) expectByte(want byte) error {
 	return nil
 }
 
-// readString expects a leading '"' and reads the unescaped UTF-8 bytes into dst[:0].
+// readString expects a leading '"' and returns the unescaped UTF-8 bytes.
+// For unescaped strings residing inside the current buffer chunk, this returns a zero-copy
+// sub-slice of s.buf (do not retain across subsequent scanner reads without interning/copying).
 func (s *scanner) readString(dst []byte) ([]byte, error) {
 	b, err := s.nextNonWS()
 	if err != nil {
@@ -112,18 +161,67 @@ func (s *scanner) readString(dst []byte) ([]byte, error) {
 	return s.readStringBody(dst[:0])
 }
 
-// readStringBody reads the body of a JSON string after the opening '"' has been consumed.
 func (s *scanner) readStringBody(dst []byte) ([]byte, error) {
+	// Zero-copy fast path: scan directly in s.buf until '"', '\\', or control char.
+	buf := s.buf
+	start := s.pos
+	pos := start
+	end := s.end
+	for pos < end {
+		c := buf[pos]
+		if c == '"' {
+			s.pos = pos + 1
+			return buf[start:pos], nil
+		}
+		if c == '\\' || c < 0x20 {
+			// Copy prefix so far into dst and fall through to slow escape loop.
+			dst = append(dst, buf[start:pos]...)
+			s.pos = pos
+			return s.readStringBodySlow(dst)
+		}
+		pos++
+	}
+	// String crosses buffer boundary: copy prefix into dst and continue in slow loop.
+	dst = append(dst, buf[start:end]...)
+	s.pos = end
+	return s.readStringBodySlow(dst)
+}
+
+func (s *scanner) readStringBodySlow(dst []byte) ([]byte, error) {
 	for {
-		b, err := s.br.ReadByte()
-		if err != nil {
-			return dst, err
+		if s.pos >= s.end {
+			if err := s.refill(); err != nil {
+				return dst, err
+			}
 		}
-		if b == '"' {
-			return dst, nil
+		// Copy contiguous plain chunk in current buffer.
+		buf := s.buf
+		start := s.pos
+		pos := start
+		end := s.end
+		for pos < end {
+			c := buf[pos]
+			if c == '"' {
+				dst = append(dst, buf[start:pos]...)
+				s.pos = pos + 1
+				return dst, nil
+			}
+			if c == '\\' || c < 0x20 {
+				break
+			}
+			pos++
 		}
+		if pos > start {
+			dst = append(dst, buf[start:pos]...)
+			s.pos = pos
+		}
+		if pos >= end {
+			continue
+		}
+		b := buf[pos]
+		s.pos = pos + 1
 		if b == '\\' {
-			esc, err := s.br.ReadByte()
+			esc, err := s.readByte()
 			if err != nil {
 				return dst, err
 			}
@@ -146,16 +244,26 @@ func (s *scanner) readStringBody(dst []byte) ([]byte, error) {
 					return dst, err
 				}
 				if utf16.IsSurrogate(r1) {
-					// Check for a trailing \uXXXX low surrogate.
-					peek, perr := s.br.Peek(2)
-					if perr == nil && len(peek) == 2 && peek[0] == '\\' && peek[1] == 'u' {
-						_, _ = s.br.Discard(2)
-						r2, err := s.readHex4()
-						if err != nil {
-							return dst, err
+					b1, err1 := s.readByte()
+					if err1 == nil && b1 == '\\' {
+						b2, err2 := s.readByte()
+						if err2 == nil && b2 == 'u' {
+							r2, err := s.readHex4()
+							if err != nil {
+								return dst, err
+							}
+							r1 = utf16.DecodeRune(r1, r2)
+						} else {
+							if err2 == nil {
+								s.unreadByte()
+							}
+							s.unreadByte()
+							r1 = utf8.RuneError
 						}
-						r1 = utf16.DecodeRune(r1, r2)
 					} else {
+						if err1 == nil {
+							s.unreadByte()
+						}
 						r1 = utf8.RuneError
 					}
 				}
@@ -165,17 +273,14 @@ func (s *scanner) readStringBody(dst []byte) ([]byte, error) {
 			}
 			continue
 		}
-		if b < 0x20 {
-			return dst, fmt.Errorf("%w: control char 0x%02x in string", errSyntax, b)
-		}
-		dst = append(dst, b)
+		return dst, fmt.Errorf("%w: control char 0x%02x in string", errSyntax, b)
 	}
 }
 
 func (s *scanner) readHex4() (rune, error) {
 	var r rune
 	for i := 0; i < 4; i++ {
-		b, err := s.br.ReadByte()
+		b, err := s.readByte()
 		if err != nil {
 			return 0, err
 		}
@@ -195,29 +300,47 @@ func (s *scanner) readHex4() (rune, error) {
 	return r, nil
 }
 
-// readNumberToken reads a JSON number starting with firstByte (already consumed) into s.numBuf.
+// readNumberToken reads a JSON number starting with firstByte (already consumed).
 func (s *scanner) readNumberToken(firstByte byte) ([]byte, error) {
-	buf := append(s.numBuf[:0], firstByte)
+	// Zero-copy fast path when the token lies completely within s.buf.
+	if s.pos > 0 && s.pos < s.end {
+		start := s.pos - 1
+		pos := s.pos
+		end := s.end
+		buf := s.buf
+		for pos < end {
+			b := buf[pos]
+			if (b >= '0' && b <= '9') || b == '.' || b == 'e' || b == 'E' || b == '+' || b == '-' {
+				pos++
+				continue
+			}
+			s.pos = pos
+			return buf[start:pos], nil
+		}
+		// Hit end of buffer chunk: copy prefix into s.numBuf and refill.
+		s.numBuf = append(s.numBuf[:0], buf[start:end]...)
+		s.pos = end
+	} else {
+		s.numBuf = append(s.numBuf[:0], firstByte)
+	}
+
 	for {
-		b, err := s.br.ReadByte()
+		b, err := s.readByte()
 		if err != nil {
 			if err == io.EOF {
-				s.numBuf = buf
-				return buf, nil
+				return s.numBuf, nil
 			}
-			return buf, err
+			return s.numBuf, err
 		}
 		if (b >= '0' && b <= '9') || b == '.' || b == 'e' || b == 'E' || b == '+' || b == '-' {
-			buf = append(buf, b)
+			s.numBuf = append(s.numBuf, b)
 			continue
 		}
-		_ = s.br.UnreadByte()
-		s.numBuf = buf
-		return buf, nil
+		s.unreadByte()
+		return s.numBuf, nil
 	}
 }
 
-// readFloat64 reads a JSON number (or numeric string) as float64.
 func (s *scanner) readFloat64() (float64, error) {
 	b, err := s.nextNonWS()
 	if err != nil {
@@ -228,10 +351,9 @@ func (s *scanner) readFloat64() (float64, error) {
 		if err != nil {
 			return 0, err
 		}
-		s.numBuf = buf
 		return parseFastFloat(buf)
 	}
-	if b == 'n' { // null
+	if b == 'n' {
 		return 0, s.expectLiteral("ull")
 	}
 	if b != '-' && (b < '0' || b > '9') {
@@ -244,7 +366,6 @@ func (s *scanner) readFloat64() (float64, error) {
 	return parseFastFloat(buf)
 }
 
-// readInt64 reads a JSON number (including integer floats like 100.0 or 1e3) as int64.
 func (s *scanner) readInt64() (int64, error) {
 	b, err := s.nextNonWS()
 	if err != nil {
@@ -255,7 +376,6 @@ func (s *scanner) readInt64() (int64, error) {
 		if err != nil {
 			return 0, err
 		}
-		s.numBuf = buf
 		return parseFastInt(buf)
 	}
 	if b == 'n' {
@@ -271,7 +391,6 @@ func (s *scanner) readInt64() (int64, error) {
 	return parseFastInt(buf)
 }
 
-// readIDValue parses pid or tid, which in Chrome traces may be int64 or string.
 func (s *scanner) readIDValue(strIDs map[string]int64, nextSynth *int64) (int64, error) {
 	b, err := s.nextNonWS()
 	if err != nil {
@@ -282,7 +401,6 @@ func (s *scanner) readIDValue(strIDs map[string]int64, nextSynth *int64) (int64,
 		if err != nil {
 			return 0, err
 		}
-		s.strBuf = buf
 		if v, err := parseFastInt(buf); err == nil {
 			return v, nil
 		}
@@ -307,7 +425,6 @@ func (s *scanner) readIDValue(strIDs map[string]int64, nextSynth *int64) (int64,
 	return parseFastInt(buf)
 }
 
-// readInt32Triple parses a JSON array of up to 3 integers (e.g. grid/block) without allocating.
 func (s *scanner) readInt32Triple() ([3]int32, bool, error) {
 	var out [3]int32
 	b, err := s.nextNonWS()
@@ -325,7 +442,7 @@ func (s *scanner) readInt32Triple() ([3]int32, bool, error) {
 		return out, false, err
 	}
 	if next == ']' {
-		_, _ = s.br.ReadByte()
+		s.pos++
 		return out, true, nil
 	}
 	idx := 0
@@ -355,8 +472,6 @@ func (s *scanner) readInt32Triple() ([3]int32, bool, error) {
 	}
 }
 
-// readCompactJSON reads any JSON value as a compact normalized byte sequence into dst[:0],
-// truncating captured bytes beyond maxLen while still consuming the complete JSON value.
 func (s *scanner) readCompactJSON(dst []byte, maxLen int) ([]byte, error) {
 	b, err := s.nextNonWS()
 	if err != nil {
@@ -379,12 +494,12 @@ func (s *scanner) captureValue(dst []byte, first byte, maxLen int, depth int) ([
 	case '"':
 		dst = appendLimited(dst, '"')
 		for {
-			b, err := s.br.ReadByte()
+			b, err := s.readByte()
 			if err != nil {
 				return dst, err
 			}
 			if b == '\\' {
-				esc, err := s.br.ReadByte()
+				esc, err := s.readByte()
 				if err != nil {
 					return dst, err
 				}
@@ -404,7 +519,7 @@ func (s *scanner) captureValue(dst []byte, first byte, maxLen int, depth int) ([
 			return dst, err
 		}
 		if next == ']' {
-			_, _ = s.br.ReadByte()
+			s.pos++
 			dst = appendLimited(dst, ']')
 			return dst, nil
 		}
@@ -437,7 +552,7 @@ func (s *scanner) captureValue(dst []byte, first byte, maxLen int, depth int) ([
 			return dst, err
 		}
 		if next == '}' {
-			_, _ = s.br.ReadByte()
+			s.pos++
 			dst = appendLimited(dst, '}')
 			return dst, nil
 		}
@@ -517,7 +632,6 @@ func (s *scanner) captureValue(dst []byte, first byte, maxLen int, depth int) ([
 	}
 }
 
-// skipValue skips a complete JSON value with zero heap allocations.
 func (s *scanner) skipValue() error {
 	b, err := s.nextNonWS()
 	if err != nil {
@@ -543,7 +657,7 @@ func (s *scanner) skipValueStartingWith(first byte) error {
 			return err
 		}
 		if next == '}' {
-			_, _ = s.br.ReadByte()
+			s.pos++
 			return nil
 		}
 		for {
@@ -580,7 +694,7 @@ func (s *scanner) skipValueStartingWith(first byte) error {
 			return err
 		}
 		if next == ']' {
-			_, _ = s.br.ReadByte()
+			s.pos++
 			return nil
 		}
 		for {
@@ -615,24 +729,35 @@ func (s *scanner) skipValueStartingWith(first byte) error {
 
 func (s *scanner) skipStringBody() error {
 	for {
-		b, err := s.br.ReadByte()
-		if err != nil {
-			return err
-		}
-		if b == '"' {
-			return nil
-		}
-		if b == '\\' {
-			if _, err := s.br.ReadByte(); err != nil {
-				return err
+		buf := s.buf
+		pos := s.pos
+		end := s.end
+		for pos < end {
+			b := buf[pos]
+			pos++
+			if b == '"' {
+				s.pos = pos
+				return nil
 			}
+			if b == '\\' {
+				s.pos = pos
+				if _, err := s.readByte(); err != nil {
+					return err
+				}
+				pos = s.pos
+				end = s.end
+			}
+		}
+		s.pos = pos
+		if err := s.refill(); err != nil {
+			return err
 		}
 	}
 }
 
 func (s *scanner) expectLiteral(rest string) error {
 	for i := 0; i < len(rest); i++ {
-		b, err := s.br.ReadByte()
+		b, err := s.readByte()
 		if err != nil {
 			return err
 		}
@@ -643,8 +768,6 @@ func (s *scanner) expectLiteral(rest string) error {
 	return nil
 }
 
-// parseFastInt parses an integer byte slice rapidly, falling back to float parsing for
-// scientific notation or integer floats (e.g., "1.0e+03", "42.0").
 func parseFastInt(b []byte) (int64, error) {
 	if len(b) == 0 {
 		return 0, errSyntax
@@ -685,12 +808,10 @@ func parseFastInt(b []byte) (int64, error) {
 	return int64(f), nil
 }
 
-// parseFastFloat parses a float64 with a fast path for common Kineto decimal timestamps.
 func parseFastFloat(b []byte) (float64, error) {
 	if len(b) == 0 {
 		return 0, errSyntax
 	}
-	// Fast path for simple non-scientific numbers with <= 15 total significant digits.
 	neg := false
 	i := 0
 	if b[0] == '-' {

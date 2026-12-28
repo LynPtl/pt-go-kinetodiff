@@ -328,19 +328,23 @@ func Analyze(tr *trace.Trace, opts Options) *Report {
 				devIdle.HostWaitUs += gapDur
 			}
 
-			bev := BubbleEvent{
-				DeviceID:   devID,
-				StartUs:    gap.Start,
-				RelStartUs: gap.Start - rep.GPUStartUs,
-				DurUs:      gapDur,
-				Kind:       bKind,
-				PrevKernel: prevName,
-				NextKernel: nextName,
-				CulpritOp:  culpritOp,
-				SyncAPI:    syncAPI,
+			// Only retain detailed BubbleEvent structs for meaningful gaps or until top-K fills,
+			// avoiding thousands of allocations for sub-threshold kernel-wait micro-gaps.
+			if bKind != BubbleKernelWait || gapDur >= opts.KernelWaitThresholdUs*0.8 || len(devIdle.TopBubbles) < 40 {
+				bev := BubbleEvent{
+					DeviceID:   devID,
+					StartUs:    gap.Start,
+					RelStartUs: gap.Start - rep.GPUStartUs,
+					DurUs:      gapDur,
+					Kind:       bKind,
+					PrevKernel: prevName,
+					NextKernel: nextName,
+					CulpritOp:  culpritOp,
+					SyncAPI:    syncAPI,
+				}
+				devIdle.TopBubbles = append(devIdle.TopBubbles, bev)
+				allBubbles = append(allBubbles, bev)
 			}
-			devIdle.TopBubbles = append(devIdle.TopBubbles, bev)
-			allBubbles = append(allBubbles, bev)
 		}
 
 		devIdle.HostWaitPct = pct(devIdle.HostWaitUs, win)

@@ -48,7 +48,7 @@ func ParseFile(path string) (*trace.Trace, error) {
 
 // ParseReader streams a Kineto trace from r, auto-detecting gzip compression via magic bytes.
 func ParseReader(r io.Reader) (*trace.Trace, error) {
-	br := bufio.NewReaderSize(r, scannerBufSize)
+	br := bufio.NewReaderSize(r, 4096)
 	tr := trace.NewTrace()
 
 	// Auto-detect gzip magic header 0x1f 0x8b.
@@ -59,17 +59,15 @@ func ParseReader(r io.Reader) (*trace.Trace, error) {
 		}
 		defer gz.Close()
 		tr.Stats.Gzipped = true
-		cr := &countingReader{r: gz}
-		return parseStream(bufio.NewReaderSize(cr, scannerBufSize), cr, tr)
+		return parseStream(gz, tr)
 	}
 
-	cr := &countingReader{r: br}
-	return parseStream(bufio.NewReaderSize(cr, scannerBufSize), cr, tr)
+	return parseStream(br, tr)
 }
 
-func parseStream(br *bufio.Reader, cr *countingReader, tr *trace.Trace) (*trace.Trace, error) {
+func parseStream(r io.Reader, tr *trace.Trace) (*trace.Trace, error) {
 	p := &streamParser{
-		sc:         newScanner(br),
+		sc:         newScanner(r),
 		tr:         tr,
 		beStacks:   make(map[trace.PIDTID][]trace.Event, 32),
 		strIDs:     make(map[string]int64, 16),
@@ -96,7 +94,7 @@ func parseStream(br *bufio.Reader, cr *countingReader, tr *trace.Trace) (*trace.
 	}
 
 	p.finalizeOpenBE()
-	tr.Stats.BytesRead = cr.n
+	tr.Stats.BytesRead = p.sc.bytesRd
 	return tr, nil
 }
 
@@ -106,7 +104,7 @@ func (p *streamParser) parseRootObject() error {
 		return p.handleTopLevelErr(err)
 	}
 	if next == '}' {
-		_, _ = p.sc.br.ReadByte()
+		p.sc.pos++
 		return nil
 	}
 
@@ -115,12 +113,13 @@ func (p *streamParser) parseRootObject() error {
 		if err != nil {
 			return p.handleTopLevelErr(err)
 		}
-		p.sc.keyBuf = keyBytes
+		// Copy key before expectByte/value reads since readString may zero-copy into s.buf.
+		key := string(keyBytes)
 		if err := p.sc.expectByte(':'); err != nil {
 			return p.handleTopLevelErr(err)
 		}
 
-		switch string(keyBytes) {
+		switch key {
 		case "traceEvents":
 			b, err := p.sc.nextNonWS()
 			if err != nil {
@@ -173,14 +172,12 @@ func (p *streamParser) parseRootObject() error {
 			if err != nil {
 				return p.handleTopLevelErr(err)
 			}
-			p.sc.strBuf = val
 			p.tr.DisplayTimeUnit = string(val)
 		case "traceName":
 			val, err := p.sc.readString(p.sc.strBuf)
 			if err != nil {
 				return p.handleTopLevelErr(err)
 			}
-			p.sc.strBuf = val
 			p.tr.TraceName = string(val)
 		default:
 			if err := p.sc.skipValue(); err != nil {
@@ -224,7 +221,7 @@ func (p *streamParser) parseEventArray() error {
 		return p.handleTopLevelErr(err)
 	}
 	if next == ']' {
-		_, _ = p.sc.br.ReadByte()
+		p.sc.pos++
 		return nil
 	}
 
@@ -290,7 +287,7 @@ func (p *streamParser) parseEventObject() error {
 		return err
 	}
 	if next == '}' {
-		_, _ = p.sc.br.ReadByte()
+		p.sc.pos++
 		return nil
 	}
 
@@ -299,60 +296,90 @@ func (p *streamParser) parseEventObject() error {
 		if err != nil {
 			return err
 		}
-		p.sc.keyBuf = keyBytes
+		// Dispatch on keyBytes before next read overwrites s.buf; copy into keyBuf only if needed.
+		kLen := len(keyBytes)
+		var k0, k1 byte
+		if kLen > 0 {
+			k0 = keyBytes[0]
+		}
+		if kLen > 1 {
+			k1 = keyBytes[1]
+		}
+		var fieldTag uint8
+		switch kLen {
+		case 2:
+			if k0 == 't' && k1 == 's' {
+				fieldTag = 4
+			} else if k0 == 'p' && k1 == 'h' {
+				fieldTag = 3
+			}
+		case 3:
+			if k0 == 'c' && string(keyBytes) == "cat" {
+				fieldTag = 2
+			} else if k0 == 'd' && string(keyBytes) == "dur" {
+				fieldTag = 5
+			} else if k0 == 'p' && string(keyBytes) == "pid" {
+				fieldTag = 6
+			} else if k0 == 't' && string(keyBytes) == "tid" {
+				fieldTag = 7
+			}
+		case 4:
+			if k0 == 'n' && string(keyBytes) == "name" {
+				fieldTag = 1
+			} else if k0 == 'a' && string(keyBytes) == "args" {
+				fieldTag = 8
+			}
+		}
 		if err := p.sc.expectByte(':'); err != nil {
 			return err
 		}
 
-		switch string(keyBytes) {
-		case "name":
+		switch fieldTag {
+		case 1: // name
 			val, err := p.sc.readString(p.sc.strBuf)
 			if err != nil {
 				return err
 			}
-			p.sc.strBuf = val
 			ev.NameID = p.tr.Strings.InternBytes(val)
-		case "cat":
+		case 2: // cat
 			val, err := p.sc.readString(p.sc.strBuf)
 			if err != nil {
 				return err
 			}
-			p.sc.strBuf = val
 			ev.CatID = p.tr.Strings.InternBytes(val)
-		case "ph":
+		case 3: // ph
 			val, err := p.sc.readString(p.sc.strBuf)
 			if err != nil {
 				return err
 			}
-			p.sc.strBuf = val
 			if len(val) > 0 {
 				ev.Phase = trace.ParsePhase(val[0])
 			}
-		case "ts":
+		case 4: // ts
 			v, err := p.sc.readFloat64()
 			if err != nil {
 				return err
 			}
 			ev.TS = v
-		case "dur":
+		case 5: // dur
 			v, err := p.sc.readFloat64()
 			if err != nil {
 				return err
 			}
 			ev.Dur = v
-		case "pid":
+		case 6: // pid
 			v, err := p.sc.readIDValue(p.strIDs, &p.nextSynthID)
 			if err != nil {
 				return err
 			}
 			ev.PID = v
-		case "tid":
+		case 7: // tid
 			v, err := p.sc.readIDValue(p.strIDs, &p.nextSynthID)
 			if err != nil {
 				return err
 			}
 			ev.TID = v
-		case "args":
+		case 8: // args
 			err := p.parseArgsObject(&ev, &kd, &hasKernelDetail, &hasMemAlloc, &totalAllocated, &totalReserved, &deviceType, &metaArgNameBytes, &hasMetaArgName)
 			if err != nil {
 				return err
@@ -481,7 +508,7 @@ func (p *streamParser) parseArgsObject(
 		return err
 	}
 	if next == '}' {
-		_, _ = p.sc.br.ReadByte()
+		p.sc.pos++
 		return nil
 	}
 
@@ -490,68 +517,103 @@ func (p *streamParser) parseArgsObject(
 		if err != nil {
 			return err
 		}
-		p.sc.keyBuf = keyBytes
+		// Classify arg key before reading ':' / value so zero-copy slice stays valid.
+		var argTag uint8
+		switch string(keyBytes) {
+		case "correlation":
+			argTag = 1
+		case "External id":
+			argTag = 2
+		case "stream":
+			argTag = 3
+		case "device", "Device Id":
+			argTag = 4
+		case "Device Type":
+			argTag = 5
+		case "Bytes":
+			argTag = 6
+		case "Total Allocated":
+			argTag = 7
+		case "Total Reserved":
+			argTag = 8
+		case "grid":
+			argTag = 9
+		case "block":
+			argTag = 10
+		case "registers per thread":
+			argTag = 11
+		case "shared memory":
+			argTag = 12
+		case "Input Dims":
+			argTag = 13
+		case "Concrete Inputs":
+			argTag = 14
+		case "cbid":
+			argTag = 15
+		case "name":
+			argTag = 16
+		}
 		if err := p.sc.expectByte(':'); err != nil {
 			return err
 		}
 
-		switch string(keyBytes) {
-		case "correlation":
+		switch argTag {
+		case 1:
 			v, err := p.sc.readInt64()
 			if err != nil {
 				return err
 			}
 			ev.Correlation = v
 			ev.Flags |= trace.FlagHasCorrelation
-		case "External id":
+		case 2:
 			v, err := p.sc.readInt64()
 			if err != nil {
 				return err
 			}
 			ev.ExternalID = v
 			ev.Flags |= trace.FlagHasExternalID
-		case "stream":
+		case 3:
 			v, err := p.sc.readInt64()
 			if err != nil {
 				return err
 			}
 			ev.Stream = int32(v)
 			ev.Flags |= trace.FlagHasStream
-		case "device", "Device Id":
+		case 4:
 			v, err := p.sc.readInt64()
 			if err != nil {
 				return err
 			}
 			ev.Device = int32(v)
 			ev.Flags |= trace.FlagHasDevice
-		case "Device Type":
+		case 5:
 			v, err := p.sc.readInt64()
 			if err != nil {
 				return err
 			}
 			*deviceType = int32(v)
-		case "Bytes":
+		case 6:
 			v, err := p.sc.readInt64()
 			if err != nil {
 				return err
 			}
 			ev.Bytes = v
 			ev.Flags |= trace.FlagHasBytes
-		case "Total Allocated":
+		case 7:
 			v, err := p.sc.readInt64()
 			if err != nil {
 				return err
 			}
 			*totalAllocated = v
 			*hasMemAlloc = true
-		case "Total Reserved":
+		case 8:
 			v, err := p.sc.readInt64()
 			if err != nil {
 				return err
 			}
 			*totalReserved = v
 			*hasMemAlloc = true
-		case "grid":
+		case 9:
 			triple, ok, err := p.sc.readInt32Triple()
 			if err != nil {
 				return err
@@ -560,7 +622,7 @@ func (p *streamParser) parseArgsObject(
 				kd.Grid = triple
 				*hasKD = true
 			}
-		case "block":
+		case 10:
 			triple, ok, err := p.sc.readInt32Triple()
 			if err != nil {
 				return err
@@ -569,48 +631,47 @@ func (p *streamParser) parseArgsObject(
 				kd.Block = triple
 				*hasKD = true
 			}
-		case "registers per thread":
+		case 11:
 			v, err := p.sc.readInt64()
 			if err != nil {
 				return err
 			}
 			kd.RegistersPerThread = int32(v)
 			*hasKD = true
-		case "shared memory":
+		case 12:
 			v, err := p.sc.readInt64()
 			if err != nil {
 				return err
 			}
 			kd.SharedMemory = int32(v)
 			*hasKD = true
-		case "Input Dims":
+		case 13:
 			raw, err := p.sc.readCompactJSON(p.sc.shapeBuf, 256)
 			if err != nil {
 				return err
 			}
 			p.sc.shapeBuf = raw
 			ev.InputDimsID = p.tr.Strings.InternBytes(raw)
-		case "Concrete Inputs":
+		case 14:
 			raw, err := p.sc.readCompactJSON(p.sc.shapeBuf, 256)
 			if err != nil {
 				return err
 			}
 			p.sc.shapeBuf = raw
 			ev.ConcreteInputsID = p.tr.Strings.InternBytes(raw)
-		case "cbid":
+		case 15:
 			v, err := p.sc.readInt64()
 			if err != nil {
 				return err
 			}
 			ev.CBID = int32(v)
 			ev.Flags |= trace.FlagHasCBID
-		case "name":
+		case 16:
 			if ev.Phase == trace.PhaseMetadata {
 				val, err := p.sc.readString(p.sc.strBuf)
 				if err != nil {
 					return err
 				}
-				p.sc.strBuf = val
 				*metaArgName = append((*metaArgName)[:0], val...)
 				*hasMetaArgName = true
 			} else {

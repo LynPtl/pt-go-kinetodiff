@@ -30,7 +30,6 @@ type Index struct {
 	RuntimeOfGPU    []int32 // linked cuda_runtime/driver index for GPU events, -1 if none
 	LaunchLatencyUs []float64
 	SelfTimeUs      []float64
-	GPUOfRuntime    map[int32][]int32
 	SyncEvents      []int32
 	ThreadSpans     map[trace.PIDTID][]int32
 	Stats           Stats
@@ -46,7 +45,6 @@ func Build(tr *trace.Trace) *Index {
 		RuntimeOfGPU:    make([]int32, n),
 		LaunchLatencyUs: make([]float64, n),
 		SelfTimeUs:      make([]float64, n),
-		GPUOfRuntime:    make(map[int32][]int32, n/4),
 		ThreadSpans:     make(map[trace.PIDTID][]int32, 16),
 	}
 	for i := 0; i < n; i++ {
@@ -195,7 +193,6 @@ func Build(tr *trace.Trace) *Index {
 		if ev.HasCorrelation() {
 			if rtIdx, ok := corrToRuntime[ev.Correlation]; ok {
 				idx.RuntimeOfGPU[i] = rtIdx
-				idx.GPUOfRuntime[rtIdx] = append(idx.GPUOfRuntime[rtIdx], int32(i))
 				idx.Stats.CorrelatedGPUEvents++
 
 				lat := ev.TS - events[rtIdx].TS

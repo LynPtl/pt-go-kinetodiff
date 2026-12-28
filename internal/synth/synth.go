@@ -143,8 +143,8 @@ func GenerateWriter(w io.Writer, cfg Config) error {
 	steps := 5
 	layers := 10
 	if cfg.Scale == ScaleLarge {
-		steps = 110
-		layers = 24
+		steps = 600
+		layers = 28
 	}
 
 	rng := rand.New(rand.NewSource(cfg.Seed))
