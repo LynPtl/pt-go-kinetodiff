@@ -1,0 +1,1174 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>__TITLE__</title>
+<style>
+:root {
+  --bg: #0b101b;
+  --bg-elev: #111827;
+  --bg-card: #151e30;
+  --bg-hover: #1c2840;
+  --border: #25324a;
+  --text: #e6edf7;
+  --text-muted: #93a4bd;
+  --accent: #38bdf8;
+  --accent-soft: rgba(56, 189, 248, 0.14);
+  --green: #10b981;
+  --green-soft: rgba(16, 185, 129, 0.16);
+  --red: #f43f5e;
+  --red-soft: rgba(244, 63, 94, 0.16);
+  --amber: #f59e0b;
+  --amber-soft: rgba(245, 158, 11, 0.16);
+  --violet: #a78bfa;
+  --teal: #14b8a6;
+  --slate: #64748b;
+  --shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+[data-theme="light"] {
+  --bg: #f3f6fb;
+  --bg-elev: #ffffff;
+  --bg-card: #ffffff;
+  --bg-hover: #f1f5f9;
+  --border: #dce4f0;
+  --text: #0f172a;
+  --text-muted: #516178;
+  --accent: #0284c7;
+  --accent-soft: rgba(2, 132, 199, 0.12);
+  --green: #059669;
+  --green-soft: rgba(5, 150, 105, 0.13);
+  --red: #e11d48;
+  --red-soft: rgba(225, 29, 72, 0.12);
+  --amber: #d97706;
+  --amber-soft: rgba(217, 119, 6, 0.14);
+  --violet: #7c3aed;
+  --teal: #0d9488;
+  --slate: #64748b;
+  --shadow: 0 4px 16px rgba(15, 23, 42, 0.08);
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.5;
+}
+.topbar {
+  position: sticky; top: 0; z-index: 30;
+  display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  padding: 12px 24px;
+  background: var(--bg-elev);
+  border-bottom: 1px solid var(--border);
+  backdrop-filter: blur(8px);
+}
+.brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.logo {
+  font-weight: 800; letter-spacing: -0.02em; font-size: 17px;
+  background: linear-gradient(135deg, #38bdf8, #818cf8);
+  -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+}
+.mode-pill {
+  padding: 2px 10px; border-radius: 999px; font-size: 11px; font-weight: 700;
+  background: var(--accent-soft); color: var(--accent); text-transform: uppercase; letter-spacing: 0.04em;
+}
+.trace-meta {
+  font-family: var(--mono); font-size: 12px; color: var(--text-muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 520px;
+}
+.top-actions { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.btn {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--bg-card); color: var(--text); font-size: 12px; font-weight: 600;
+  cursor: pointer; transition: background 0.15s, border-color 0.15s;
+}
+.btn:hover { background: var(--bg-hover); border-color: var(--accent); }
+.btn.active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+.container { max-width: 1440px; margin: 0 auto; padding: 20px 24px 64px; }
+.section { margin-top: 22px; }
+.section-header {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+  margin-bottom: 12px;
+}
+.section-title { font-size: 15px; font-weight: 700; letter-spacing: -0.01em; margin: 0; }
+.card {
+  background: var(--bg-card); border: 1px solid var(--border);
+  border-radius: 12px; padding: 16px; box-shadow: var(--shadow);
+}
+.gate-banner {
+  display: flex; flex-direction: column; gap: 12px;
+  border-radius: 12px; padding: 16px 20px; margin-bottom: 18px;
+  border: 1px solid var(--border);
+}
+.gate-banner.pass { background: var(--green-soft); border-color: var(--green); }
+.gate-banner.fail { background: var(--red-soft); border-color: var(--red); }
+.gate-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.gate-title { font-weight: 800; font-size: 15px; }
+.kpi-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 12px;
+}
+.kpi-card {
+  background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px;
+  padding: 14px 16px; display: flex; flex-direction: column; gap: 6px;
+}
+.kpi-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); }
+.kpi-value-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.kpi-value { font-size: 22px; font-weight: 800; letter-spacing: -0.02em; font-family: var(--mono); }
+.kpi-sub { font-size: 12px; color: var(--text-muted); font-family: var(--mono); }
+.pill {
+  display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px;
+  font-size: 11px; font-weight: 700; font-family: var(--mono); white-space: nowrap;
+}
+.pill.good { background: var(--green-soft); color: var(--green); }
+.pill.bad { background: var(--red-soft); color: var(--red); }
+.pill.warn { background: var(--amber-soft); color: var(--amber); }
+.pill.neutral { background: rgba(148, 163, 184, 0.16); color: var(--text-muted); }
+.pill.info { background: var(--accent-soft); color: var(--accent); }
+.stacked-wrap { display: flex; flex-direction: column; gap: 12px; }
+.stacked-row { display: flex; flex-direction: column; gap: 6px; }
+.stacked-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-muted); }
+.stacked-bar {
+  display: flex; height: 22px; border-radius: 8px; overflow: hidden;
+  background: var(--bg-hover); border: 1px solid var(--border);
+}
+.stacked-seg { height: 100%; transition: width 0.25s; position: relative; }
+.legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--text-muted); margin-top: 4px; }
+.legend-item { display: inline-flex; align-items: center; gap: 6px; }
+.swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+.findings-list { display: flex; flex-direction: column; gap: 10px; }
+.finding {
+  border-radius: 10px; padding: 14px 16px; background: var(--bg-elev);
+  border: 1px solid var(--border); border-left: 4px solid var(--accent);
+}
+.finding.CRITICAL { border-left-color: var(--red); }
+.finding.WARN { border-left-color: var(--amber); }
+.finding.INFO { border-left-color: var(--accent); }
+.finding-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+.finding-title { font-weight: 700; font-size: 14px; }
+.finding-body { margin: 6px 0 0; color: var(--text-muted); font-size: 13px; }
+.finding-ev { margin: 8px 0 0 18px; padding: 0; font-family: var(--mono); font-size: 12px; color: var(--text); }
+.finding-ev li { margin: 2px 0; }
+.finding-rec {
+  margin-top: 8px; padding: 8px 10px; border-radius: 8px;
+  background: var(--accent-soft); font-size: 12px; color: var(--text);
+}
+.canvas-box { position: relative; width: 100%; }
+canvas { display: block; width: 100%; border-radius: 8px; background: var(--bg-elev); border: 1px solid var(--border); }
+.timeline-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.toolbar-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.bubble-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.bubble-chip {
+  padding: 4px 10px; border-radius: 999px; font-size: 11px; font-family: var(--mono);
+  background: var(--bg-elev); border: 1px solid var(--border); color: var(--text);
+  cursor: pointer;
+}
+.bubble-chip:hover { border-color: var(--red); background: var(--red-soft); }
+.tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.controls-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+.search-input {
+  padding: 7px 12px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--bg-elev); color: var(--text); font-size: 13px; min-width: 240px;
+}
+.search-input:focus { outline: none; border-color: var(--accent); }
+.table-wrap { overflow-x: auto; border-radius: 10px; border: 1px solid var(--border); }
+table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+th, td { padding: 9px 12px; text-align: left; border-bottom: 1px solid var(--border); }
+th {
+  background: var(--bg-elev); color: var(--text-muted); font-weight: 700;
+  font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em;
+  cursor: pointer; user-select: none; white-space: nowrap;
+}
+th:hover { color: var(--text); }
+th.num, td.num { text-align: right; font-family: var(--mono); white-space: nowrap; }
+tbody tr:hover { background: var(--bg-hover); }
+.name-cell { font-family: var(--mono); max-width: 380px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.delta-bar-wrap { display: inline-flex; align-items: center; gap: 6px; justify-content: flex-end; min-width: 110px; }
+.delta-bar-track { width: 52px; height: 7px; border-radius: 4px; background: var(--bg-hover); overflow: hidden; }
+.delta-bar-fill { height: 100%; border-radius: 4px; }
+.tooltip {
+  position: fixed; pointer-events: none; z-index: 99; display: none;
+  max-width: 420px; padding: 10px 12px; border-radius: 8px;
+  background: rgba(11, 16, 27, 0.96); color: #f8fafc; border: 1px solid #334155;
+  font-size: 12px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+}
+.tooltip .tt-title { font-weight: 700; font-family: var(--mono); word-break: break-all; margin-bottom: 4px; }
+.tooltip .tt-row { color: #cbd5e1; font-family: var(--mono); font-size: 11.5px; }
+.flame-controls { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 10px; }
+.empty-note { color: var(--text-muted); font-size: 13px; padding: 16px; text-align: center; }
+.footer { margin-top: 32px; text-align: center; color: var(--text-muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">kinetodiff</span>
+    <span id="modePill" class="mode-pill"></span>
+    <span id="traceMeta" class="trace-meta"></span>
+  </div>
+  <div class="top-actions">
+    <span id="headerGateBadge"></span>
+    <button id="themeToggle" class="btn" type="button">Light Theme</button>
+  </div>
+</header>
+
+<main class="container">
+  <div id="gateBanner"></div>
+
+  <section class="section">
+    <div class="section-header"><h2 class="section-title">Executive Performance KPIs</h2></div>
+    <div id="kpiGrid" class="kpi-grid"></div>
+  </section>
+
+  <section class="section">
+    <div class="section-header"><h2 class="section-title">GPU Temporal Breakdown (Exact Sweep-Line Union)</h2></div>
+    <div class="card">
+      <div id="temporalBars" class="stacked-wrap"></div>
+      <div class="legend" style="margin-top:12px">
+        <span class="legend-item"><span class="swatch" style="background:#38bdf8"></span>Compute</span>
+        <span class="legend-item"><span class="swatch" style="background:#a78bfa"></span>Non-Overlapped Comm</span>
+        <span class="legend-item"><span class="swatch" style="background:#f59e0b"></span>Memory (Memcpy/Memset)</span>
+        <span class="legend-item"><span class="swatch" style="background:#f43f5e"></span>Idle: Sync Stall</span>
+        <span class="legend-item"><span class="swatch" style="background:#fb923c"></span>Idle: Host Wait</span>
+        <span class="legend-item"><span class="swatch" style="background:#64748b"></span>Idle: Kernel Wait</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-header">
+      <h2 class="section-title">Automated Root-Cause Findings</h2>
+      <div id="findingFilters" class="toolbar-group"></div>
+    </div>
+    <div id="findingsList" class="findings-list"></div>
+  </section>
+
+  <section class="section">
+    <div class="section-header">
+      <h2 class="section-title">Interactive Timeline &amp; GPU Bubble Minimap</h2>
+      <div class="toolbar-group" id="timelineTrackToggle"></div>
+    </div>
+    <div class="card">
+      <div class="timeline-toolbar">
+        <div class="toolbar-group">
+          <button class="btn" id="tlZoomIn" type="button">Zoom +</button>
+          <button class="btn" id="tlZoomOut" type="button">Zoom -</button>
+          <button class="btn" id="tlReset" type="button">Reset View</button>
+          <span id="tlRangeLabel" style="font-family:var(--mono);font-size:12px;color:var(--text-muted);margin-left:6px"></span>
+        </div>
+        <div class="legend" style="margin:0">
+          <span class="legend-item"><span class="swatch" style="background:#38bdf8"></span>Compute</span>
+          <span class="legend-item"><span class="swatch" style="background:#a78bfa"></span>Comm</span>
+          <span class="legend-item"><span class="swatch" style="background:#f59e0b"></span>Memcpy</span>
+          <span class="legend-item"><span class="swatch" style="background:rgba(244,63,94,0.35)"></span>Sync Bubble</span>
+          <span class="legend-item"><span class="swatch" style="background:rgba(251,146,60,0.35)"></span>Host Wait Bubble</span>
+        </div>
+      </div>
+      <div class="canvas-box">
+        <canvas id="minimapCanvas" height="44" style="height:44px;margin-bottom:8px;cursor:pointer"></canvas>
+        <canvas id="timelineCanvas" height="240" style="height:240px;cursor:grab"></canvas>
+      </div>
+      <div id="bubbleChips" class="bubble-chips"></div>
+    </div>
+  </section>
+
+  <section class="section" id="memorySection" style="display:none">
+    <div class="section-header">
+      <h2 class="section-title">GPU Memory Timeline &amp; Peak Attribution</h2>
+      <span id="memoryPeakMeta" style="font-family:var(--mono);font-size:12px;color:var(--text-muted)"></span>
+    </div>
+    <div class="card">
+      <canvas id="memoryCanvas" height="170" style="height:170px"></canvas>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-header">
+      <h2 class="section-title" id="tableSectionTitle">Kernel &amp; CPU Operator Breakdown</h2>
+      <div class="tabs" id="tableTabs"></div>
+    </div>
+    <div class="card">
+      <div class="controls-row">
+        <div class="toolbar-group">
+          <input id="tableSearch" class="search-input" type="text" placeholder="Filter by kernel or operator name...">
+          <div id="statusFilters" class="toolbar-group"></div>
+        </div>
+        <button id="exportCsvBtn" class="btn" type="button">Export CSV</button>
+      </div>
+      <div class="table-wrap">
+        <table id="dataTable">
+          <thead id="tableHead"></thead>
+          <tbody id="tableBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="section-header">
+      <h2 class="section-title" id="flameTitle">Interactive Call-Tree Flamegraph</h2>
+      <div class="toolbar-group">
+        <input id="flameSearch" class="search-input" style="min-width:190px" type="text" placeholder="Highlight frame...">
+        <button class="btn active" id="flameMetricGPU" type="button">GPU Time</button>
+        <button class="btn" id="flameMetricCPU" type="button">CPU Time</button>
+        <button class="btn" id="flameReset" type="button">Reset Root</button>
+      </div>
+    </div>
+    <div class="card">
+      <div id="flameLegend" class="legend" style="margin-bottom:10px"></div>
+      <canvas id="flameCanvas" height="300" style="height:300px;cursor:pointer"></canvas>
+    </div>
+  </section>
+
+  <footer class="footer" id="footerMeta"></footer>
+</main>
+
+<div id="tooltip" class="tooltip"></div>
+<script id="kinetodiff-data" type="application/json">__DATA_JSON__</script>
+<script>
+(function() {
+  const DATA = JSON.parse(document.getElementById('kinetodiff-data').textContent);
+  const MODE = DATA.mode;
+  const IS_DIFF = MODE === 'diff';
+  const ANALYZE = IS_DIFF ? DATA.diff.candidate : DATA.analyze;
+  const DIFF = IS_DIFF ? DATA.diff : null;
+  const tooltip = document.getElementById('tooltip');
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+  function fmtMs(us) { return (us / 1000).toFixed(2) + ' ms'; }
+  function fmtUs(us) { return us >= 1000 ? (us / 1000).toFixed(2) + ' ms' : us.toFixed(1) + ' us'; }
+  function fmtBytes(b) {
+    if (!b) return '0 B';
+    const g = 1073741824, m = 1048576, k = 1024;
+    if (Math.abs(b) >= g) return (b / g).toFixed(2) + ' GiB';
+    if (Math.abs(b) >= m) return (b / m).toFixed(1) + ' MiB';
+    if (Math.abs(b) >= k) return (b / k).toFixed(1) + ' KiB';
+    return b + ' B';
+  }
+  function showTip(x, y, html) {
+    tooltip.innerHTML = html;
+    tooltip.style.display = 'block';
+    const rect = tooltip.getBoundingClientRect();
+    let left = x + 14, top = y + 14;
+    if (left + rect.width > window.innerWidth - 12) left = x - rect.width - 14;
+    if (top + rect.height > window.innerHeight - 12) top = y - rect.height - 14;
+    tooltip.style.left = Math.max(8, left) + 'px';
+    tooltip.style.top = Math.max(8, top) + 'px';
+  }
+  function hideTip() { tooltip.style.display = 'none'; }
+
+  // Theme toggle
+  const themeBtn = document.getElementById('themeToggle');
+  function setTheme(t) {
+    document.documentElement.setAttribute('data-theme', t);
+    themeBtn.textContent = t === 'dark' ? 'Light Theme' : 'Dark Theme';
+    try { localStorage.setItem('kinetodiff-theme', t); } catch (e) {}
+    drawAllCanvases();
+  }
+  themeBtn.addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+    setTheme(cur === 'dark' ? 'light' : 'dark');
+  });
+  try {
+    const saved = localStorage.getItem('kinetodiff-theme');
+    if (saved === 'light' || saved === 'dark') setTheme(saved);
+  } catch (e) {}
+
+  // Header & Footer
+  document.getElementById('modePill').textContent = IS_DIFF ? 'TraceDiff' : 'Analyze';
+  document.getElementById('traceMeta').textContent = IS_DIFF
+    ? (DIFF.baseline_name + '  ->  ' + DIFF.candidate_name)
+    : ANALYZE.trace_name;
+  document.getElementById('footerMeta').textContent =
+    'Generated offline by kinetodiff ' + (DATA.version || '') + ' • Zero external dependencies';
+
+  // Gate Banner
+  if (IS_DIFF && DIFF.gate && DIFF.gate.evaluated) {
+    const g = DIFF.gate;
+    document.getElementById('headerGateBadge').innerHTML =
+      '<span class="pill ' + (g.passed ? 'good' : 'bad') + '">' + (g.passed ? 'CI GATE PASS' : 'CI GATE FAIL') + '</span>';
+    let rows = (g.rules || []).map(r =>
+      '<tr><td><span class="pill ' + (r.passed ? 'good' : 'bad') + '">' + (r.passed ? 'PASS' : 'FAIL') + '</span></td>' +
+      '<td class="name-cell">' + esc(r.rule) + '</td><td class="num">' + esc(r.actual) + '</td>' +
+      '<td class="num">' + esc(r.threshold) + '</td><td>' + esc(r.message) + '</td></tr>'
+    ).join('');
+    document.getElementById('gateBanner').innerHTML =
+      '<div class="gate-banner ' + (g.passed ? 'pass' : 'fail') + '">' +
+      '<div class="gate-head"><div class="gate-title">CI Performance Regression Gate: ' + (g.passed ? 'PASSED' : 'FAILED') +
+      ' (' + g.passed_count + ' passed, ' + g.failed_count + ' failed)</div></div>' +
+      '<div class="table-wrap"><table><thead><tr><th>Status</th><th>Rule</th><th class="num">Actual</th><th class="num">Threshold</th><th>Details</th></tr></thead><tbody>' + rows + '</tbody></table></div></div>';
+  }
+
+  // Executive KPI Cards
+  const kpiGrid = document.getElementById('kpiGrid');
+  if (IS_DIFF) {
+    const ex = DIFF.executive;
+    const spClass = ex.speedup_factor >= 1.02 ? 'good' : (ex.speedup_factor <= 0.98 ? 'bad' : 'neutral');
+    let html = '<div class="kpi-card"><div class="kpi-label">Overall Speedup</div>' +
+      '<div class="kpi-value-row"><div class="kpi-value">' + ex.speedup_factor.toFixed(2) + 'x</div>' +
+      '<span class="pill ' + spClass + '">' + (ex.gpu_window_delta_pct >= 0 ? '+' : '') + ex.gpu_window_delta_pct.toFixed(1) + '%</span></div>' +
+      '<div class="kpi-sub">' + fmtMs(ex.base_gpu_window_us) + ' -> ' + fmtMs(ex.cand_gpu_window_us) + '</div></div>';
+    for (const k of ex.kpis || []) {
+      const cls = k.status === 'improved' ? 'good' : (k.status === 'regressed' ? 'bad' : 'neutral');
+      const sign = k.delta >= 0 ? '+' : '';
+      html += '<div class="kpi-card"><div class="kpi-label">' + esc(k.name) + '</div>' +
+        '<div class="kpi-value-row"><div class="kpi-value">' + k.cand.toFixed(1) + '<span style="font-size:13px;font-weight:600"> ' + esc(k.unit) + '</span></div>' +
+        '<span class="pill ' + cls + '">' + sign + k.delta.toFixed(1) + esc(k.unit) + '</span></div>' +
+        '<div class="kpi-sub">Base: ' + k.base.toFixed(2) + ' ' + esc(k.unit) + ' (' + (k.delta_pct >= 0 ? '+' : '') + k.delta_pct.toFixed(1) + '%)</div></div>';
+    }
+    kpiGrid.innerHTML = html;
+  } else {
+    const r = ANALYZE, t = r.temporal, id = r.idle, sk = r.small_kernels;
+    const cards = [
+      { label: 'GPU Window', val: fmtMs(r.gpu_window_us), sub: 'Wall: ' + fmtMs(r.wall_time_us), pill: r.devices.length + ' GPU(s)', cls: 'info' },
+      { label: 'GPU Active', val: t.active_gpu_pct.toFixed(1) + '%', sub: fmtMs(t.active_gpu_us), pill: t.active_gpu_pct >= 75 ? 'HEALTHY' : 'LOW', cls: t.active_gpu_pct >= 75 ? 'good' : 'warn' },
+      { label: 'Compute Share', val: t.compute_pct.toFixed(1) + '%', sub: fmtMs(t.compute_us), pill: r.kernels.length + ' kernels', cls: 'info' },
+      { label: 'GPU Idle / Bubbles', val: t.idle_pct.toFixed(1) + '%', sub: fmtMs(t.idle_us) + ' (' + id.gap_count + ' gaps)', pill: t.idle_pct > 25 ? 'HIGH' : 'OK', cls: t.idle_pct > 25 ? 'bad' : (t.idle_pct > 12 ? 'warn' : 'good') },
+      { label: 'Host Wait', val: id.host_wait_pct.toFixed(1) + '%', sub: fmtMs(id.host_wait_us), pill: id.host_wait_share_pct.toFixed(0) + '% of idle', cls: id.host_wait_pct > 15 ? 'bad' : 'neutral' },
+      { label: 'Sync Stalls', val: fmtMs(id.sync_stall_us), sub: id.sync_stall_pct.toFixed(1) + '% of window', pill: r.correlate_stats.total_sync_events + ' calls', cls: id.sync_stall_pct > 5 ? 'bad' : 'good' },
+      { label: 'Small Kernels <20us', val: sk.under_20us_pct.toFixed(1) + '%', sub: sk.under_20us_count + '/' + sk.total_kernels, pill: sk.launch_overhead_ratio.toFixed(2) + 'x launch', cls: sk.under_20us_pct > 40 ? 'warn' : 'good' }
+    ];
+    if (t.has_comm) {
+      cards.push({ label: 'Comm-Compute Overlap', val: t.comm_compute_overlap_pct.toFixed(1) + '%', sub: fmtMs(t.comm_compute_overlap_us) + ' / ' + fmtMs(t.comm_us), pill: t.comm_compute_overlap_pct >= 60 ? 'GOOD' : 'EXPOSED', cls: t.comm_compute_overlap_pct >= 60 ? 'good' : 'bad' });
+    }
+    if (r.memory && r.memory.has_memory_events) {
+      cards.push({ label: 'Peak Allocated VRAM', val: fmtBytes(r.memory.peak_allocated_bytes), sub: 'Res: ' + fmtBytes(r.memory.peak_reserved_bytes), pill: r.memory.fragmentation_ratio.toFixed(2) + 'x frag', cls: r.memory.fragmentation_ratio > 1.5 ? 'warn' : 'info' });
+    }
+    kpiGrid.innerHTML = cards.map(c =>
+      '<div class="kpi-card"><div class="kpi-label">' + esc(c.label) + '</div>' +
+      '<div class="kpi-value-row"><div class="kpi-value">' + esc(c.val) + '</div><span class="pill ' + c.cls + '">' + esc(c.pill) + '</span></div>' +
+      '<div class="kpi-sub">' + esc(c.sub) + '</div></div>'
+    ).join('');
+  }
+
+  // Temporal Stacked Bars
+  function renderTemporalBar(label, rep) {
+    const t = rep.temporal, id = rep.idle;
+    const segs = [
+      { name: 'Compute', pct: t.compute_pct, us: t.compute_us, color: '#38bdf8' },
+      { name: 'Non-Overlapped Comm', pct: t.non_overlapped_comm_pct, us: t.non_overlapped_comm_us, color: '#a78bfa' },
+      { name: 'Memory', pct: t.non_overlapped_memory_pct, us: t.non_overlapped_memory_us, color: '#f59e0b' },
+      { name: 'Sync Stall', pct: id.sync_stall_pct, us: id.sync_stall_us, color: '#f43f5e' },
+      { name: 'Host Wait', pct: id.host_wait_pct, us: id.host_wait_us, color: '#fb923c' },
+      { name: 'Kernel Wait', pct: id.kernel_wait_pct, us: id.kernel_wait_us, color: '#64748b' }
+    ];
+    return '<div class="stacked-row"><div class="stacked-meta"><strong>' + esc(label) + '</strong><span>Window: ' + fmtMs(t.window_us) + ' • Active: ' + t.active_gpu_pct.toFixed(1) + '% • Idle: ' + t.idle_pct.toFixed(1) + '%</span></div>' +
+      '<div class="stacked-bar">' + segs.map(s =>
+        s.pct > 0.05 ? '<div class="stacked-seg" style="width:' + s.pct.toFixed(3) + '%;background:' + s.color + '" title="' + esc(s.name) + ': ' + s.pct.toFixed(1) + '% (' + fmtMs(s.us) + ')"></div>' : ''
+      ).join('') + '</div></div>';
+  }
+  document.getElementById('temporalBars').innerHTML = IS_DIFF
+    ? renderTemporalBar('Baseline (' + DIFF.baseline_name + ')', DIFF.baseline) + renderTemporalBar('Candidate (' + DIFF.candidate_name + ')', DIFF.candidate)
+    : renderTemporalBar(ANALYZE.trace_name, ANALYZE);
+
+  // Findings Panel
+  const allFindings = IS_DIFF ? (DIFF.findings || []) : (ANALYZE.findings || []);
+  let findingFilter = 'ALL';
+  function renderFindings() {
+    const fEl = document.getElementById('findingFilters');
+    const sevs = ['ALL', 'CRITICAL', 'WARN', 'INFO'];
+    fEl.innerHTML = sevs.map(s =>
+      '<button class="btn ' + (findingFilter === s ? 'active' : '') + '" data-sev="' + s + '" type="button">' + s + '</button>'
+    ).join('');
+    fEl.querySelectorAll('button').forEach(b => b.addEventListener('click', () => { findingFilter = b.dataset.sev; renderFindings(); }));
+
+    const items = allFindings.filter(f => findingFilter === 'ALL' || f.severity === findingFilter);
+    const list = document.getElementById('findingsList');
+    if (!items.length) {
+      list.innerHTML = '<div class="card empty-note">No findings match the selected severity filter.</div>';
+      return;
+    }
+    list.innerHTML = items.map(f => {
+      const pCls = f.severity === 'CRITICAL' ? 'bad' : (f.severity === 'WARN' ? 'warn' : 'info');
+      const evHtml = (f.evidence && f.evidence.length)
+        ? '<ul class="finding-ev">' + f.evidence.map(e => '<li>' + esc(e) + '</li>').join('') + '</ul>' : '';
+      return '<div class="finding ' + esc(f.severity) + '">' +
+        '<div class="finding-head"><div class="finding-title"><span class="pill ' + pCls + '" style="margin-right:8px">' + esc(f.severity) + '</span>' + esc(f.title) + '</div>' +
+        '<span class="pill neutral">' + esc(f.metric) + '</span></div>' +
+        '<p class="finding-body">' + esc(f.summary) + '</p>' + evHtml +
+        '<div class="finding-rec"><strong>Recommendation:</strong> ' + esc(f.recommendation) + '</div></div>';
+    }).join('');
+  }
+  renderFindings();
+
+  // Interactive Timeline & GPU Bubble Minimap
+  let tlSource = IS_DIFF ? 'candidate' : 'single';
+  function activeTimelineRep() {
+    if (!IS_DIFF) return ANALYZE;
+    return tlSource === 'baseline' ? DIFF.baseline : DIFF.candidate;
+  }
+  if (IS_DIFF) {
+    const tg = document.getElementById('timelineTrackToggle');
+    tg.innerHTML = '<button class="btn active" id="tlSrcCand" type="button">Candidate Timeline</button>' +
+      '<button class="btn" id="tlSrcBase" type="button">Baseline Timeline</button>';
+    document.getElementById('tlSrcCand').addEventListener('click', () => {
+      tlSource = 'candidate';
+      document.getElementById('tlSrcCand').classList.add('active');
+      document.getElementById('tlSrcBase').classList.remove('active');
+      resetTimelineView();
+    });
+    document.getElementById('tlSrcBase').addEventListener('click', () => {
+      tlSource = 'baseline';
+      document.getElementById('tlSrcBase').classList.add('active');
+      document.getElementById('tlSrcCand').classList.remove('active');
+      resetTimelineView();
+    });
+  }
+
+  let tlViewStart = 0, tlViewEnd = 1;
+  let tlDragging = false, tlDragX = 0, tlDragStart0 = 0, tlDragEnd0 = 0;
+  let tlHitBoxes = [];
+  const tlCanvas = document.getElementById('timelineCanvas');
+  const mmCanvas = document.getElementById('minimapCanvas');
+
+  function resetTimelineView() {
+    const td = activeTimelineRep().timeline || { window_us: 1 };
+    tlViewStart = 0;
+    tlViewEnd = Math.max(1, td.window_us || 1);
+    renderBubbleChips();
+    drawTimeline();
+  }
+  function renderBubbleChips() {
+    const rep = activeTimelineRep();
+    const bubbles = (rep.idle && rep.idle.top_bubbles) ? rep.idle.top_bubbles.slice(0, 8) : [];
+    const el = document.getElementById('bubbleChips');
+    if (!bubbles.length) { el.innerHTML = ''; return; }
+    el.innerHTML = '<span style="font-size:11px;color:var(--text-muted);align-self:center;margin-right:4px">Jump to Top Bubbles:</span>' +
+      bubbles.map((b, i) =>
+        '<button class="bubble-chip" data-idx="' + i + '" type="button">' +
+        (b.kind === 'sync_stall' ? '[SYNC] ' : (b.kind === 'host_wait' ? '[HOST] ' : '[KERN] ')) +
+        fmtUs(b.dur_us) + ' @ +' + fmtMs(b.rel_start_us) + '</button>'
+      ).join('');
+    el.querySelectorAll('.bubble-chip').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const b = bubbles[Number(btn.dataset.idx)];
+        const pad = Math.max(b.dur_us * 2.5, 500);
+        const win = Math.max(1, (rep.timeline && rep.timeline.window_us) || 1);
+        tlViewStart = Math.max(0, b.rel_start_us - pad);
+        tlViewEnd = Math.min(win, b.rel_start_us + b.dur_us + pad);
+        drawTimeline();
+      });
+    });
+  }
+
+  function classColor(c) {
+    if (c === 'communication') return '#a78bfa';
+    if (c === 'memcpy') return '#f59e0b';
+    if (c === 'memset') return '#14b8a6';
+    return '#38bdf8';
+  }
+
+  function setupHiDPI(canvas, cssH) {
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(300, canvas.clientWidth || 900);
+    canvas.width = Math.floor(w * dpr);
+    canvas.height = Math.floor(cssH * dpr);
+    const ctx = canvas.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { ctx, w, h: cssH };
+  }
+
+  function drawTimeline() {
+    const rep = activeTimelineRep();
+    const td = rep.timeline || { window_us: 0, spans: [], bubbles: [], sync_markers: [] };
+    const win = Math.max(1, td.window_us || 1);
+    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+    const textCol = isLight ? '#334155' : '#94a3b8';
+    const gridCol = isLight ? '#e2e8f0' : '#1e293b';
+
+    document.getElementById('tlRangeLabel').textContent =
+      'Window: +' + fmtMs(tlViewStart) + ' .. +' + fmtMs(tlViewEnd) + ' (span ' + fmtMs(tlViewEnd - tlViewStart) + ')';
+
+    // Minimap
+    const mm = setupHiDPI(mmCanvas, 44);
+    mm.ctx.clearRect(0, 0, mm.w, mm.h);
+    for (const s of td.spans || []) {
+      const x = (s.t / win) * mm.w;
+      const w = Math.max(1, (s.dur / win) * mm.w);
+      mm.ctx.fillStyle = classColor(s.c);
+      mm.ctx.fillRect(x, 8, w, 16);
+    }
+    for (const b of td.bubbles || []) {
+      const x = (b.rel_start_us / win) * mm.w;
+      const w = Math.max(1.5, (b.dur_us / win) * mm.w);
+      mm.ctx.fillStyle = b.kind === 'sync_stall' ? 'rgba(244,63,94,0.65)' : 'rgba(251,146,60,0.55)';
+      mm.ctx.fillRect(x, 26, w, 12);
+    }
+    const vx1 = (tlViewStart / win) * mm.w;
+    const vx2 = (tlViewEnd / win) * mm.w;
+    mm.ctx.fillStyle = 'rgba(56,189,248,0.18)';
+    mm.ctx.fillRect(vx1, 0, Math.max(2, vx2 - vx1), mm.h);
+    mm.ctx.strokeStyle = '#38bdf8';
+    mm.ctx.lineWidth = 1.5;
+    mm.ctx.strokeRect(vx1 + 0.5, 0.5, Math.max(2, vx2 - vx1) - 1, mm.h - 1);
+
+    // Main timeline
+    const tl = setupHiDPI(tlCanvas, 240);
+    const ctx = tl.ctx, w = tl.w, h = tl.h;
+    ctx.clearRect(0, 0, w, h);
+    tlHitBoxes = [];
+
+    const padL = 78, padR = 12, padT = 26, padB = 22;
+    const plotW = w - padL - padR;
+    const spanUs = Math.max(1e-6, tlViewEnd - tlViewStart);
+    const xOf = us => padL + ((us - tlViewStart) / spanUs) * plotW;
+
+    // Collect distinct (device, stream) lanes
+    const laneKeys = [];
+    const laneSet = new Set();
+    for (const s of td.spans || []) {
+      const key = 'G' + s.d + ':S' + s.s;
+      if (!laneSet.has(key)) { laneSet.add(key); laneKeys.push(key); }
+    }
+    if (!laneKeys.length) laneKeys.push('G0:S0');
+    const laneH = Math.min(34, Math.max(18, (h - padT - padB) / Math.max(1, laneKeys.length)));
+
+    // Time gridlines
+    ctx.font = '11px ui-monospace, monospace';
+    for (let i = 0; i <= 6; i++) {
+      const gx = padL + (plotW * i) / 6;
+      const gt = tlViewStart + (spanUs * i) / 6;
+      ctx.strokeStyle = gridCol; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(gx, padT); ctx.lineTo(gx, h - padB); ctx.stroke();
+      ctx.fillStyle = textCol;
+      ctx.fillText('+' + fmtMs(gt), gx + 3, 15);
+    }
+
+    // Bubble vertical highlights
+    for (const b of td.bubbles || []) {
+      if (b.rel_start_us + b.dur_us < tlViewStart || b.rel_start_us > tlViewEnd) continue;
+      const x1 = Math.max(padL, xOf(b.rel_start_us));
+      const x2 = Math.min(w - padR, xOf(b.rel_start_us + b.dur_us));
+      const bw = Math.max(2, x2 - x1);
+      ctx.fillStyle = b.kind === 'sync_stall' ? 'rgba(244,63,94,0.22)' : (b.kind === 'host_wait' ? 'rgba(251,146,60,0.20)' : 'rgba(100,116,139,0.18)');
+      ctx.fillRect(x1, padT, bw, h - padT - padB);
+      tlHitBoxes.push({ type: 'bubble', x: x1, y: padT, w: bw, h: h - padT - padB, data: b });
+    }
+
+    // Lane labels & baselines
+    laneKeys.forEach((lk, i) => {
+      const y = padT + i * laneH;
+      ctx.fillStyle = textCol;
+      ctx.fillText(lk, 8, y + laneH * 0.65);
+      ctx.strokeStyle = gridCol;
+      ctx.beginPath(); ctx.moveTo(padL, y + laneH); ctx.lineTo(w - padR, y + laneH); ctx.stroke();
+    });
+
+    // GPU Spans
+    for (const s of td.spans || []) {
+      if (s.t + s.dur < tlViewStart || s.t > tlViewEnd) continue;
+      const li = laneKeys.indexOf('G' + s.d + ':S' + s.s);
+      const y = padT + li * laneH + 4;
+      const sh = Math.max(8, laneH - 8);
+      const x1 = Math.max(padL, xOf(s.t));
+      const x2 = Math.min(w - padR, xOf(s.t + s.dur));
+      const sw = Math.max(1.5, x2 - x1);
+      ctx.fillStyle = classColor(s.c);
+      ctx.fillRect(x1, y, sw, sh);
+      if (sw > 46) {
+        ctx.fillStyle = '#0b101b';
+        ctx.fillText(s.n.slice(0, Math.floor(sw / 7)), x1 + 3, y + sh - 4);
+      }
+      tlHitBoxes.push({ type: 'span', x: x1, y, w: sw, h: sh, data: s });
+    }
+
+    // Sync markers along bottom axis
+    for (const m of td.sync_markers || []) {
+      if (m.t + m.dur < tlViewStart || m.t > tlViewEnd) continue;
+      const mx = Math.max(padL, xOf(m.t));
+      const mx2 = Math.min(w - padR, xOf(m.t + m.dur));
+      ctx.fillStyle = '#f43f5e';
+      ctx.fillRect(mx, h - padB + 4, Math.max(4, mx2 - mx), 8);
+      tlHitBoxes.push({ type: 'sync', x: mx, y: h - padB + 2, w: Math.max(6, mx2 - mx), h: 12, data: m });
+    }
+  }
+
+  document.getElementById('tlZoomIn').addEventListener('click', () => {
+    const mid = (tlViewStart + tlViewEnd) / 2, half = (tlViewEnd - tlViewStart) * 0.3;
+    tlViewStart = mid - half; tlViewEnd = mid + half; drawTimeline();
+  });
+  document.getElementById('tlZoomOut').addEventListener('click', () => {
+    const win = Math.max(1, (activeTimelineRep().timeline && activeTimelineRep().timeline.window_us) || 1);
+    const mid = (tlViewStart + tlViewEnd) / 2, half = Math.min(win / 2, (tlViewEnd - tlViewStart) * 0.85);
+    tlViewStart = Math.max(0, mid - half); tlViewEnd = Math.min(win, mid + half); drawTimeline();
+  });
+  document.getElementById('tlReset').addEventListener('click', resetTimelineView);
+
+  tlCanvas.addEventListener('wheel', e => {
+    e.preventDefault();
+    const rect = tlCanvas.getBoundingClientRect();
+    const padL = 78, plotW = Math.max(1, rect.width - padL - 12);
+    const frac = Math.min(1, Math.max(0, (e.clientX - rect.left - padL) / plotW));
+    const anchor = tlViewStart + frac * (tlViewEnd - tlViewStart);
+    const factor = e.deltaY > 0 ? 1.25 : 0.78;
+    const win = Math.max(1, (activeTimelineRep().timeline && activeTimelineRep().timeline.window_us) || 1);
+    const newSpan = Math.min(win, Math.max(20, (tlViewEnd - tlViewStart) * factor));
+    tlViewStart = Math.max(0, anchor - frac * newSpan);
+    tlViewEnd = Math.min(win, tlViewStart + newSpan);
+    drawTimeline();
+  }, { passive: false });
+
+  tlCanvas.addEventListener('mousedown', e => {
+    tlDragging = true; tlDragX = e.clientX; tlDragStart0 = tlViewStart; tlDragEnd0 = tlViewEnd;
+    tlCanvas.style.cursor = 'grabbing';
+  });
+  window.addEventListener('mouseup', () => { tlDragging = false; tlCanvas.style.cursor = 'grab'; });
+  window.addEventListener('mousemove', e => {
+    if (!tlDragging) return;
+    const rect = tlCanvas.getBoundingClientRect();
+    const plotW = Math.max(1, rect.width - 90);
+    const win = Math.max(1, (activeTimelineRep().timeline && activeTimelineRep().timeline.window_us) || 1);
+    const dxUs = -((e.clientX - tlDragX) / plotW) * (tlDragEnd0 - tlDragStart0);
+    const span = tlDragEnd0 - tlDragStart0;
+    let ns = Math.max(0, Math.min(win - span, tlDragStart0 + dxUs));
+    tlViewStart = ns; tlViewEnd = ns + span;
+    drawTimeline();
+  });
+  tlCanvas.addEventListener('mousemove', e => {
+    if (tlDragging) { hideTip(); return; }
+    const rect = tlCanvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    // Prefer spans and sync markers over background bubbles
+    let hit = null;
+    for (let i = tlHitBoxes.length - 1; i >= 0; i--) {
+      const b = tlHitBoxes[i];
+      if (mx >= b.x && mx <= b.x + b.w && my >= b.y && my <= b.y + b.h) {
+        hit = b;
+        if (b.type !== 'bubble') break;
+      }
+    }
+    if (!hit) { hideTip(); return; }
+    if (hit.type === 'span') {
+      const s = hit.data;
+      showTip(e.clientX, e.clientY,
+        '<div class="tt-title">' + esc(s.n) + '</div>' +
+        '<div class="tt-row">Class: ' + esc(s.c) + ' • Device ' + s.d + ' Stream ' + s.s + '</div>' +
+        '<div class="tt-row">Start: +' + fmtMs(s.t) + ' • Dur: ' + fmtUs(s.dur) + '</div>' +
+        (s.op ? '<div class="tt-row">CPU Op: ' + esc(s.op) + '</div>' : ''));
+    } else if (hit.type === 'sync') {
+      const m = hit.data;
+      showTip(e.clientX, e.clientY,
+        '<div class="tt-title">SYNC: ' + esc(m.api) + '</div>' +
+        '<div class="tt-row">Start: +' + fmtMs(m.t) + ' • Dur: ' + fmtUs(m.dur) + '</div>' +
+        (m.op ? '<div class="tt-row">Owner Op: ' + esc(m.op) + '</div>' : ''));
+    } else {
+      const b = hit.data;
+      showTip(e.clientX, e.clientY,
+        '<div class="tt-title">GPU BUBBLE (' + esc(b.kind.toUpperCase()) + ')</div>' +
+        '<div class="tt-row">Duration: ' + fmtUs(b.dur_us) + ' @ +' + fmtMs(b.rel_start_us) + '</div>' +
+        (b.culprit_op ? '<div class="tt-row">Culprit: ' + esc(b.culprit_op) + ' (' + esc(b.sync_api) + ')</div>' : '') +
+        (b.prev_kernel ? '<div class="tt-row">Prev: ' + esc(b.prev_kernel.slice(0, 48)) + '</div>' : '') +
+        (b.next_kernel ? '<div class="tt-row">Next: ' + esc(b.next_kernel.slice(0, 48)) + '</div>' : ''));
+    }
+  });
+  tlCanvas.addEventListener('mouseleave', hideTip);
+
+  mmCanvas.addEventListener('click', e => {
+    const rect = mmCanvas.getBoundingClientRect();
+    const frac = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    const win = Math.max(1, (activeTimelineRep().timeline && activeTimelineRep().timeline.window_us) || 1);
+    const span = tlViewEnd - tlViewStart;
+    const center = frac * win;
+    tlViewStart = Math.max(0, Math.min(win - span, center - span / 2));
+    tlViewEnd = tlViewStart + span;
+    drawTimeline();
+  });
+
+  // Memory Chart
+  function drawMemoryChart() {
+    const mem = ANALYZE.memory;
+    const baseMem = IS_DIFF ? DIFF.baseline.memory : null;
+    if (!mem || !mem.has_memory_events || !(mem.timeline && mem.timeline.length)) return;
+    document.getElementById('memorySection').style.display = 'block';
+    document.getElementById('memoryPeakMeta').textContent =
+      'Peak Allocated: ' + fmtBytes(mem.peak_allocated_bytes) + ' • Reserved: ' + fmtBytes(mem.peak_reserved_bytes) +
+      (mem.peak_op ? ' • Peak Op: ' + mem.peak_op : '');
+
+    const c = document.getElementById('memoryCanvas');
+    const { ctx, w, h } = setupHiDPI(c, 170);
+    ctx.clearRect(0, 0, w, h);
+    const padL = 72, padR = 16, padT = 16, padB = 24;
+    const pts = mem.timeline;
+    let maxT = 1, maxB = 1;
+    for (const p of pts) { maxT = Math.max(maxT, p.rel_ts_us); maxB = Math.max(maxB, p.reserved_bytes, p.allocated_bytes); }
+    if (baseMem && baseMem.timeline) {
+      for (const p of baseMem.timeline) { maxT = Math.max(maxT, p.rel_ts_us); maxB = Math.max(maxB, p.allocated_bytes); }
+    }
+    const xOf = t => padL + (t / maxT) * (w - padL - padR);
+    const yOf = b => h - padB - (b / maxB) * (h - padT - padB);
+
+    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+    ctx.font = '11px ui-monospace, monospace';
+    ctx.fillStyle = isLight ? '#475569' : '#94a3b8';
+    ctx.strokeStyle = isLight ? '#e2e8f0' : '#1e293b';
+    for (let i = 0; i <= 3; i++) {
+      const bv = (maxB * i) / 3;
+      const y = yOf(bv);
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+      ctx.fillText(fmtBytes(bv), 6, y + 4);
+    }
+
+    function drawLine(arr, key, color, dash) {
+      ctx.save(); ctx.strokeStyle = color; ctx.lineWidth = 2;
+      if (dash) ctx.setLineDash(dash);
+      ctx.beginPath();
+      arr.forEach((p, idx) => {
+        const x = xOf(p.rel_ts_us), y = yOf(p[key]);
+        if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.stroke(); ctx.restore();
+    }
+    drawLine(pts, 'reserved_bytes', '#f59e0b', [5, 4]);
+    drawLine(pts, 'allocated_bytes', '#38bdf8', null);
+    if (baseMem && baseMem.timeline && baseMem.timeline.length) {
+      drawLine(baseMem.timeline, 'allocated_bytes', '#10b981', [3, 3]);
+    }
+  }
+
+  // Searchable, Sortable Table
+  let activeTab = 'kernels';
+  let statusFilter = 'ALL';
+  let sortCol = IS_DIFF ? 'delta_total_us' : 'total_us';
+  let sortAsc = false;
+  let searchQuery = '';
+
+  const tabsEl = document.getElementById('tableTabs');
+  const tabDefs = IS_DIFF
+    ? [{ id: 'kernels', label: 'GPU Kernels' }, { id: 'cpu_ops', label: 'CPU Operators' }]
+    : [{ id: 'kernels', label: 'GPU Kernels' }, { id: 'cpu_ops', label: 'CPU Operators' }, { id: 'syncs', label: 'Sync Stalls' }];
+
+  function renderTabs() {
+    tabsEl.innerHTML = tabDefs.map(t =>
+      '<button class="btn ' + (activeTab === t.id ? 'active' : '') + '" data-tab="' + t.id + '" type="button">' + esc(t.label) + '</button>'
+    ).join('');
+    tabsEl.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+      activeTab = b.dataset.tab;
+      statusFilter = 'ALL';
+      sortCol = activeTab === 'kernels' ? (IS_DIFF ? 'delta_total_us' : 'total_us')
+        : (activeTab === 'cpu_ops' ? (IS_DIFF ? 'delta_gpu_us' : 'gpu_kernel_total_us') : 'total_us');
+      sortAsc = false;
+      renderTabs(); renderStatusFilters(); renderTable();
+    }));
+  }
+
+  function renderStatusFilters() {
+    const el = document.getElementById('statusFilters');
+    let opts = ['ALL'];
+    if (IS_DIFF) opts = ['ALL', 'regressed', 'improved', 'added', 'removed'];
+    else if (activeTab === 'kernels') opts = ['ALL', 'compute', 'communication', 'memcpy', 'memset'];
+    el.innerHTML = opts.map(o =>
+      '<button class="btn ' + (statusFilter === o ? 'active' : '') + '" data-st="' + o + '" type="button">' + esc(o.toUpperCase()) + '</button>'
+    ).join('');
+    el.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+      statusFilter = b.dataset.st; renderStatusFilters(); renderTable();
+    }));
+  }
+
+  function getTableSpec() {
+    if (IS_DIFF && activeTab === 'kernels') {
+      return {
+        rows: DIFF.kernels || [],
+        cols: [
+          { key: 'name', label: 'Kernel' },
+          { key: 'status', label: 'Status' },
+          { key: 'base_total_us', label: 'Base (ms)', num: true, fmt: v => (v/1000).toFixed(2) },
+          { key: 'cand_total_us', label: 'Cand (ms)', num: true, fmt: v => (v/1000).toFixed(2) },
+          { key: 'delta_total_us', label: 'Delta (ms)', num: true, bar: true },
+          { key: 'delta_total_pct', label: 'Delta %', num: true, fmt: v => (v>=0?'+':'') + v.toFixed(1) + '%' },
+          { key: 'cand_calls', label: 'Calls', num: true, fmt: (v, r) => r.base_calls + '->' + r.cand_calls },
+          { key: 'cand_p50_us', label: 'P50 (us)', num: true, fmt: v => v.toFixed(1) },
+          { key: 'cand_p95_us', label: 'P95 (us)', num: true, fmt: v => v.toFixed(1) },
+          { key: 'cand_p99_us', label: 'P99 (us)', num: true, fmt: v => v.toFixed(1) }
+        ]
+      };
+    }
+    if (IS_DIFF && activeTab === 'cpu_ops') {
+      return {
+        rows: DIFF.cpu_ops || [],
+        cols: [
+          { key: 'name', label: 'CPU Operator' },
+          { key: 'status', label: 'Status' },
+          { key: 'base_gpu_us', label: 'Base GPU (ms)', num: true, fmt: v => (v/1000).toFixed(2) },
+          { key: 'cand_gpu_us', label: 'Cand GPU (ms)', num: true, fmt: v => (v/1000).toFixed(2) },
+          { key: 'delta_gpu_us', label: 'dGPU (ms)', num: true, bar: true },
+          { key: 'delta_cpu_us', label: 'dCPU (ms)', num: true, fmt: v => (v>=0?'+':'') + (v/1000).toFixed(2) },
+          { key: 'delta_sync_us', label: 'dSync (ms)', num: true, fmt: v => (v>=0?'+':'') + (v/1000).toFixed(2) },
+          { key: 'cand_calls', label: 'Calls', num: true, fmt: (v, r) => r.base_calls + '->' + r.cand_calls }
+        ]
+      };
+    }
+    if (activeTab === 'kernels') {
+      return {
+        rows: ANALYZE.kernels || [],
+        cols: [
+          { key: 'name', label: 'Kernel' },
+          { key: 'class', label: 'Class' },
+          { key: 'calls', label: 'Calls', num: true },
+          { key: 'total_us', label: 'Total (ms)', num: true, fmt: v => (v/1000).toFixed(2) },
+          { key: 'share_of_active_pct', label: 'Share', num: true, fmt: v => v.toFixed(1) + '%' },
+          { key: 'mean_us', label: 'Mean (us)', num: true, fmt: v => v.toFixed(1) },
+          { key: 'p50_us', label: 'P50 (us)', num: true, fmt: v => v.toFixed(1) },
+          { key: 'p95_us', label: 'P95 (us)', num: true, fmt: v => v.toFixed(1) },
+          { key: 'p99_us', label: 'P99 (us)', num: true, fmt: v => v.toFixed(1) }
+        ]
+      };
+    }
+    if (activeTab === 'cpu_ops') {
+      return {
+        rows: ANALYZE.cpu_ops || [],
+        cols: [
+          { key: 'name', label: 'CPU Operator' },
+          { key: 'calls', label: 'Calls', num: true },
+          { key: 'total_cpu_us', label: 'Total CPU (ms)', num: true, fmt: v => (v/1000).toFixed(2) },
+          { key: 'self_cpu_us', label: 'Self CPU (ms)', num: true, fmt: v => (v/1000).toFixed(2) },
+          { key: 'gpu_kernel_total_us', label: 'Attr GPU (ms)', num: true, fmt: v => (v/1000).toFixed(2) },
+          { key: 'gpu_kernel_count', label: 'GPU Kernels', num: true },
+          { key: 'sync_total_us', label: 'Sync (ms)', num: true, fmt: v => (v/1000).toFixed(2) }
+        ]
+      };
+    }
+    return {
+      rows: ANALYZE.sync_calls || [],
+      cols: [
+        { key: 'api', label: 'Sync API' },
+        { key: 'owner_op', label: 'Owning CPU Op' },
+        { key: 'calls', label: 'Calls', num: true },
+        { key: 'total_us', label: 'Total (ms)', num: true, fmt: v => (v/1000).toFixed(2) },
+        { key: 'mean_us', label: 'Mean (ms)', num: true, fmt: v => (v/1000).toFixed(2) },
+        { key: 'max_us', label: 'Max (ms)', num: true, fmt: v => (v/1000).toFixed(2) }
+      ]
+    };
+  }
+
+  let lastFilteredRows = [];
+  function renderTable() {
+    const spec = getTableSpec();
+    const q = searchQuery.toLowerCase();
+    let rows = spec.rows.filter(r => {
+      if (statusFilter !== 'ALL') {
+        const val = IS_DIFF ? r.status : r.class;
+        if (val !== statusFilter) return false;
+      }
+      if (q) {
+        const hay = ((r.name || '') + ' ' + (r.api || '') + ' ' + (r.owner_op || '')).toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    rows.sort((a, b) => {
+      const av = a[sortCol], bv = b[sortCol];
+      if (typeof av === 'number' && typeof bv === 'number') {
+        return sortAsc ? av - bv : Math.abs(bv) - Math.abs(av);
+      }
+      return sortAsc ? String(av||'').localeCompare(String(bv||'')) : String(bv||'').localeCompare(String(av||''));
+    });
+    lastFilteredRows = rows;
+
+    const maxDelta = Math.max(1, ...rows.map(r => Math.abs(r.delta_total_us || r.delta_gpu_us || 0)));
+
+    document.getElementById('tableHead').innerHTML = '<tr>' + spec.cols.map(c =>
+      '<th class="' + (c.num ? 'num' : '') + '" data-col="' + c.key + '">' + esc(c.label) + (sortCol === c.key ? (sortAsc ? ' ▲' : ' ▼') : '') + '</th>'
+    ).join('') + '</tr>';
+    document.querySelectorAll('#tableHead th').forEach(th => th.addEventListener('click', () => {
+      const col = th.dataset.col;
+      if (sortCol === col) sortAsc = !sortAsc; else { sortCol = col; sortAsc = false; }
+      renderTable();
+    }));
+
+    const shown = rows.slice(0, 120);
+    if (!shown.length) {
+      document.getElementById('tableBody').innerHTML = '<tr><td colspan="' + spec.cols.length + '" class="empty-note">No matching rows.</td></tr>';
+      return;
+    }
+    document.getElementById('tableBody').innerHTML = shown.map(r => '<tr>' + spec.cols.map(c => {
+      const v = r[c.key];
+      if (c.key === 'status') {
+        const cls = v === 'regressed' || v === 'added' ? 'bad' : (v === 'improved' || v === 'removed' ? 'good' : 'neutral');
+        return '<td><span class="pill ' + cls + '">' + esc(v) + '</span></td>';
+      }
+      if (c.bar) {
+        const pct = Math.min(100, (Math.abs(v) / maxDelta) * 100);
+        const col = v > 0 ? '#f43f5e' : (v < 0 ? '#10b981' : '#64748b');
+        return '<td class="num"><div class="delta-bar-wrap"><span>' + (v>=0?'+':'') + (v/1000).toFixed(2) +
+          '</span><div class="delta-bar-track"><div class="delta-bar-fill" style="width:' + pct.toFixed(1) + '%;background:' + col + '"></div></div></div></td>';
+      }
+      if (c.key === 'name' || c.key === 'api' || c.key === 'owner_op') {
+        return '<td class="name-cell" title="' + esc(v) + '">' + esc(v) + '</td>';
+      }
+      const txt = c.fmt ? c.fmt(v, r) : (v == null ? '' : v);
+      return '<td class="' + (c.num ? 'num' : '') + '">' + esc(txt) + '</td>';
+    }).join('') + '</tr>').join('');
+  }
+
+  document.getElementById('tableSearch').addEventListener('input', e => { searchQuery = e.target.value; renderTable(); });
+  document.getElementById('exportCsvBtn').addEventListener('click', () => {
+    const spec = getTableSpec();
+    const lines = [spec.cols.map(c => '"' + c.label + '"').join(',')];
+    for (const r of lastFilteredRows) {
+      lines.push(spec.cols.map(c => '"' + String(r[c.key] == null ? '' : r[c.key]).replace(/"/g, '""') + '"').join(','));
+    }
+    const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'kinetodiff-' + activeTab + '.csv';
+    a.click();
+  });
+
+  // Interactive Flamegraph / Differential Call-Tree
+  const rootTree = IS_DIFF ? DIFF.diff_call_tree : ANALYZE.call_tree;
+  let flameRoot = rootTree;
+  let flameMetric = 'gpu';
+  let flameQuery = '';
+  let flameRects = [];
+  const flameCanvas = document.getElementById('flameCanvas');
+
+  document.getElementById('flameTitle').textContent = IS_DIFF
+    ? 'Differential Call-Tree Flamegraph (Green = Faster, Red = Regressed)'
+    : 'Interactive CPU/GPU Call-Tree Flamegraph (Click Frame to Zoom)';
+  document.getElementById('flameLegend').innerHTML = IS_DIFF
+    ? '<span class="legend-item"><span class="swatch" style="background:#10b981"></span>Improved (&lt;-5%)</span>' +
+      '<span class="legend-item"><span class="swatch" style="background:#475569"></span>Neutral</span>' +
+      '<span class="legend-item"><span class="swatch" style="background:#f43f5e"></span>Regressed (&gt;+5%)</span>'
+    : '<span class="legend-item"><span class="swatch" style="background:#38bdf8"></span>High GPU Share</span>' +
+      '<span class="legend-item"><span class="swatch" style="background:#818cf8"></span>CPU Op</span>' +
+      '<span class="legend-item"><span class="swatch" style="background:#14b8a6"></span>User Annotation</span>';
+
+  function frameWeight(n) {
+    if (!n) return 0;
+    if (IS_DIFF) {
+      return flameMetric === 'gpu'
+        ? Math.max(n.base_gpu_us || 0, n.cand_gpu_us || 0, 1)
+        : Math.max(n.base_cpu_us || 0, n.cand_cpu_us || 0, 1);
+    }
+    return flameMetric === 'gpu' ? (n.gpu_us || 0) : (n.total_cpu_us || 0);
+  }
+
+  function flameColor(n, matched) {
+    if (flameQuery && !matched) return 'rgba(100,116,139,0.28)';
+    if (IS_DIFF) {
+      const d = flameMetric === 'gpu' ? n.delta_gpu_us : n.delta_cpu_us;
+      const b = flameMetric === 'gpu' ? n.base_gpu_us : n.base_cpu_us;
+      const pct = b > 0 ? (d / b) * 100 : (d > 0 ? 100 : -100);
+      if (pct >= 5) {
+        const a = Math.min(0.95, 0.45 + Math.min(50, pct) / 100);
+        return 'rgba(244, 63, 94, ' + a.toFixed(2) + ')';
+      }
+      if (pct <= -5) {
+        const a = Math.min(0.95, 0.45 + Math.min(50, -pct) / 100);
+        return 'rgba(16, 185, 129, ' + a.toFixed(2) + ')';
+      }
+      return '#475569';
+    }
+    if (n.kind === 'user_annotation') return '#0d9488';
+    const ratio = (n.gpu_us || 0) / Math.max(1, (n.gpu_us || 0) + (n.total_cpu_us || 0));
+    return ratio > 0.5 ? '#0284c7' : '#6366f1';
+  }
+
+  function drawFlamegraph() {
+    const { ctx, w, h } = setupHiDPI(flameCanvas, 300);
+    ctx.clearRect(0, 0, w, h);
+    flameRects = [];
+    if (!flameRoot) {
+      ctx.fillStyle = '#94a3b8'; ctx.font = '13px system-ui';
+      ctx.fillText('No hierarchical call tree available in this trace.', 16, 32);
+      return;
+    }
+    const rowH = 22, gap = 2;
+    const totalW = Math.max(1, frameWeight(flameRoot));
+    const q = flameQuery.toLowerCase();
+
+    function layout(node, depth, x, width) {
+      const y = 8 + depth * (rowH + gap);
+      if (y + rowH > h || width < 2) return;
+      const matched = !q || (node.name || '').toLowerCase().includes(q);
+      ctx.fillStyle = flameColor(node, matched);
+      ctx.fillRect(x, y, Math.max(1, width - 1), rowH);
+      if (width > 36) {
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = '11px ui-monospace, monospace';
+        const maxCh = Math.max(1, Math.floor((width - 8) / 6.7));
+        const lbl = node.name.length > maxCh ? node.name.slice(0, maxCh - 1) + '…' : node.name;
+        ctx.fillText(lbl, x + 4, y + 15);
+      }
+      flameRects.push({ x, y, w: width, h: rowH, node });
+
+      const kids = node.children || [];
+      if (!kids.length) return;
+      let kidsSum = 0;
+      for (const k of kids) kidsSum += frameWeight(k);
+      const denom = Math.max(frameWeight(node), kidsSum, 1);
+      let cx = x;
+      for (const k of kids) {
+        const kw = (frameWeight(k) / denom) * width;
+        if (kw >= 2) layout(k, depth + 1, cx, kw);
+        cx += kw;
+      }
+    }
+    layout(flameRoot, 0, 8, w - 16);
+  }
+
+  flameCanvas.addEventListener('mousemove', e => {
+    const rect = flameCanvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    const hit = flameRects.find(r => mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h);
+    if (!hit) { hideTip(); return; }
+    const n = hit.node;
+    if (IS_DIFF) {
+      showTip(e.clientX, e.clientY,
+        '<div class="tt-title">' + esc(n.name) + '</div>' +
+        '<div class="tt-row">GPU: ' + fmtMs(n.base_gpu_us) + ' -> ' + fmtMs(n.cand_gpu_us) + ' (' + (n.delta_gpu_us>=0?'+':'') + fmtMs(n.delta_gpu_us) + ')</div>' +
+        '<div class="tt-row">CPU: ' + fmtMs(n.base_cpu_us) + ' -> ' + fmtMs(n.cand_cpu_us) + ' (' + (n.delta_cpu_us>=0?'+':'') + fmtMs(n.delta_cpu_us) + ')</div>' +
+        '<div class="tt-row">Calls: ' + n.base_calls + ' -> ' + n.cand_calls + ' (click to zoom)</div>');
+    } else {
+      showTip(e.clientX, e.clientY,
+        '<div class="tt-title">' + esc(n.name) + '</div>' +
+        '<div class="tt-row">GPU: ' + fmtMs(n.gpu_us) + ' • CPU: ' + fmtMs(n.total_cpu_us) + ' (self ' + fmtMs(n.self_cpu_us) + ')</div>' +
+        '<div class="tt-row">Calls: ' + n.calls + ' • Sync: ' + fmtMs(n.sync_us) + ' (click to zoom)</div>');
+    }
+  });
+  flameCanvas.addEventListener('mouseleave', hideTip);
+  flameCanvas.addEventListener('click', e => {
+    const rect = flameCanvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+    const hit = flameRects.find(r => mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h);
+    if (hit) { flameRoot = hit.node; drawFlamegraph(); }
+  });
+  document.getElementById('flameMetricGPU').addEventListener('click', () => {
+    flameMetric = 'gpu';
+    document.getElementById('flameMetricGPU').classList.add('active');
+    document.getElementById('flameMetricCPU').classList.remove('active');
+    drawFlamegraph();
+  });
+  document.getElementById('flameMetricCPU').addEventListener('click', () => {
+    flameMetric = 'cpu';
+    document.getElementById('flameMetricCPU').classList.add('active');
+    document.getElementById('flameMetricGPU').classList.remove('active');
+    drawFlamegraph();
+  });
+  document.getElementById('flameReset').addEventListener('click', () => { flameRoot = rootTree; drawFlamegraph(); });
+  document.getElementById('flameSearch').addEventListener('input', e => { flameQuery = e.target.value; drawFlamegraph(); });
+
+  function drawAllCanvases() {
+    drawTimeline();
+    drawMemoryChart();
+    drawFlamegraph();
+  }
+
+  // Initialize
+  renderTabs();
+  renderStatusFilters();
+  renderTable();
+  resetTimelineView();
+  drawMemoryChart();
+  drawFlamegraph();
+  window.addEventListener('resize', drawAllCanvases);
+})();
+</script>
+</body>
+</html>
