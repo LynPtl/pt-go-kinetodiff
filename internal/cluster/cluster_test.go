@@ -346,22 +346,25 @@ func TestWave4BClusterRegressions(t *testing.T) {
 		}
 	}
 
-	// Wave 5B P1-7: Sibling JSON arrays (metrics.json = [{"step":1}], nums.json = [1,2,3])
+	// Wave 5B P1-7 + Wave 6B P2-2: Sibling JSON arrays AND scalar JSON files ("1.0.0", 42, null)
 	// in a cluster directory must be skipped with warnings instead of injecting ghost ranks or aborting!
 	arrDir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(arrDir, "rank_0.json"), []byte(traceOmitRank), 0o644)
 	_ = os.WriteFile(filepath.Join(arrDir, "rank_1.json"), []byte(traceOmitRank), 0o644)
 	_ = os.WriteFile(filepath.Join(arrDir, "metrics.json"), []byte(`[{"step":1,"loss":0.42}]`), 0o644)
 	_ = os.WriteFile(filepath.Join(arrDir, "nums.json"), []byte(`[1, 2, 3]`), 0o644)
+	_ = os.WriteFile(filepath.Join(arrDir, "version.json"), []byte(`"1.0.0"`), 0o644)
+	_ = os.WriteFile(filepath.Join(arrDir, "count.json"), []byte(`42`), 0o644)
+	_ = os.WriteFile(filepath.Join(arrDir, "empty.json"), []byte(`null`), 0o644)
 	crArr, err := LoadAndAnalyze([]string{arrDir}, DefaultOptions())
 	if err != nil {
-		t.Fatalf("P1-7: LoadAndAnalyze failed on dir with sibling JSON arrays: %v", err)
+		t.Fatalf("P1-7/P2-2: LoadAndAnalyze failed on dir with sibling JSON arrays/scalars: %v", err)
 	}
 	if crArr.WorldSize != 2 || crArr.Imbalance.ComputeMinZero {
-		t.Fatalf("P1-7: ghost rank injected from sibling JSON array: world=%d minZero=%v", crArr.WorldSize, crArr.Imbalance.ComputeMinZero)
+		t.Fatalf("P1-7/P2-2: ghost rank injected from sibling JSON: world=%d minZero=%v", crArr.WorldSize, crArr.Imbalance.ComputeMinZero)
 	}
-	if len(crArr.Warnings) < 2 {
-		t.Fatalf("P1-7: expected >=2 warnings for skipped JSON arrays, got %v", crArr.Warnings)
+	if len(crArr.Warnings) < 5 {
+		t.Fatalf("P1-7/P2-2: expected >=5 warnings for skipped sibling JSON files, got %v", crArr.Warnings)
 	}
 
 	// Wave 5B P2-5: 0-step rank vs 2-step rank must emit step-count mismatch warning.

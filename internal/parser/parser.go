@@ -1112,11 +1112,12 @@ func classifyInputTypeBytes(raw []byte) trace.InputDtype {
 	if bytes.Contains(raw, []byte("Half")) || bytes.Contains(raw, []byte("float16")) || bytes.Contains(raw, []byte("fp16")) {
 		return trace.DtypeFP16
 	}
+	if bytes.Contains(raw, []byte("double")) || bytes.Contains(raw, []byte("Double")) ||
+		bytes.Contains(raw, []byte("float64")) || bytes.Contains(raw, []byte("Float64")) || bytes.Contains(raw, []byte("fp64")) {
+		return trace.DtypeFP64
+	}
 	if bytes.Contains(raw, []byte("float")) || bytes.Contains(raw, []byte("Float")) {
 		return trace.DtypeFP32
-	}
-	if bytes.Contains(raw, []byte("double")) || bytes.Contains(raw, []byte("Double")) {
-		return trace.DtypeFP64
 	}
 	return trace.DtypeUnknown
 }

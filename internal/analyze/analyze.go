@@ -1732,7 +1732,10 @@ func buildTimelineData(rep *Report, tr *trace.Trace, idx *correlate.Index, bubbl
 			}
 
 			slices.SortFunc(gpuIndices, func(a, b int32) int {
-				return cmp.Compare(events[a].TS, events[b].TS)
+				if c := cmp.Compare(events[a].TS, events[b].TS); c != 0 {
+					return c
+				}
+				return cmp.Compare(a, b)
 			})
 			step := float64(len(gpuIndices)) / float64(strideBudget)
 			for i := 0; i < strideBudget; i++ {
@@ -1749,7 +1752,10 @@ func buildTimelineData(rep *Report, tr *trace.Trace, idx *correlate.Index, bubbl
 		}
 
 		slices.SortFunc(selected, func(a, b int32) int {
-			return cmp.Compare(events[a].TS, events[b].TS)
+			if c := cmp.Compare(events[a].TS, events[b].TS); c != 0 {
+				return c
+			}
+			return cmp.Compare(a, b)
 		})
 
 		td.Spans = make([]TimelineSpan, 0, len(selected))

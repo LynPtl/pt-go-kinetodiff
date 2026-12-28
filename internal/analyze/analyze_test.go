@@ -628,3 +628,103 @@ func TestWave5BRooflineAndClipRegressions(t *testing.T) {
 		t.Fatalf("P1-10: clipped Step 2 KernelCount = %d (Kernels=%d), want 1", repStep.Steps.Steps[0].KernelCount, len(repStep.Kernels))
 	}
 }
+
+func TestWave6BSDPABackwardLayoutAndDeterminism(t *testing.T) {
+	// P1-1a: GQA aten::_scaled_dot_product_flash_attention_backward uses [B, H, S, D] (NOT [B, S, H, D])!
+	// dO=[2,32,512,128], Q=[2,32,512,128], K=[2,8,1024,128], V=[2,8,1024,128]
+	flGQA, byGQA, okGQA := estimateOpFLOPsAndBytes(
+		"aten::_scaled_dot_product_flash_attention_backward",
+		"[[2,32,512,128],[2,32,512,128],[2,8,1024,128],[2,8,1024,128]]",
+		2.0,
+	)
+	wantFlGQA := 10.0 * 2 * 32 * 512 * 1024 * 128
+	wantByGQA := 2.0 * 2 * 128 * (4.0*32*512 + 4.0*8*1024)
+	if !okGQA || math.Abs(flGQA-wantFlGQA)/wantFlGQA > 1e-6 || math.Abs(byGQA-wantByGQA)/wantByGQA > 1e-6 {
+		t.Fatalf("P1-1a GQA SDPA flash bwd got (flops=%.3e, bytes=%.3e), want (%.3e, %.3e)", flGQA, byGQA, wantFlGQA, wantByGQA)
+	}
+
+	// P1-1b: MHA aten::_scaled_dot_product_efficient_attention_backward uses [B, H, S, D]!
+	flMHA, _, okMHA := estimateOpFLOPsAndBytes(
+		"aten::_scaled_dot_product_efficient_attention_backward",
+		"[[2,16,1024,64],[2,16,1024,64],[2,16,1024,64],[2,16,1024,64]]",
+		2.0,
+	)
+	wantFlMHA := 10.0 * 2 * 16 * 1024 * 1024 * 64
+	if !okMHA || math.Abs(flMHA-wantFlMHA)/wantFlMHA > 1e-6 {
+		t.Fatalf("P1-1b MHA SDPA eff bwd got flops=%.3e, want %.3e", flMHA, wantFlMHA)
+	}
+
+	// P1-2: 20-iteration Timeline.Spans determinism on simultaneous multi-stream kernels with MaxTimelineSpans < len(gpuIndices).
+	var sb strings.Builder
+	sb.WriteString(`{"traceEvents":[`)
+	for i := 0; i < 60; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		ts := (i / 5) * 100
+		stream := 7 + (i % 5)
+		dur := 10 + (i % 7)
+		sb.WriteString(`{"ph":"X","cat":"kernel","name":"k_`)
+		sb.WriteString(strconvItoa(i))
+		sb.WriteString(`","pid":0,"tid":`)
+		sb.WriteString(strconvItoa(stream))
+		sb.WriteString(`,"ts":`)
+		sb.WriteString(strconvItoa(ts))
+		sb.WriteString(`,"dur":`)
+		sb.WriteString(strconvItoa(dur))
+		sb.WriteString(`,"args":{"device":0,"stream":`)
+		sb.WriteString(strconvItoa(stream))
+		sb.WriteString(`}}`)
+	}
+	sb.WriteString(`]}`)
+	trTL, err := parser.ParseReader(strings.NewReader(sb.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlOpts := DefaultOptions()
+	tlOpts.MaxTimelineSpans = 20
+	firstTL := Analyze(trTL, tlOpts).Timeline.Spans
+	for iter := 1; iter < 20; iter++ {
+		cur := Analyze(trTL, tlOpts).Timeline.Spans
+		if len(cur) != len(firstTL) {
+			t.Fatalf("P1-2 iter %d: len=%d want %d", iter, len(cur), len(firstTL))
+		}
+		for j := range firstTL {
+			if cur[j] != firstTL[j] {
+				t.Fatalf("P1-2 iter %d: non-deterministic Timeline.Spans[%d]: %+v != %+v", iter, j, cur[j], firstTL[j])
+			}
+		}
+	}
+
+	// P2-1: 20-iteration Roofline.Points determinism on heterogeneous 2-GPU trace (H100 + T4, equal duration).
+	hetJSON := `{
+		"deviceProperties":[
+			{"id":0,"name":"NVIDIA H100 SXM","computeMajor":9,"computeMinor":0,"numSms":132,"maxThreadsPerMultiprocessor":2048,"regsPerMultiprocessor":65536,"sharedMemPerMultiprocessor":233472,"warpSize":32},
+			{"id":1,"name":"Tesla T4","computeMajor":7,"computeMinor":5,"numSms":40,"maxThreadsPerMultiprocessor":1024,"regsPerMultiprocessor":65536,"sharedMemPerMultiprocessor":65536,"warpSize":32}
+		],
+		"traceEvents":[
+			{"ph":"X","cat":"cpu_op","name":"aten::mm","pid":1,"tid":1,"ts":10,"dur":100,"args":{"Input Dims":[[1024,1024],[1024,1024]],"Input type":["c10::Half","c10::Half"]}},
+			{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":15,"dur":5,"args":{"correlation":1}},
+			{"ph":"X","cat":"kernel","name":"gemm_fp16","pid":0,"tid":7,"ts":20,"dur":500,"args":{"device":0,"stream":7,"correlation":1}},
+			{"ph":"X","cat":"cpu_op","name":"aten::mm","pid":1,"tid":1,"ts":200,"dur":100,"args":{"Input Dims":[[1024,1024],[1024,1024]],"Input type":["c10::Half","c10::Half"]}},
+			{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":205,"dur":5,"args":{"correlation":2}},
+			{"ph":"X","cat":"kernel","name":"gemm_fp16","pid":1,"tid":7,"ts":210,"dur":500,"args":{"device":1,"stream":7,"correlation":2}}
+		]
+	}`
+	trHet, err := parser.ParseReader(strings.NewReader(hetJSON))
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstRL := Analyze(trHet, DefaultOptions()).Roofline.Points
+	if len(firstRL) != 2 {
+		t.Fatalf("P2-1: expected 2 heterogeneous roofline points, got %d", len(firstRL))
+	}
+	for iter := 1; iter < 20; iter++ {
+		cur := Analyze(trHet, DefaultOptions()).Roofline.Points
+		for j := range firstRL {
+			if cur[j] != firstRL[j] {
+				t.Fatalf("P2-1 iter %d: non-deterministic Roofline.Points[%d]: %+v != %+v", iter, j, cur[j], firstRL[j])
+			}
+		}
+	}
+}

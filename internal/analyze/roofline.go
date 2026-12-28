@@ -587,7 +587,19 @@ func buildRooflineSummary(tr *trace.Trace, idx *correlate.Index, devPropsByID ma
 		if c := cmp.Compare(b.TotalUs, a.TotalUs); c != 0 {
 			return c
 		}
-		return cmp.Compare(a.KernelName, b.KernelName)
+		if c := cmp.Compare(a.KernelName, b.KernelName); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.OwnerOp, b.OwnerOp); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Precision, b.Precision); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(b.RoofTFLOPS, a.RoofTFLOPS); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.ArithmeticIntensity, a.ArithmeticIntensity)
 	})
 
 	weightedTFLOPS := 0.0
@@ -799,8 +811,9 @@ func estimateOpFLOPsAndBytes(opName, dimsStr string, elemBytes float64) (float64
 				}
 			}
 			var b, h, hkv, sq, sk, d int64
-			// aten::_efficient_attention_* / _flash_attention_* use [B, S, H, D]; aten::_scaled_dot_product_* use [B, H, S, D].
-			if strings.Contains(opName, "_efficient_attention_") || strings.Contains(opName, "_flash_attention_") {
+			// aten::_efficient_attention_* / aten::_flash_attention_* use [B, S, H, D];
+			// aten::_scaled_dot_product_* (including _flash_attention_backward / _efficient_attention_backward) use [B, H, S, D].
+			if strings.HasPrefix(opName, "aten::_efficient_attention_") || strings.HasPrefix(opName, "aten::_flash_attention_") {
 				b, sq, h, d = q[0], q[1], q[2], q[3]
 				sk, hkv = k[1], k[2]
 			} else {

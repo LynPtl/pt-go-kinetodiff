@@ -1133,5 +1133,5 @@ func isNonTraceDirFileErr(err error) bool {
 	msg := err.Error()
 	return strings.Contains(msg, `missing required "traceEvents"`) ||
 		strings.Contains(msg, `expected event object '{'`) ||
-		strings.Contains(msg, `expected JSON object '{' or array '['`)
+		strings.Contains(msg, `trace must start with '{' or '['`)
 }

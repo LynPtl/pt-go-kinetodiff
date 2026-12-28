@@ -448,19 +448,21 @@ func TestDistributedInfoNullAndOmittedRankAndUint64TIDAndMinInt64Overflow(t *tes
 		t.Fatalf("expected 1 event for uint64 pid/tid, got %d", len(trU64.Events))
 	}
 
-	// Wave 5B P1-2: "Input type" parses zero-alloc into InputDtype enum.
+	// Wave 5B P1-2 + Wave 6B P2-3: "Input type" parses zero-alloc into InputDtype enum (including float64/fp64 before float).
 	rawTypes := `{"traceEvents":[
 		{"ph":"X","cat":"cpu_op","name":"aten::mm","pid":1,"tid":1,"ts":1,"dur":5,"args":{"Input type":["c10::Half","c10::Half"]}},
 		{"ph":"X","cat":"cpu_op","name":"aten::mm","pid":1,"tid":1,"ts":10,"dur":5,"args":{"Input type":["c10::BFloat16","c10::BFloat16"]}},
 		{"ph":"X","cat":"cpu_op","name":"aten::mm","pid":1,"tid":1,"ts":20,"dur":5,"args":{"Input type":["float","float"]}},
 		{"ph":"X","cat":"cpu_op","name":"aten::mm","pid":1,"tid":1,"ts":30,"dur":5,"args":{"Input type":["double","double"]}},
+		{"ph":"X","cat":"cpu_op","name":"aten::mm","pid":1,"tid":1,"ts":35,"dur":5,"args":{"Input type":["float64","float64"]}},
+		{"ph":"X","cat":"cpu_op","name":"aten::mm","pid":1,"tid":1,"ts":38,"dur":5,"args":{"Input type":["fp64","fp64"]}},
 		{"ph":"X","cat":"cpu_op","name":"aten::mm","pid":1,"tid":1,"ts":40,"dur":5,"args":{"Input type":["c10::Float8_e4m3fn","c10::Float8_e4m3fn"]}}
 	]}`
 	trTypes, err := ParseReader(strings.NewReader(rawTypes))
 	if err != nil {
 		t.Fatalf("Input type parse failed: %v", err)
 	}
-	wantDtypes := []trace.InputDtype{trace.DtypeFP16, trace.DtypeBF16, trace.DtypeFP32, trace.DtypeFP64, trace.DtypeFP8}
+	wantDtypes := []trace.InputDtype{trace.DtypeFP16, trace.DtypeBF16, trace.DtypeFP32, trace.DtypeFP64, trace.DtypeFP64, trace.DtypeFP64, trace.DtypeFP8}
 	for i, w := range wantDtypes {
 		if trTypes.Events[i].InputDtype != w {
 			t.Fatalf("event[%d] InputDtype = %v, want %v", i, trTypes.Events[i].InputDtype, w)
