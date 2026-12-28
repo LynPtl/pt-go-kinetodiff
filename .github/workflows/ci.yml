@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+
+      - name: Check gofmt
+        shell: bash
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit & real-trace tests (Linux with -race)
+        if: runner.os == 'Linux'
+        run: go test -race -count=1 ./...
+
+      - name: Run unit & real-trace tests (Windows)
+        if: runner.os == 'Windows'
+        run: go test -count=1 ./...
+
+      - name: Run fuzz smoke tests (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          go test -fuzz=FuzzParseTrace -fuzztime=5s ./internal/parser
+          go test -fuzz=FuzzSweepLine -fuzztime=5s ./internal/analyze
+
+      - name: Build static binary
+        run: go build -trimpath -o kinetodiff ./cmd/kinetodiff
