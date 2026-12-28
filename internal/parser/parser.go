@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"sort"
 
@@ -605,11 +604,9 @@ func (p *streamParser) parseEventObject() error {
 	}
 
 	// Guard against non-finite or overflowing timestamps/durations (e.g. ts=1e308, dur=1e308 => +Inf).
-	endTS := ev.TS + ev.Dur
-	if math.IsNaN(ev.TS) || math.IsInf(ev.TS, 0) ||
-		math.IsNaN(ev.Dur) || math.IsInf(ev.Dur, 0) ||
-		math.IsNaN(endTS) || math.IsInf(endTS, 0) ||
-		math.Abs(ev.TS) > maxFiniteTimestampUs || math.Abs(ev.Dur) > maxFiniteTimestampUs {
+	// A bounded range check simultaneously rejects NaN, +/-Inf, and values whose sum could overflow float64.
+	if !(ev.TS >= -maxFiniteTimestampUs && ev.TS <= maxFiniteTimestampUs &&
+		ev.Dur >= -maxFiniteTimestampUs && ev.Dur <= maxFiniteTimestampUs) {
 		p.nonFiniteEvs++
 		return nil
 	}

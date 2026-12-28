@@ -68,9 +68,13 @@ func Build(tr *trace.Trace) *Index {
 	}
 
 	// Step 1: Bucket host spans by (PID, TID) and index correlation candidates / external IDs.
-	corrToRuntime := make(map[int64][]int32, n/4)
+	// Store the first runtime index inline in corrFirst (zero slice allocations for the 99.99% unique case)
+	// and spill to corrMulti only when a correlation ID collides (e.g., merged multi-rank traces).
+	corrFirst := make(map[int64]int32, n/4)
+	var corrMulti map[int64][]int32
 	extByPID := make(map[pidExtKey]int32, n/4)
-	extAny := make(map[int64][]int32, n/4)
+	extFirst := make(map[int64]int32, n/4)
+	var extMulti map[int64][]int32
 
 	hostPIDSet := make(map[int64]struct{}, 4)
 	gpuDevSet := make(map[int32]struct{}, 4)
@@ -96,7 +100,19 @@ func Build(tr *trace.Trace) *Index {
 		if ev.Kind == trace.KindCUDARuntime || ev.Kind == trace.KindCUDADriver {
 			hostPIDSet[ev.PID] = struct{}{}
 			if ev.HasCorrelation() {
-				corrToRuntime[ev.Correlation] = append(corrToRuntime[ev.Correlation], int32(i))
+				c := ev.Correlation
+				if prev, exists := corrFirst[c]; !exists {
+					corrFirst[c] = int32(i)
+				} else {
+					if corrMulti == nil {
+						corrMulti = make(map[int64][]int32, 64)
+					}
+					if len(corrMulti[c]) == 0 {
+						corrMulti[c] = []int32{prev, int32(i)}
+					} else {
+						corrMulti[c] = append(corrMulti[c], int32(i))
+					}
+				}
 			}
 			if ev.HasDevice() {
 				addDevVote(ev.Device, ev.PID)
@@ -259,7 +275,7 @@ func Build(tr *trace.Trace) *Index {
 		}
 	}
 
-	// Build extAny from final leaf-most per-PID entries (sorted deterministically by PID).
+	// Build extFirst/extMulti from final leaf-most per-PID entries (sorted deterministically by PID).
 	extKeys := make([]pidExtKey, 0, len(extByPID))
 	for k := range extByPID {
 		extKeys = append(extKeys, k)
@@ -271,7 +287,19 @@ func Build(tr *trace.Trace) *Index {
 		return extKeys[i].pid < extKeys[j].pid
 	})
 	for _, k := range extKeys {
-		extAny[k.extID] = append(extAny[k.extID], extByPID[k])
+		opIdx := extByPID[k]
+		if prev, exists := extFirst[k.extID]; !exists {
+			extFirst[k.extID] = opIdx
+		} else {
+			if extMulti == nil {
+				extMulti = make(map[int64][]int32, 64)
+			}
+			if len(extMulti[k.extID]) == 0 {
+				extMulti[k.extID] = []int32{prev, opIdx}
+			} else {
+				extMulti[k.extID] = append(extMulti[k.extID], opIdx)
+			}
+		}
 	}
 
 	// Sort SyncEvents by timestamp for fast sweep-line overlap with GPU idle gaps.
@@ -295,13 +323,17 @@ func Build(tr *trace.Trace) *Index {
 		if ev.Phase != trace.PhaseComplete || !ev.Kind.IsGPU() || !ev.HasCorrelation() {
 			continue
 		}
-		cands := corrToRuntime[ev.Correlation]
-		if len(cands) == 1 {
+		if corrMulti != nil {
+			if _, multi := corrMulti[ev.Correlation]; multi {
+				continue
+			}
+		}
+		if rtIdx, ok := corrFirst[ev.Correlation]; ok {
 			dev := ev.Device
 			if !ev.HasDevice() {
 				dev = 0
 			}
-			addDevVote(dev, events[cands[0]].PID)
+			addDevVote(dev, events[rtIdx].PID)
 		}
 	}
 	for dev, votes := range devHostVotes {
@@ -423,8 +455,15 @@ func Build(tr *trace.Trace) *Index {
 		rtIdx := int32(-1)
 		viaFlow := false
 		if ev.HasCorrelation() {
-			if cands := corrToRuntime[ev.Correlation]; len(cands) > 0 {
-				rtIdx = pickBestRuntime(cands, ev)
+			if corrMulti != nil {
+				if cands := corrMulti[ev.Correlation]; len(cands) > 0 {
+					rtIdx = pickBestRuntime(cands, ev)
+				}
+			}
+			if rtIdx < 0 {
+				if r, ok := corrFirst[ev.Correlation]; ok {
+					rtIdx = r
+				}
 			}
 		}
 		if rtIdx < 0 && len(flowToRuntime) > 0 {
@@ -480,8 +519,15 @@ func Build(tr *trace.Trace) *Index {
 				}
 			}
 			if opIdx < 0 {
-				if cands := extAny[ev.ExternalID]; len(cands) > 0 {
-					opIdx = pickBestRuntime(cands, ev)
+				if extMulti != nil {
+					if cands := extMulti[ev.ExternalID]; len(cands) > 0 {
+						opIdx = pickBestRuntime(cands, ev)
+					}
+				}
+				if opIdx < 0 {
+					if c, ok := extFirst[ev.ExternalID]; ok {
+						opIdx = c
+					}
 				}
 			}
 			if opIdx >= 0 {
