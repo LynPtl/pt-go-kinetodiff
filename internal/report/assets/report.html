@@ -429,7 +429,7 @@ tbody tr:hover { background: var(--bg-hover); }
       { label: 'GPU Window', val: fmtMs(r.gpu_window_us), sub: 'Wall: ' + fmtMs(r.wall_time_us), pill: r.devices.length + ' GPU(s)', cls: 'info' },
       { label: 'GPU Active', val: t.active_gpu_pct.toFixed(1) + '%', sub: fmtMs(t.active_gpu_us), pill: t.active_gpu_pct >= 75 ? 'HEALTHY' : 'LOW', cls: t.active_gpu_pct >= 75 ? 'good' : 'warn' },
       { label: 'Compute Share', val: t.compute_pct.toFixed(1) + '%', sub: fmtMs(t.compute_us), pill: r.kernels.length + ' kernels', cls: 'info' },
-      { label: 'GPU Idle / Bubbles', val: t.idle_pct.toFixed(1) + '%', sub: fmtMs(t.idle_us) + ' (' + id.gap_count + ' gaps)', pill: t.idle_pct > 25 ? 'HIGH' : 'OK', cls: t.idle_pct > 25 ? 'bad' : (t.idle_pct > 12 ? 'warn' : 'good') },
+      { label: 'GPU Idle / Bubbles', val: t.idle_pct.toFixed(1) + '%', sub: fmtMs(t.idle_us) + ' (' + id.gap_count + ' gaps)', pill: t.idle_pct > 25 ? 'HIGH' : (t.idle_pct > 12 ? 'ELEVATED' : 'OK'), cls: t.idle_pct > 25 ? 'bad' : (t.idle_pct > 12 ? 'warn' : 'good') },
       { label: 'Host Wait', val: id.host_wait_pct.toFixed(1) + '%', sub: fmtMs(id.host_wait_us), pill: id.host_wait_share_pct.toFixed(0) + '% of idle', cls: id.host_wait_pct > 15 ? 'bad' : 'neutral' },
       { label: 'Sync Stalls', val: fmtMs(id.sync_stall_us), sub: id.sync_stall_pct.toFixed(1) + '% of window', pill: r.correlate_stats.total_sync_events + ' calls', cls: id.sync_stall_pct > 5 ? 'bad' : 'good' },
       { label: 'Small Kernels <20us', val: sk.under_20us_pct.toFixed(1) + '%', sub: sk.under_20us_count + '/' + sk.total_kernels, pill: sk.launch_overhead_ratio.toFixed(2) + 'x launch', cls: sk.under_20us_pct > 40 ? 'warn' : 'good' }
