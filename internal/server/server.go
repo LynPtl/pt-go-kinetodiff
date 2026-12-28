@@ -709,6 +709,7 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 		normKernels            = true
 		pol                    gate.Policy
 	)
+	defer cleanupMultipart(r)
 	defer func() {
 		if baseReader != nil {
 			_ = baseReader.Close()
@@ -719,7 +720,6 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	if isMultipart(r) {
-		defer cleanupMultipart(r)
 		if err := parseMultipartSafe(w, r, s.cfg.MaxUploadBytes); err != nil {
 			if isMaxBytesErr(err) {
 				writeJSONError(w, http.StatusRequestEntityTooLarge, "upload exceeds --max-upload-mb limit")

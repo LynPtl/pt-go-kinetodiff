@@ -602,3 +602,92 @@ func TestServerGracefulShutdownOnCancel(t *testing.T) {
 		t.Fatalf("expected listening URL log, got %q", logBuf.String())
 	}
 }
+
+func TestWave9AGoNoGoPathSanitizationAndSensitiveDirectOpen(t *testing.T) {
+	wsDir, _, _, _ := setupTestWorkspace(t)
+	badDir := filepath.Join(wsDir, "bad_parse_dir")
+	if err := os.MkdirAll(badDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	malformed := []byte(`{not_valid_json`)
+	_ = os.WriteFile(filepath.Join(badDir, "corrupt_1.json"), malformed, 0o644)
+	_ = os.WriteFile(filepath.Join(badDir, "corrupt_2.json"), malformed, 0o644)
+
+	srv, err := New(Config{
+		Addr:           "127.0.0.1:0",
+		WorkspaceDir:   wsDir,
+		MaxUploadBytes: 8 << 20,
+		LogOut:         io.Discard,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	assertNoHostLeak := func(label string, body string) {
+		t.Helper()
+		tmpDir := os.TempDir()
+		needles := []string{
+			wsDir,
+			strings.ReplaceAll(wsDir, `\`, `\\`),
+			filepath.ToSlash(wsDir),
+			tmpDir,
+			strings.ReplaceAll(tmpDir, `\`, `\\`),
+			filepath.ToSlash(tmpDir),
+		}
+		lowBody := strings.ToLower(body)
+		for _, n := range needles {
+			if n == "" || n == "/" || n == `\` {
+				continue
+			}
+			if strings.Contains(lowBody, strings.ToLower(n)) {
+				t.Fatalf("P1-1 (%s): leaked host/temp path %q in error body: %s", label, n, body)
+			}
+		}
+	}
+
+	// 1. P1-1: Workspace dir malformed JSON parse errors on /api/cluster and /api/trend must not leak wsDir (including \\-escaped).
+	for _, ep := range []string{"/api/cluster", "/api/trend"} {
+		resp, out := postJSON(t, ts.URL+ep, map[string]any{"dir": "bad_parse_dir"}, "")
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s expected 400 on malformed dir, got %d", ep, resp.StatusCode)
+		}
+		errMsg, _ := out["error"].(string)
+		assertNoHostLeak(ep+" dir", errMsg)
+	}
+
+	// 2. P1-1: Multipart upload malformed JSON parse errors on /api/cluster and /api/trend must not leak os.TempDir() (including \\-escaped).
+	for _, ep := range []string{"/api/cluster", "/api/trend"} {
+		var mpBuf bytes.Buffer
+		mw := multipart.NewWriter(&mpBuf)
+		p1, _ := mw.CreateFormFile("files", "a.json")
+		_, _ = p1.Write(malformed)
+		p2, _ := mw.CreateFormFile("files", "b.json")
+		_, _ = p2.Write(malformed)
+		_ = mw.Close()
+
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+ep, &mpBuf)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set(studioCSRFHeader, "1")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s multipart expected 400 on malformed upload, got %d", ep, resp.StatusCode)
+		}
+		assertNoHostLeak(ep+" multipart", string(raw))
+	}
+
+	// 3. P2-1: Direct openWorkspaceFile rejects dotfiles and sensitive/config JSONs with 403 Forbidden.
+	for _, sensitive := range []string{".secret_token.json", "credentials.json", "package.json", "policy.json"} {
+		resp, _ := postJSON(t, ts.URL+"/api/analyze", map[string]any{"path": sensitive}, "")
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("P2-1: direct analyze of %q expected 403 Forbidden, got %d", sensitive, resp.StatusCode)
+		}
+	}
+}

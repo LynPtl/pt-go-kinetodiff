@@ -861,10 +861,12 @@
     if (lastResult && lastResult.markdown) downloadBlob(lastResult.markdown, 'kinetodiff_' + lastResult.mode + '.md', 'text/markdown;charset=utf-8');
   });
   document.getElementById('dlSpeedscopeBtn').addEventListener('click', () => {
-    if (lastResult && lastResult.speedscope) downloadBlob(lastResult.speedscope, 'kinetodiff_gpu.speedscope.json', 'application/json;charset=utf-8');
+    const m = (lastResult && lastResult.export_metric) || 'gpu';
+    if (lastResult && lastResult.speedscope) downloadBlob(lastResult.speedscope, 'kinetodiff_' + m + '.speedscope.json', 'application/json;charset=utf-8');
   });
   document.getElementById('dlFoldedBtn').addEventListener('click', () => {
-    if (lastResult && lastResult.folded) downloadBlob(lastResult.folded, 'kinetodiff_gpu.folded', 'text/plain;charset=utf-8');
+    const m = (lastResult && lastResult.export_metric) || 'gpu';
+    if (lastResult && lastResult.folded) downloadBlob(lastResult.folded, 'kinetodiff_' + m + '.folded', 'text/plain;charset=utf-8');
   });
   document.getElementById('dlPolicyBtn').addEventListener('click', () => {
     if (lastResult && lastResult.policy_json) downloadBlob(lastResult.policy_json, 'kinetodiff_policy.json', 'application/json;charset=utf-8');

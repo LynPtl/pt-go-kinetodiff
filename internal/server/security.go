@@ -166,6 +166,10 @@ func openWorkspaceFile(root *os.Root, absRoot, rel string) (*os.File, string, er
 	if !isTraceFileExt(cleanRel) {
 		return nil, "", errUnsupported
 	}
+	base := path.Base(cleanRel)
+	if strings.HasPrefix(base, ".") || isSensitiveOrConfigJSON(base) {
+		return nil, "", errUnsupported
+	}
 	f, err := root.Open(cleanRel)
 	if err != nil {
 		return nil, "", classifyRootOpenErr(err)
@@ -574,6 +578,10 @@ func sanitizeErrorMessage(msg, workspaceRoot, extraTmpDir string) string {
 		p = filepath.Clean(p)
 		if p == "" || p == "." || p == "/" || p == `\` {
 			return
+		}
+		// Match Go %q-escaped double-backslash paths FIRST (longer pattern before single-backslash).
+		if escaped := strings.ReplaceAll(p, `\`, `\\`); escaped != p {
+			replacements = append(replacements, escaped, label)
 		}
 		replacements = append(replacements, p, label)
 		slash := filepath.ToSlash(p)

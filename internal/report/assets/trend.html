@@ -729,7 +729,7 @@ tbody tr:hover { background: var(--bg-hover); }
         { key: 'active_gpu_pct', label: 'Active %', num: true, fmt: v => v.toFixed(1) + '%', csvFmt: v => Number(v||0).toFixed(2) },
         { key: 'idle_pct', label: 'Idle %', num: true, fmt: v => v.toFixed(1) + '%', csvFmt: v => Number(v||0).toFixed(2) },
         { key: 'sync_stall_us', label: 'Sync (ms)', num: true, fmt: v => (v/1000).toFixed(2), csvFmt: v => (Number(v||0)/1000).toFixed(3) },
-        { key: 'peak_vram_bytes', label: 'Peak VRAM (MiB)', num: true, fmt: v => fmtBytes(v), csvFmt: v => (Number(v||0)/1048576).toFixed(2) },
+        { key: 'peak_vram_bytes', label: 'Peak VRAM', csvLabel: 'Peak VRAM (MiB)', num: true, fmt: v => fmtBytes(v), csvFmt: v => (Number(v||0)/1048576).toFixed(2) },
         { key: 'source_type', label: 'Source', csvFmt: v => v || '' }
       ]
     };
@@ -801,7 +801,7 @@ tbody tr:hover { background: var(--bg-hover); }
   document.getElementById('exportCsvBtn').addEventListener('click', () => {
     const spec = getTableSpec();
     const cols = spec.cols.filter(c => !c.rawHtml);
-    const lines = [cols.map(c => csvSafeCell(c.label)).join(',')];
+    const lines = [cols.map(c => csvSafeCell(c.csvLabel || c.label)).join(',')];
     for (const r of lastRows) {
       lines.push(cols.map(c => csvSafeCell(c.csvFmt ? c.csvFmt(r[c.key], r) : r[c.key])).join(','));
     }

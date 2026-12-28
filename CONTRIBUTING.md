@@ -21,6 +21,7 @@ go test -race -count=1 ./...
 go test -run='^$' -fuzz=FuzzParseTrace -fuzztime=10s ./internal/parser
 go test -run='^$' -fuzz=FuzzSweepLine -fuzztime=10s ./internal/analyze
 go test -run='^$' -fuzz=FuzzCluster -fuzztime=10s ./internal/cluster
+go test -run='^$' -fuzz=FuzzTrend -fuzztime=10s ./internal/trend
 
 # Run throughput & allocation benchmarks
 go test -run='^$' -bench=. -benchmem ./internal/analyze ./internal/cluster
