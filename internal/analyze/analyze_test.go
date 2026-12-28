@@ -1,0 +1,178 @@
+package analyze
+
+import (
+	"encoding/binary"
+	"math"
+	"strings"
+	"testing"
+
+	"github.com/LynPtl/pt-go-kinetodiff/internal/parser"
+)
+
+func TestSweepLineExactUnionOverlapAndSubtract(t *testing.T) {
+	// Stream 7 compute: [0, 100], [150, 250] => 200us
+	// Stream 8 comm:    [50, 180]            => 130us
+	// Overlap(comm, compute) = [50, 100] (50) + [150, 180] (30) = 80us => 61.538%
+	// Active union = [0, 250] => 250us, Idle = 0us!
+	comp := MergeIntervals([]Interval{{0, 100}, {150, 250}, {10, 50}})
+	comm := MergeIntervals([]Interval{{50, 180}})
+	all := UnionTwo(comp, comm)
+
+	if got := TotalDuration(comp); math.Abs(got-200) > 1e-9 {
+		t.Fatalf("comp duration = %v, want 200", got)
+	}
+	if got := TotalDuration(comm); math.Abs(got-130) > 1e-9 {
+		t.Fatalf("comm duration = %v, want 130", got)
+	}
+	if got := IntersectDuration(comm, comp); math.Abs(got-80) > 1e-9 {
+		t.Fatalf("overlap = %v, want 80", got)
+	}
+	if got := TotalDuration(all); math.Abs(got-250) > 1e-9 {
+		t.Fatalf("all union = %v, want 250", got)
+	}
+	nonOv := SubtractIntervals(comm, comp)
+	if got := TotalDuration(nonOv); math.Abs(got-50) > 1e-9 {
+		t.Fatalf("non-overlapped comm = %v, want 50", got)
+	}
+}
+
+func TestAnalyzeEndToEndHTABreakdownAndDiagnostics(t *testing.T) {
+	// Scenario:
+	// - Compute kernel 1: [1000, 1200] (200us)
+	// - Comm kernel:      [1100, 1300] (200us) -> 100us overlapped with compute, 100us exposed (50% overlap!)
+	// - Sync stall:       cudaStreamSynchronize [1250, 1600] inside aten::item -> GPU idle gap [1300, 1650] (350us)
+	// - Compute kernel 2: [1650, 1800] (150us)
+	// - Kernel wait gap:  [1800, 1815] (15us <= 30us)
+	// - Compute kernel 3: [1815, 1900] (85us)
+	// - Host wait gap:    [1900, 2400] (500us > 30us, next kernel launched at 2380)
+	// - Compute kernel 4: [2400, 2500] (100us)
+	// Total GPU window = [1000, 2500] = 1500us.
+	// Active = 300 ([1000,1300]) + 150 ([1650,1800]) + 85 ([1815,1900]) + 100 ([2400,2500]) = 635us.
+	// Idle   = 350 (sync) + 15 (kernel wait) + 500 (host wait) = 865us.
+	// Check: 635 + 865 = 1500us!
+	raw := `{"traceEvents":[
+		{"ph":"X","cat":"user_annotation","name":"ProfilerStep#1","pid":1,"tid":1,"ts":950,"dur":1600},
+		{"ph":"X","cat":"cpu_op","name":"aten::mm","pid":1,"tid":1,"ts":970,"dur":100,"args":{"External id":1}},
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":980,"dur":10,"args":{"correlation":1}},
+		{"ph":"X","cat":"kernel","name":"gemm_k","pid":0,"tid":7,"ts":1000,"dur":200,"args":{"correlation":1,"device":0,"stream":7}},
+
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":1080,"dur":10,"args":{"correlation":2}},
+		{"ph":"X","cat":"kernel","name":"ncclDevKernel_AllReduce","pid":0,"tid":8,"ts":1100,"dur":200,"args":{"correlation":2,"device":0,"stream":8}},
+
+		{"ph":"X","cat":"cpu_op","name":"aten::item","pid":1,"tid":1,"ts":1240,"dur":370,"args":{"External id":2}},
+		{"ph":"X","cat":"cuda_runtime","name":"cudaStreamSynchronize","pid":1,"tid":1,"ts":1250,"dur":350,"args":{"correlation":3}},
+
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":1630,"dur":10,"args":{"correlation":4}},
+		{"ph":"X","cat":"kernel","name":"gemm_k","pid":0,"tid":7,"ts":1650,"dur":150,"args":{"correlation":4,"device":0,"stream":7}},
+
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":1790,"dur":10,"args":{"correlation":5}},
+		{"ph":"X","cat":"kernel","name":"relu_k","pid":0,"tid":7,"ts":1815,"dur":85,"args":{"correlation":5,"device":0,"stream":7}},
+
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":2380,"dur":10,"args":{"correlation":6}},
+		{"ph":"X","cat":"kernel","name":"relu_k","pid":0,"tid":7,"ts":2400,"dur":100,"args":{"correlation":6,"device":0,"stream":7}},
+
+		{"ph":"i","cat":"cpu_instant_event","name":"[memory]","pid":1,"tid":1,"ts":1000,"args":{"Device Id":0,"Device Type":1,"Bytes":104857600,"Total Allocated":524288000,"Total Reserved":1073741824}}
+	]}`
+
+	tr, err := parser.ParseReader(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("ParseReader: %v", err)
+	}
+	rep := Analyze(tr, DefaultOptions())
+
+	if math.Abs(rep.Temporal.WindowUs-1500) > 1e-6 {
+		t.Fatalf("WindowUs = %v, want 1500", rep.Temporal.WindowUs)
+	}
+	if math.Abs(rep.Temporal.ActiveGPUUs-635) > 1e-6 {
+		t.Fatalf("ActiveGPUUs = %v, want 635", rep.Temporal.ActiveGPUUs)
+	}
+	if math.Abs(rep.Temporal.IdleUs-865) > 1e-6 {
+		t.Fatalf("IdleUs = %v, want 865", rep.Temporal.IdleUs)
+	}
+	if math.Abs(rep.Temporal.CommComputeOverlapPct-50.0) > 1e-6 {
+		t.Fatalf("CommComputeOverlapPct = %v, want 50.0", rep.Temporal.CommComputeOverlapPct)
+	}
+	// Verify exclusive percentages sum strictly to 100%.
+	sumPct := rep.Temporal.ComputePct + rep.Temporal.NonOverlappedCommPct + rep.Temporal.NonOverlappedMemPct + rep.Temporal.NonOverlappedOtherPct + rep.Temporal.IdlePct
+	if math.Abs(sumPct-100.0) > 1e-6 {
+		t.Fatalf("exclusive breakdown percentages sum to %v, want 100.0", sumPct)
+	}
+	if math.Abs(rep.Idle.SyncStallUs-350) > 1e-6 {
+		t.Fatalf("SyncStallUs = %v, want 350", rep.Idle.SyncStallUs)
+	}
+	if math.Abs(rep.Idle.KernelWaitUs-15) > 1e-6 {
+		t.Fatalf("KernelWaitUs = %v, want 15", rep.Idle.KernelWaitUs)
+	}
+	if math.Abs(rep.Idle.HostWaitUs-500) > 1e-6 {
+		t.Fatalf("HostWaitUs = %v, want 500", rep.Idle.HostWaitUs)
+	}
+	if rep.Memory.PeakOp != "aten::mm" {
+		t.Fatalf("PeakOp = %q, want aten::mm", rep.Memory.PeakOp)
+	}
+	if len(rep.Findings) == 0 {
+		t.Fatalf("expected automated findings to fire")
+	}
+}
+
+func FuzzSweepLine(f *testing.F) {
+	f.Add([]byte{0, 10, 5, 15, 20, 30, 25, 28})
+	f.Add([]byte{100, 50, 10, 10, 0, 255})
+
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) < 4 {
+			return
+		}
+		// Decode pairs of uint16 into intervals for A and B.
+		var a, b []Interval
+		for i := 0; i+3 < len(data); i += 4 {
+			x := float64(binary.LittleEndian.Uint16(data[i : i+2]))
+			y := float64(binary.LittleEndian.Uint16(data[i+2 : i+4]))
+			iv := Interval{Start: x, End: y}
+			if (i/4)%2 == 0 {
+				a = append(a, iv)
+			} else {
+				b = append(b, iv)
+			}
+		}
+
+		ma := MergeIntervals(a)
+		mb := MergeIntervals(b)
+
+		// Invariant 1: strictly sorted and disjoint.
+		for i := 1; i < len(ma); i++ {
+			if ma[i].Start <= ma[i-1].End {
+				t.Fatalf("MergeIntervals not strictly disjoint: %+v", ma)
+			}
+		}
+
+		// Invariant 2: TotalDuration(merged) <= raw sum of positive intervals.
+		var rawSum float64
+		for _, iv := range a {
+			if iv.End > iv.Start {
+				rawSum += iv.End - iv.Start
+			}
+		}
+		da := TotalDuration(ma)
+		if da > rawSum+1e-6 {
+			t.Fatalf("merged duration %v > raw sum %v", da, rawSum)
+		}
+
+		// Invariant 3: Intersection symmetry and upper bound.
+		iab := IntersectDuration(ma, mb)
+		iba := IntersectDuration(mb, ma)
+		if math.Abs(iab-iba) > 1e-6 {
+			t.Fatalf("asymmetric intersection: %v vs %v", iab, iba)
+		}
+		db := TotalDuration(mb)
+		if iab > math.Min(da, db)+1e-6 {
+			t.Fatalf("intersection %v exceeds min(%v, %v)", iab, da, db)
+		}
+
+		// Invariant 4: Complement conservation: |ma \ mb| + |ma ∩ mb| == |ma|.
+		diff := SubtractIntervals(ma, mb)
+		dd := TotalDuration(diff)
+		if math.Abs((dd+iab)-da) > 1e-6 {
+			t.Fatalf("conservation violated: diff(%v) + inter(%v) != base(%v)", dd, iab, da)
+		}
+	})
+}

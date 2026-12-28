@@ -1,0 +1,145 @@
+package analyze
+
+import "sort"
+
+// Interval represents a half-open time interval [Start, End) in microseconds.
+type Interval struct {
+	Start float64
+	End   float64
+}
+
+// MergeIntervals computes the exact sweep-line union of intervals, returning
+// sorted, strictly disjoint, positive-duration intervals.
+// It may sort in-place if reuse is desired; callers should pass a slice they own.
+func MergeIntervals(in []Interval) []Interval {
+	if len(in) == 0 {
+		return nil
+	}
+	// Filter non-positive intervals into a fresh slice to avoid mutating caller unexpectedly.
+	work := make([]Interval, 0, len(in))
+	for _, iv := range in {
+		if iv.End > iv.Start {
+			work = append(work, iv)
+		}
+	}
+	if len(work) == 0 {
+		return nil
+	}
+
+	sort.Slice(work, func(i, j int) bool {
+		if work[i].Start != work[j].Start {
+			return work[i].Start < work[j].Start
+		}
+		return work[i].End < work[j].End
+	})
+
+	out := work[:1]
+	for i := 1; i < len(work); i++ {
+		iv := work[i]
+		last := &out[len(out)-1]
+		if iv.Start <= last.End {
+			if iv.End > last.End {
+				last.End = iv.End
+			}
+		} else {
+			out = append(out, iv)
+		}
+	}
+	return out
+}
+
+// TotalDuration returns the exact sum of durations of disjoint intervals.
+func TotalDuration(merged []Interval) float64 {
+	var total float64
+	for _, iv := range merged {
+		if iv.End > iv.Start {
+			total += iv.End - iv.Start
+		}
+	}
+	return total
+}
+
+// IntersectDuration computes the exact duration of (a ∩ b) in O(|a| + |b|)
+// for two sorted, disjoint interval slices.
+func IntersectDuration(a, b []Interval) float64 {
+	var total float64
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		lo := a[i].Start
+		if b[j].Start > lo {
+			lo = b[j].Start
+		}
+		hi := a[i].End
+		if b[j].End < hi {
+			hi = b[j].End
+		}
+		if hi > lo {
+			total += hi - lo
+		}
+		if a[i].End < b[j].End {
+			i++
+		} else {
+			j++
+		}
+	}
+	return total
+}
+
+// SubtractIntervals computes the exact set difference (base \ sub) in O(|base| + |sub|)
+// for two sorted, disjoint interval slices.
+func SubtractIntervals(base, sub []Interval) []Interval {
+	if len(base) == 0 {
+		return nil
+	}
+	if len(sub) == 0 {
+		cp := make([]Interval, len(base))
+		copy(cp, base)
+		return cp
+	}
+
+	out := make([]Interval, 0, len(base))
+	j := 0
+	for _, b := range base {
+		curStart := b.Start
+		bEnd := b.End
+		if bEnd <= curStart {
+			continue
+		}
+		// Advance sub past intervals that end at or before curStart.
+		for j < len(sub) && sub[j].End <= curStart {
+			j++
+		}
+		k := j
+		for k < len(sub) && sub[k].Start < bEnd {
+			s := sub[k]
+			if s.Start > curStart {
+				out = append(out, Interval{Start: curStart, End: s.Start})
+			}
+			if s.End > curStart {
+				curStart = s.End
+			}
+			if curStart >= bEnd {
+				break
+			}
+			k++
+		}
+		if curStart < bEnd {
+			out = append(out, Interval{Start: curStart, End: bEnd})
+		}
+	}
+	return out
+}
+
+// UnionTwo computes the exact union of two already-merged interval slices.
+func UnionTwo(a, b []Interval) []Interval {
+	if len(a) == 0 {
+		return b
+	}
+	if len(b) == 0 {
+		return a
+	}
+	combined := make([]Interval, 0, len(a)+len(b))
+	combined = append(combined, a...)
+	combined = append(combined, b...)
+	return MergeIntervals(combined)
+}
