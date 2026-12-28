@@ -63,13 +63,13 @@ func aggregateNormalizedKernels(in []analyze.KernelStat) []analyze.KernelStat {
 		return nil
 	}
 	type acc struct {
-		stat       analyze.KernelStat
-		p50Weight  float64
-		p95Weight  float64
-		p99Weight  float64
-		latWeight  float64
-		ownerSeen  map[string]struct{}
-		mergedCnt  int
+		stat      analyze.KernelStat
+		p50Weight float64
+		p95Weight float64
+		p99Weight float64
+		latWeight float64
+		ownerSeen map[string]struct{}
+		mergedCnt int
 	}
 	order := make([]string, 0, len(in))
 	m := make(map[string]*acc, len(in))
