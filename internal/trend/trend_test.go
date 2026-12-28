@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/LynPtl/pt-go-kinetodiff/internal/analyze"
+	"github.com/LynPtl/pt-go-kinetodiff/internal/synth"
 )
 
 func makeRunRep(name string, gpuMs, idlePct, syncMs, vramMiB, gemmMs float64) *analyze.Report {
@@ -214,6 +215,43 @@ func TestFlatImprovingZeroBaseMixedIngestionAndGateValidation(t *testing.T) {
 			t.Fatalf("expected GatePolicy.Validate to reject %+v", bad)
 		}
 	}
+}
+
+func TestTrendCreepSynthEndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := synth.GenerateDir(dir, synth.Config{Scenario: synth.ScenarioTrendCreep, Seed: 42, Runs: 8}); err != nil {
+		t.Fatal(err)
+	}
+	tr, err := LoadSeries([]string{dir}, DefaultOptions())
+	if err != nil {
+		t.Fatalf("LoadSeries(trend-creep): %v", err)
+	}
+	if tr.RunCount != 8 {
+		t.Fatalf("RunCount = %d, want 8", tr.RunCount)
+	}
+	if tr.PrimaryChangePoint == nil || tr.PrimaryChangePoint.RunIndex != 5 {
+		t.Fatalf("expected change-point at run index 5 (run_06_c6f2b5), got %+v", tr.PrimaryChangePoint)
+	}
+	foundCreep, foundCP, foundVRAM, foundBubble := false, false, false, false
+	for _, f := range tr.Findings {
+		switch f.ID {
+		case "performance_creep":
+			foundCreep = true
+		case "step_changepoint":
+			foundCP = true
+		case "vram_creep":
+			foundVRAM = true
+		case "bubble_creep":
+			foundBubble = true
+		}
+	}
+	if !foundCreep || !foundCP || !foundVRAM || !foundBubble {
+		t.Fatalf("expected all 4 trend findings on trend-creep demo; got %+v", tr.Findings)
+	}
+	t.Logf("trend-creep demo: primary %s %.2f->%.2f ms (%+.1f%%, R^2=%.2f), change-point @ %s (VR=%.1f%%)",
+		tr.PrimaryMetricName, tr.Metrics["primary_latency"].First, tr.Metrics["primary_latency"].Latest,
+		tr.Metrics["primary_latency"].CumulativePct, tr.Metrics["primary_latency"].R2,
+		tr.PrimaryChangePoint.RunLabel, tr.PrimaryChangePoint.VarianceReductionPct)
 }
 
 func FuzzTrend(f *testing.F) {

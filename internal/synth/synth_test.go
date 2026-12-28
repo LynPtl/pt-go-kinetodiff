@@ -78,3 +78,28 @@ func TestGenerateClusterStragglerDir(t *testing.T) {
 		}
 	}
 }
+
+func TestGenerateTrendCreepDir(t *testing.T) {
+	dir := t.TempDir()
+	paths, err := GenerateDir(dir, Config{
+		Scenario: ScenarioTrendCreep,
+		Scale:    ScaleSmall,
+		Seed:     42,
+		Runs:     8,
+	})
+	if err != nil {
+		t.Fatalf("GenerateDir(trend-creep): %v", err)
+	}
+	if len(paths) != 8 {
+		t.Fatalf("expected 8 trend traces, got %d", len(paths))
+	}
+	for i, p := range paths {
+		tr, err := parser.ParseFile(p)
+		if err != nil {
+			t.Fatalf("ParseFile(%s): %v", p, err)
+		}
+		if !tr.Stats.Gzipped || tr.Stats.TruncatedTail {
+			t.Fatalf("run %d unexpected stats: %+v", i, tr.Stats)
+		}
+	}
+}
