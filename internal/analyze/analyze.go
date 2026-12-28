@@ -1,8 +1,10 @@
 package analyze
 
 import (
+	"cmp"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/LynPtl/pt-go-kinetodiff/internal/correlate"
@@ -254,13 +256,13 @@ func Analyze(tr *trace.Trace, opts Options) *Report {
 
 	for _, devID := range devIDs {
 		evIndices := devGPUEvents[devID]
-		// Sort by TS asc, Dur desc for gap neighbor lookup.
-		sort.Slice(evIndices, func(a, b int) bool {
-			ea, eb := &events[evIndices[a]], &events[evIndices[b]]
-			if ea.TS != eb.TS {
-				return ea.TS < eb.TS
+		// Sort by TS asc, Dur desc for gap neighbor lookup (generic slices.SortFunc, zero reflection).
+		slices.SortFunc(evIndices, func(a, b int32) int {
+			ea, eb := &events[a], &events[b]
+			if c := cmp.Compare(ea.TS, eb.TS); c != 0 {
+				return c
 			}
-			return ea.Dur > eb.Dur
+			return cmp.Compare(eb.Dur, ea.Dur)
 		})
 
 		// Scope sync spans to this device/hostPID on multi-GPU/multi-rank traces.
@@ -567,8 +569,8 @@ func Analyze(tr *trace.Trace, opts Options) *Report {
 	// Aggregate global Temporal & Idle across devices.
 	aggregateGlobalTemporalAndIdle(rep, allBubbles)
 
-	// Per-step (ProfilerStep#*) performance & jitter breakdown (per-device averaged, consistent SyncStall).
-	rep.Steps = buildStepSummary(tr, rawSteps, devStepData, effectiveSkip)
+	// Per-step (ProfilerStep#*) performance & jitter breakdown (per-device averaged, consistent SyncStall, P1-10 gpuIncluded).
+	rep.Steps = buildStepSummary(tr, rawSteps, devStepData, gpuIncluded, effectiveSkip)
 
 	// Per-kernel (with occupancy, wave efficiency, bandwidth), small-kernel, per-CPU-op, and sync breakdowns.
 	buildKernelAndOpBreakdowns(rep, tr, idx, devPropsByID, gpuIncluded, clipWindows)
@@ -582,8 +584,8 @@ func Analyze(tr *trace.Trace, opts Options) *Report {
 	// Compact interactive Timeline payload.
 	rep.Timeline = buildTimelineData(rep, tr, idx, allBubbles, opts.MaxTimelineSpans, gpuIncluded, clipWindows)
 
-	// Hardware Roofline & Arithmetic Intensity Engine.
-	rep.Roofline = buildRooflineSummary(tr, idx, gpuIncluded, clipWindows)
+	// Hardware Roofline & Arithmetic Intensity Engine (multi-GPU device spec aware).
+	rep.Roofline = buildRooflineSummary(tr, idx, devPropsByID, gpuIncluded, clipWindows)
 
 	// Automated Root-Cause Diagnosis Engine.
 	rep.Findings = diagnose(rep)
@@ -1111,13 +1113,13 @@ func computeKernelHardwareMetrics(ks *KernelStat, dp *trace.DeviceProperty) {
 		return
 	}
 
-	// Architecture-aware max resident blocks per SM (sm_75 Turing = 16, sm_86/87 = 16, sm_89 = 24, sm_80/90/100 = 32).
+	// Architecture-aware max resident blocks per SM (sm_75 Turing = 16, sm_86/87 = 16, sm_89/120 = 24, sm_80/90/100 = 32).
 	maxBlocksPerSM := 32
 	if dp.ComputeMajor == 7 && dp.ComputeMinor == 5 {
 		maxBlocksPerSM = 16
 	} else if dp.ComputeMajor == 8 && (dp.ComputeMinor == 6 || dp.ComputeMinor == 7) {
 		maxBlocksPerSM = 16
-	} else if dp.ComputeMajor == 8 && dp.ComputeMinor == 9 {
+	} else if (dp.ComputeMajor == 8 && dp.ComputeMinor == 9) || dp.ComputeMajor == 12 {
 		maxBlocksPerSM = 24
 	}
 
@@ -1442,7 +1444,13 @@ func buildCallTree(tr *trace.Trace, idx *correlate.Index, gpuIncluded []bool, cl
 		return nil
 	}
 
-	childrenOf := make([][]int32, n)
+	// Intrusive flat linked-list tree (firstChild/nextSibling) eliminates per-parent [][]int32 heap slices (P1-1).
+	firstChild := make([]int32, n)
+	nextSibling := make([]int32, n)
+	for i := range firstChild {
+		firstChild[i] = -1
+		nextSibling[i] = -1
+	}
 	gpuDurOf := make([]float64, n)
 	syncDurOf := make([]float64, n)
 	effDurOf := make([]float64, n)
@@ -1467,6 +1475,15 @@ func buildCallTree(tr *trace.Trace, idx *correlate.Index, gpuIncluded []bool, cl
 			}
 			if owner := idx.OwnerCPUOp[i]; owner >= 0 {
 				gpuDurOf[owner] += d
+				// P1-10: Retain pre-window owner & ancestor chain so clipped GPU time is never dropped!
+				if len(clipWindows) > 0 && !includedHost[owner] {
+					for a := owner; a >= 0 && !includedHost[a]; a = idx.ParentIdx[a] {
+						ak := events[a].Kind
+						if ak == trace.KindCPUOp || ak == trace.KindUserAnnotation || ak == trace.KindPythonFunc {
+							includedHost[a] = true
+						}
+					}
+				}
 			}
 			continue
 		}
@@ -1507,7 +1524,8 @@ func buildCallTree(tr *trace.Trace, idx *correlate.Index, gpuIncluded []bool, cl
 			p = idx.ParentIdx[p]
 		}
 		if p >= 0 {
-			childrenOf[p] = append(childrenOf[p], int32(i))
+			nextSibling[i] = firstChild[p]
+			firstChild[p] = int32(i)
 		} else {
 			roots = append(roots, int32(i))
 		}
@@ -1539,7 +1557,7 @@ func buildCallTree(tr *trace.Trace, idx *correlate.Index, gpuIncluded []bool, cl
 		g := gpuDurOf[evIdx]
 		s := syncDurOf[evIdx]
 		if depth < maxRollupDepth {
-			for _, cIdx := range childrenOf[evIdx] {
+			for cIdx := firstChild[evIdx]; cIdx >= 0; cIdx = nextSibling[cIdx] {
 				cg, cs := rollupOnly(cIdx, depth+1)
 				g += cg
 				s += cs
@@ -1578,13 +1596,13 @@ func buildCallTree(tr *trace.Trace, idx *correlate.Index, gpuIncluded []bool, cl
 		subGPU := gpuDurOf[evIdx]
 		subSync := syncDurOf[evIdx]
 		if depth < maxVisualDepth {
-			for _, cIdx := range childrenOf[evIdx] {
+			for cIdx := firstChild[evIdx]; cIdx >= 0; cIdx = nextSibling[cIdx] {
 				cg, cs := walk(cIdx, ag, depth+1)
 				subGPU += cg
 				subSync += cs
 			}
 		} else if depth < maxRollupDepth {
-			for _, cIdx := range childrenOf[evIdx] {
+			for cIdx := firstChild[evIdx]; cIdx >= 0; cIdx = nextSibling[cIdx] {
 				cg, cs := rollupOnly(cIdx, depth+1)
 				subGPU += cg
 				subSync += cs
@@ -1616,13 +1634,13 @@ func buildCallTree(tr *trace.Trace, idx *correlate.Index, gpuIncluded []bool, cl
 		for _, c := range a.childMap {
 			kids = append(kids, c)
 		}
-		sort.Slice(kids, func(i, j int) bool {
-			wi := kids[i].node.TotalCPUUs + kids[i].node.GPUUs
-			wj := kids[j].node.TotalCPUUs + kids[j].node.GPUUs
-			if wi != wj {
-				return wi > wj
+		slices.SortFunc(kids, func(a, b *aggNode) int {
+			wi := a.node.TotalCPUUs + a.node.GPUUs
+			wj := b.node.TotalCPUUs + b.node.GPUUs
+			if c := cmp.Compare(wj, wi); c != 0 {
+				return c
 			}
-			return kids[i].node.Name < kids[j].node.Name
+			return cmp.Compare(a.node.Name, b.node.Name)
 		})
 		limit := 24
 		if depth >= 6 {
@@ -1668,19 +1686,53 @@ func buildTimelineData(rep *Report, tr *trace.Trace, idx *correlate.Index, bubbl
 			topBudget := maxSpans * 6 / 10
 			strideBudget := maxSpans - topBudget
 
-			byDur := make([]int32, len(gpuIndices))
-			copy(byDur, gpuIndices)
-			sort.Slice(byDur, func(i, j int) bool {
-				return events[byDur[i]].Dur > events[byDur[j]].Dur
-			})
-
-			picked := make(map[int32]struct{}, maxSpans)
-			for i := 0; i < topBudget && i < len(byDur); i++ {
-				picked[byDur[i]] = struct{}{}
+			// O(N log topBudget) min-heap selection avoids copying & sorting all GPU spans (P1-1).
+			heap := make([]int32, 0, topBudget)
+			siftUp := func(i int) {
+				for i > 0 {
+					p := (i - 1) >> 1
+					if events[heap[i]].Dur >= events[heap[p]].Dur {
+						break
+					}
+					heap[i], heap[p] = heap[p], heap[i]
+					i = p
+				}
+			}
+			siftDown := func(i int) {
+				n := len(heap)
+				for {
+					l := (i << 1) + 1
+					if l >= n {
+						break
+					}
+					sm := l
+					if r := l + 1; r < n && events[heap[r]].Dur < events[heap[l]].Dur {
+						sm = r
+					}
+					if events[heap[i]].Dur <= events[heap[sm]].Dur {
+						break
+					}
+					heap[i], heap[sm] = heap[sm], heap[i]
+					i = sm
+				}
+			}
+			for _, id := range gpuIndices {
+				if len(heap) < topBudget {
+					heap = append(heap, id)
+					siftUp(len(heap) - 1)
+				} else if topBudget > 0 && events[id].Dur > events[heap[0]].Dur {
+					heap[0] = id
+					siftDown(0)
+				}
 			}
 
-			sort.Slice(gpuIndices, func(i, j int) bool {
-				return events[gpuIndices[i]].TS < events[gpuIndices[j]].TS
+			picked := make(map[int32]struct{}, maxSpans)
+			for _, id := range heap {
+				picked[id] = struct{}{}
+			}
+
+			slices.SortFunc(gpuIndices, func(a, b int32) int {
+				return cmp.Compare(events[a].TS, events[b].TS)
 			})
 			step := float64(len(gpuIndices)) / float64(strideBudget)
 			for i := 0; i < strideBudget; i++ {
@@ -1696,8 +1748,8 @@ func buildTimelineData(rep *Report, tr *trace.Trace, idx *correlate.Index, bubbl
 			}
 		}
 
-		sort.Slice(selected, func(i, j int) bool {
-			return events[selected[i]].TS < events[selected[j]].TS
+		slices.SortFunc(selected, func(a, b int32) int {
+			return cmp.Compare(events[a].TS, events[b].TS)
 		})
 
 		td.Spans = make([]TimelineSpan, 0, len(selected))

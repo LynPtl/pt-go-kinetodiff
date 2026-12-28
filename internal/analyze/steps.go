@@ -1,7 +1,9 @@
 package analyze
 
 import (
+	"cmp"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -114,18 +116,18 @@ func extractRawSteps(tr *trace.Trace) []*rawStep {
 	for _, rs := range stepMap {
 		raws = append(raws, rs)
 	}
-	sort.Slice(raws, func(i, j int) bool {
-		if raws[i].num != raws[j].num {
-			return raws[i].num < raws[j].num
+	slices.SortFunc(raws, func(a, b *rawStep) int {
+		if c := cmp.Compare(a.num, b.num); c != 0 {
+			return c
 		}
-		return raws[i].name < raws[j].name
+		return cmp.Compare(a.name, b.name)
 	})
 	return raws
 }
 
 // buildStepSummary extracts ProfilerStep#* host & GPU spans and computes exact per-device
 // averaged sweep-line GPU efficiency, consistent sync stall, and step-to-step jitter.
-func buildStepSummary(tr *trace.Trace, raws []*rawStep, devData []deviceStepIntervals, skipWarmup int) StepSummary {
+func buildStepSummary(tr *trace.Trace, raws []*rawStep, devData []deviceStepIntervals, gpuIncluded []bool, skipWarmup int) StepSummary {
 	if len(raws) == 0 {
 		return StepSummary{}
 	}
@@ -137,15 +139,18 @@ func buildStepSummary(tr *trace.Trace, raws []*rawStep, devData []deviceStepInte
 	}
 
 	events := tr.Events
-	// Sort GPU events by TS for fast per-step kernel counts.
+	// Sort included GPU events by TS for fast per-step kernel counts (P1-10: respect gpuIncluded!).
 	gpuTS := make([]float64, 0, len(events)/4)
 	for i := range events {
 		ev := &events[i]
 		if ev.Phase == trace.PhaseComplete && ev.Kind.IsGPU() && ev.Dur > 0 {
+			if len(gpuIncluded) > 0 && !gpuIncluded[i] {
+				continue
+			}
 			gpuTS = append(gpuTS, ev.TS)
 		}
 	}
-	sort.Float64s(gpuTS)
+	slices.Sort(gpuTS)
 
 	steps := make([]StepStat, 0, len(raws))
 	durs := make([]float64, 0, len(raws))

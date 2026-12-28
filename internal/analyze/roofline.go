@@ -1,9 +1,10 @@
 package analyze
 
 import (
+	"cmp"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -15,6 +16,7 @@ import (
 type GPUSpec struct {
 	Name                string  `json:"name"`
 	ComputeCap          string  `json:"compute_cap,omitempty"`
+	ComputeCapNum       int     `json:"compute_cap_num,omitempty"` // major*10 + minor (e.g. 75, 80, 89, 90, 100, 120)
 	PeakFP16TFLOPS      float64 `json:"peak_fp16_tflops"`
 	PeakFP32TFLOPS      float64 `json:"peak_fp32_tflops"`
 	PeakHBMBandwidthGBs float64 `json:"peak_hbm_bandwidth_gbs"`
@@ -28,7 +30,7 @@ type GPUSpec struct {
 type RooflinePoint struct {
 	KernelName           string  `json:"kernel_name"`
 	OwnerOp              string  `json:"owner_op"`
-	Precision            string  `json:"precision"` // "fp16", "bf16", "fp32", "fp8"
+	Precision            string  `json:"precision"` // "fp16", "bf16", "tf32", "fp32", "fp64", "fp8"
 	Calls                int     `json:"calls"`
 	TotalUs              float64 `json:"total_us"`
 	TotalFLOPs           float64 `json:"total_flops"`
@@ -64,74 +66,75 @@ type gpuSpecEntry struct {
 }
 
 // Ordered from most specific to most general model substrings (dense FP16/BF16 Tensor Core TFLOPS).
+// Note: A100 40GB MUST precede A100 SXM so A100-SXM4-40GB gets 1555 GB/s rather than 80GB SXM's 2039 GB/s (P2-4).
 var gpuSpecRegistry = []gpuSpecEntry{
 	{
 		matchAll: []string{"b200"},
-		spec:     GPUSpec{Name: "NVIDIA B200", ComputeCap: "sm_100", PeakFP16TFLOPS: 2250.0, PeakFP32TFLOPS: 80.0, PeakHBMBandwidthGBs: 8000.0},
+		spec:     GPUSpec{Name: "NVIDIA B200", ComputeCap: "sm_100", ComputeCapNum: 100, PeakFP16TFLOPS: 2250.0, PeakFP32TFLOPS: 80.0, PeakHBMBandwidthGBs: 8000.0},
 	},
 	{
 		matchAll: []string{"h200"},
-		spec:     GPUSpec{Name: "NVIDIA H200", ComputeCap: "sm_90", PeakFP16TFLOPS: 989.0, PeakFP32TFLOPS: 67.0, PeakHBMBandwidthGBs: 4800.0},
+		spec:     GPUSpec{Name: "NVIDIA H200", ComputeCap: "sm_90", ComputeCapNum: 90, PeakFP16TFLOPS: 989.0, PeakFP32TFLOPS: 67.0, PeakHBMBandwidthGBs: 4800.0},
 	},
 	{
 		matchAll: []string{"h100", "sxm"},
-		spec:     GPUSpec{Name: "NVIDIA H100 SXM", ComputeCap: "sm_90", PeakFP16TFLOPS: 989.0, PeakFP32TFLOPS: 67.0, PeakHBMBandwidthGBs: 3350.0},
+		spec:     GPUSpec{Name: "NVIDIA H100 SXM", ComputeCap: "sm_90", ComputeCapNum: 90, PeakFP16TFLOPS: 989.0, PeakFP32TFLOPS: 67.0, PeakHBMBandwidthGBs: 3350.0},
 	},
 	{
 		matchAll: []string{"h100", "hbm3"},
-		spec:     GPUSpec{Name: "NVIDIA H100 SXM", ComputeCap: "sm_90", PeakFP16TFLOPS: 989.0, PeakFP32TFLOPS: 67.0, PeakHBMBandwidthGBs: 3350.0},
+		spec:     GPUSpec{Name: "NVIDIA H100 SXM", ComputeCap: "sm_90", ComputeCapNum: 90, PeakFP16TFLOPS: 989.0, PeakFP32TFLOPS: 67.0, PeakHBMBandwidthGBs: 3350.0},
 	},
 	{
 		matchAll: []string{"h100"},
-		spec:     GPUSpec{Name: "NVIDIA H100 PCIe", ComputeCap: "sm_90", PeakFP16TFLOPS: 756.0, PeakFP32TFLOPS: 51.0, PeakHBMBandwidthGBs: 2000.0},
-	},
-	{
-		matchAll: []string{"a100", "sxm"},
-		spec:     GPUSpec{Name: "NVIDIA A100 SXM", ComputeCap: "sm_80", PeakFP16TFLOPS: 312.0, PeakFP32TFLOPS: 19.5, PeakHBMBandwidthGBs: 2039.0},
+		spec:     GPUSpec{Name: "NVIDIA H100 PCIe", ComputeCap: "sm_90", ComputeCapNum: 90, PeakFP16TFLOPS: 756.0, PeakFP32TFLOPS: 51.0, PeakHBMBandwidthGBs: 2000.0},
 	},
 	{
 		matchAll: []string{"a100", "40gb"},
-		spec:     GPUSpec{Name: "NVIDIA A100 40GB", ComputeCap: "sm_80", PeakFP16TFLOPS: 312.0, PeakFP32TFLOPS: 19.5, PeakHBMBandwidthGBs: 1555.0},
+		spec:     GPUSpec{Name: "NVIDIA A100 40GB", ComputeCap: "sm_80", ComputeCapNum: 80, PeakFP16TFLOPS: 312.0, PeakFP32TFLOPS: 19.5, PeakHBMBandwidthGBs: 1555.0},
+	},
+	{
+		matchAll: []string{"a100", "sxm"},
+		spec:     GPUSpec{Name: "NVIDIA A100 SXM", ComputeCap: "sm_80", ComputeCapNum: 80, PeakFP16TFLOPS: 312.0, PeakFP32TFLOPS: 19.5, PeakHBMBandwidthGBs: 2039.0},
 	},
 	{
 		matchAll: []string{"a100"},
-		spec:     GPUSpec{Name: "NVIDIA A100 80GB", ComputeCap: "sm_80", PeakFP16TFLOPS: 312.0, PeakFP32TFLOPS: 19.5, PeakHBMBandwidthGBs: 1935.0},
+		spec:     GPUSpec{Name: "NVIDIA A100 80GB", ComputeCap: "sm_80", ComputeCapNum: 80, PeakFP16TFLOPS: 312.0, PeakFP32TFLOPS: 19.5, PeakHBMBandwidthGBs: 1935.0},
 	},
 	{
 		matchAll: []string{"l40s"},
-		spec:     GPUSpec{Name: "NVIDIA L40S", ComputeCap: "sm_89", PeakFP16TFLOPS: 362.0, PeakFP32TFLOPS: 91.6, PeakHBMBandwidthGBs: 864.0},
+		spec:     GPUSpec{Name: "NVIDIA L40S", ComputeCap: "sm_89", ComputeCapNum: 89, PeakFP16TFLOPS: 362.0, PeakFP32TFLOPS: 91.6, PeakHBMBandwidthGBs: 864.0},
 	},
 	{
 		matchAll: []string{"l40"},
-		spec:     GPUSpec{Name: "NVIDIA L40", ComputeCap: "sm_89", PeakFP16TFLOPS: 181.0, PeakFP32TFLOPS: 90.5, PeakHBMBandwidthGBs: 864.0},
+		spec:     GPUSpec{Name: "NVIDIA L40", ComputeCap: "sm_89", ComputeCapNum: 89, PeakFP16TFLOPS: 181.0, PeakFP32TFLOPS: 90.5, PeakHBMBandwidthGBs: 864.0},
 	},
 	{
 		matchAll: []string{"l4"},
-		spec:     GPUSpec{Name: "NVIDIA L4", ComputeCap: "sm_89", PeakFP16TFLOPS: 121.0, PeakFP32TFLOPS: 30.3, PeakHBMBandwidthGBs: 300.0},
+		spec:     GPUSpec{Name: "NVIDIA L4", ComputeCap: "sm_89", ComputeCapNum: 89, PeakFP16TFLOPS: 121.0, PeakFP32TFLOPS: 30.3, PeakHBMBandwidthGBs: 300.0},
 	},
 	{
 		matchAll: []string{"t4"},
-		spec:     GPUSpec{Name: "NVIDIA Tesla T4", ComputeCap: "sm_75", PeakFP16TFLOPS: 65.0, PeakFP32TFLOPS: 8.1, PeakHBMBandwidthGBs: 300.0},
+		spec:     GPUSpec{Name: "NVIDIA Tesla T4", ComputeCap: "sm_75", ComputeCapNum: 75, PeakFP16TFLOPS: 65.0, PeakFP32TFLOPS: 8.1, PeakHBMBandwidthGBs: 300.0},
 	},
 	{
 		matchAll: []string{"a10g"},
-		spec:     GPUSpec{Name: "NVIDIA A10G", ComputeCap: "sm_86", PeakFP16TFLOPS: 125.0, PeakFP32TFLOPS: 31.2, PeakHBMBandwidthGBs: 600.0},
+		spec:     GPUSpec{Name: "NVIDIA A10G", ComputeCap: "sm_86", ComputeCapNum: 86, PeakFP16TFLOPS: 125.0, PeakFP32TFLOPS: 31.2, PeakHBMBandwidthGBs: 600.0},
 	},
 	{
 		matchAll: []string{"v100"},
-		spec:     GPUSpec{Name: "NVIDIA V100", ComputeCap: "sm_70", PeakFP16TFLOPS: 125.0, PeakFP32TFLOPS: 15.7, PeakHBMBandwidthGBs: 900.0},
+		spec:     GPUSpec{Name: "NVIDIA V100", ComputeCap: "sm_70", ComputeCapNum: 70, PeakFP16TFLOPS: 125.0, PeakFP32TFLOPS: 15.7, PeakHBMBandwidthGBs: 900.0},
 	},
 	{
 		matchAll: []string{"5090"},
-		spec:     GPUSpec{Name: "NVIDIA GeForce RTX 5090", ComputeCap: "sm_120", PeakFP16TFLOPS: 419.0, PeakFP32TFLOPS: 104.8, PeakHBMBandwidthGBs: 1792.0},
+		spec:     GPUSpec{Name: "NVIDIA GeForce RTX 5090", ComputeCap: "sm_120", ComputeCapNum: 120, PeakFP16TFLOPS: 419.0, PeakFP32TFLOPS: 104.8, PeakHBMBandwidthGBs: 1792.0},
 	},
 	{
 		matchAll: []string{"4090"},
-		spec:     GPUSpec{Name: "NVIDIA GeForce RTX 4090", ComputeCap: "sm_89", PeakFP16TFLOPS: 330.0, PeakFP32TFLOPS: 82.6, PeakHBMBandwidthGBs: 1008.0},
+		spec:     GPUSpec{Name: "NVIDIA GeForce RTX 4090", ComputeCap: "sm_89", ComputeCapNum: 89, PeakFP16TFLOPS: 330.0, PeakFP32TFLOPS: 82.6, PeakHBMBandwidthGBs: 1008.0},
 	},
 	{
 		matchAll: []string{"3090"},
-		spec:     GPUSpec{Name: "NVIDIA GeForce RTX 3090", ComputeCap: "sm_86", PeakFP16TFLOPS: 142.0, PeakFP32TFLOPS: 35.6, PeakHBMBandwidthGBs: 936.0},
+		spec:     GPUSpec{Name: "NVIDIA GeForce RTX 3090", ComputeCap: "sm_86", ComputeCapNum: 86, PeakFP16TFLOPS: 142.0, PeakFP32TFLOPS: 35.6, PeakHBMBandwidthGBs: 936.0},
 	},
 }
 
@@ -157,6 +160,7 @@ func ResolveGPUSpec(dp *trace.DeviceProperty) (GPUSpec, bool) {
 			}
 			if dp.ComputeMajor > 0 {
 				sp.ComputeCap = fmt.Sprintf("sm_%d%d", dp.ComputeMajor, dp.ComputeMinor)
+				sp.ComputeCapNum = dp.ComputeMajor*10 + dp.ComputeMinor
 			}
 			sp.RidgePointFP16 = sanitizeFloat(sp.PeakFP16TFLOPS * 1000.0 / sp.PeakHBMBandwidthGBs)
 			sp.RidgePointFP32 = sanitizeFloat(sp.PeakFP32TFLOPS * 1000.0 / sp.PeakHBMBandwidthGBs)
@@ -178,9 +182,13 @@ func ResolveGPUSpec(dp *trace.DeviceProperty) (GPUSpec, bool) {
 		clockGHz = float64(dp.ClockRate) / 1e6
 	}
 	// FP32 CUDA cores per SM and FP16 Tensor Core ops/cycle/SM by architecture.
+	// Separate consumer Blackwell sm_120 (ComputeMajor==12) from datacenter Blackwell B200 sm_100 (P2-4).
 	fp32CoresPerSM := 64.0
 	fp16OpsPerCyclePerSM := 512.0
 	switch {
+	case dp.ComputeMajor == 12:
+		fp32CoresPerSM = 128.0
+		fp16OpsPerCyclePerSM = 1024.0
 	case dp.ComputeMajor >= 10:
 		fp32CoresPerSM = 128.0
 		fp16OpsPerCyclePerSM = 4096.0
@@ -204,7 +212,11 @@ func ResolveGPUSpec(dp *trace.DeviceProperty) (GPUSpec, bool) {
 	if dp.MemoryClockRate > 0 && dp.MemoryBusWidth > 0 {
 		// DDR/GDDR/HBM effective GB/s = memClock(kHz) * 1e3 * 2 * (busWidth/8) / 1e9
 		bwGBs = float64(dp.MemoryClockRate) * 2.0 * float64(dp.MemoryBusWidth) / 8.0 / 1e6
-	} else if dp.ComputeMajor >= 9 {
+	} else if dp.ComputeMajor == 12 {
+		bwGBs = 1000.0
+	} else if dp.ComputeMajor >= 10 {
+		bwGBs = 4000.0
+	} else if dp.ComputeMajor == 9 {
 		bwGBs = 2000.0
 	} else if dp.ComputeMajor == 8 && dp.ComputeMinor == 0 {
 		bwGBs = 1555.0
@@ -217,12 +229,15 @@ func ResolveGPUSpec(dp *trace.DeviceProperty) (GPUSpec, bool) {
 		name = fmt.Sprintf("GPU (%d SMs)", dp.NumSMs)
 	}
 	cc := ""
+	ccNum := 0
 	if dp.ComputeMajor > 0 {
 		cc = fmt.Sprintf("sm_%d%d", dp.ComputeMajor, dp.ComputeMinor)
+		ccNum = dp.ComputeMajor*10 + dp.ComputeMinor
 	}
 	sp := GPUSpec{
 		Name:                name,
 		ComputeCap:          cc,
+		ComputeCapNum:       ccNum,
 		PeakFP16TFLOPS:      sanitizeFloat(peakFP16),
 		PeakFP32TFLOPS:      sanitizeFloat(peakFP32),
 		PeakHBMBandwidthGBs: sanitizeFloat(bwGBs),
@@ -233,26 +248,97 @@ func ResolveGPUSpec(dp *trace.DeviceProperty) (GPUSpec, bool) {
 	return sp, true
 }
 
+func isLayoutOrCopyOp(opName string) bool {
+	switch opName {
+	case "aten::t", "aten::contiguous", "aten::view", "aten::reshape",
+		"aten::transpose", "aten::permute", "aten::copy_", "aten::clone",
+		"aten::expand", "aten::as_strided", "aten::to", "aten::_to_copy",
+		"aten::slice", "aten::select", "aten::unsqueeze", "aten::squeeze":
+		return true
+	}
+	return false
+}
+
 // buildRooflineSummary estimates FLOPs, bytes, arithmetic intensity, and hardware MFU/bandwidth
 // utilization for GPU compute kernels attributed to shape-annotated PyTorch CPU operators.
-func buildRooflineSummary(tr *trace.Trace, idx *correlate.Index, gpuIncluded []bool, clipWindows []Interval) RooflineSummary {
+func buildRooflineSummary(tr *trace.Trace, idx *correlate.Index, devPropsByID map[int32]*trace.DeviceProperty, gpuIncluded []bool, clipWindows []Interval) RooflineSummary {
 	if len(tr.DeviceProps) == 0 {
 		return RooflineSummary{}
 	}
-	spec, ok := ResolveGPUSpec(&tr.DeviceProps[0])
+	primarySpec, ok := ResolveGPUSpec(&tr.DeviceProps[0])
 	if !ok {
 		return RooflineSummary{}
 	}
+	// Resolve per-device GPUSpec map for heterogeneous multi-GPU traces (P2-4).
+	devSpecs := make(map[int32]GPUSpec, len(devPropsByID))
+	for id, dp := range devPropsByID {
+		if sp, spOK := ResolveGPUSpec(dp); spOK {
+			devSpecs[id] = sp
+		}
+	}
 
 	events := tr.Events
-	// Group included GPU compute kernels by their owning CPU op so multi-kernel ops
-	// (e.g., split-K GEMM or flash-attention + helper) never double-count FLOPs.
+
+	// Pass 1 (P0-1 & P1-1): Only allocate parentHasSizedChild if at least one compute kernel
+	// has a direct owner with InputDimsID == 0 (fallback candidate). Saves huge map allocs otherwise!
+	hasFallbackCandidate := false
+	sizedOpCount := 0
+	for i := range events {
+		ev := &events[i]
+		if ev.Phase != trace.PhaseComplete || ev.Kind != trace.KindKernel || ev.KernelClass != trace.ClassCompute || ev.Dur <= 0 {
+			continue
+		}
+		if len(clipWindows) > 0 && !gpuIncluded[i] {
+			continue
+		}
+		owner := idx.OwnerCPUOp[i]
+		if owner < 0 {
+			continue
+		}
+		if events[owner].InputDimsID == 0 {
+			hasFallbackCandidate = true
+		} else {
+			sizedOpCount++
+		}
+	}
+	if sizedOpCount == 0 && !hasFallbackCandidate {
+		return RooflineSummary{
+			HasRoofline: false,
+			GPU:         primarySpec,
+		}
+	}
+
+	var parentHasSizedChild []bool
+	if hasFallbackCandidate {
+		parentHasSizedChild = make([]bool, len(events))
+		for i := range events {
+			ev := &events[i]
+			if ev.Phase != trace.PhaseComplete || ev.Kind != trace.KindKernel || ev.KernelClass != trace.ClassCompute || ev.Dur <= 0 {
+				continue
+			}
+			if len(clipWindows) > 0 && !gpuIncluded[i] {
+				continue
+			}
+			owner := idx.OwnerCPUOp[i]
+			if owner >= 0 && events[owner].InputDimsID != 0 {
+				if p := idx.ParentIdx[owner]; p >= 0 && events[p].Kind == trace.KindCPUOp {
+					parentHasSizedChild[p] = true
+				}
+			}
+		}
+	}
+
+	// Pass 2 (P1-1): Group included GPU compute kernels by their owning CPU op using a zero-initialized
+	// flat []int32 slot table (1-based: 0 = unset) + flat []opGPUExec slice — ZERO hash maps, ZERO per-op allocs!
 	type opGPUExec struct {
+		opIdx          int32
 		totalDurUs     float64
 		primaryKernIdx int32
 		primaryKernDur float64
+		devID          int32
 	}
-	byOp := make(map[int32]*opGPUExec, 256)
+	execs := make([]opGPUExec, 0, min(sizedOpCount+16, len(events)/4+16))
+	opSlot := make([]int32, len(events)) // 1-based index into execs; 0 = unset
 
 	for i := range events {
 		ev := &events[i]
@@ -273,31 +359,76 @@ func buildRooflineSummary(tr *trace.Trace, idx *correlate.Index, gpuIncluded []b
 		if owner < 0 {
 			continue
 		}
-		// Walk up at most 1 CPU op hop if the direct owner has no Input Dims (e.g. wrapper);
-		// skip ops with no Input Dims altogether to avoid unnecessary map allocations on large traces.
+		// Walk up at most 1 CPU op hop ONLY if direct owner has no Input Dims, is NOT a layout/copy op,
+		// and its parent does NOT already own a sized child launching compute kernels (P0-1).
 		if events[owner].InputDimsID == 0 {
-			if p := idx.ParentIdx[owner]; p >= 0 && events[p].Kind == trace.KindCPUOp && events[p].InputDimsID != 0 {
-				owner = p
-			} else {
+			if !hasFallbackCandidate {
 				continue
 			}
+			p := idx.ParentIdx[owner]
+			if p < 0 || events[p].Kind != trace.KindCPUOp || events[p].InputDimsID == 0 {
+				continue
+			}
+			if parentHasSizedChild[p] {
+				continue
+			}
+			if isLayoutOrCopyOp(tr.EventName(events[owner])) {
+				continue
+			}
+			owner = p
 		}
-		exec, exists := byOp[owner]
-		if !exists {
-			exec = &opGPUExec{primaryKernIdx: int32(i), primaryKernDur: dur}
-			byOp[owner] = exec
+		dev := ev.Device
+		if !ev.HasDevice() {
+			dev = 0
 		}
-		exec.totalDurUs += dur
-		if dur > exec.primaryKernDur {
-			exec.primaryKernDur = dur
-			exec.primaryKernIdx = int32(i)
+		if slot1 := opSlot[owner]; slot1 > 0 {
+			e := &execs[slot1-1]
+			e.totalDurUs += dur
+			if dur > e.primaryKernDur {
+				e.primaryKernDur = dur
+				e.primaryKernIdx = int32(i)
+				e.devID = dev
+			}
+		} else {
+			execs = append(execs, opGPUExec{
+				opIdx:          owner,
+				totalDurUs:     dur,
+				primaryKernIdx: int32(i),
+				primaryKernDur: dur,
+				devID:          dev,
+			})
+			opSlot[owner] = int32(len(execs))
 		}
 	}
 
+	if len(execs) == 0 {
+		return RooflineSummary{
+			HasRoofline: false,
+			GPU:         primarySpec,
+		}
+	}
+
+	// Pass 3 (P1-1): Memoize FLOP/byte estimation by interned (opNameID, inputDimsID, inputDtype, kernNameID)
+	// so parseInputDims and precision inference run once per distinct shape tuple instead of per op instance!
+	type estKey struct {
+		opNameID    uint32
+		inputDimsID uint32
+		inputDtype  trace.InputDtype
+		kernNameID  uint32
+	}
+	type estVal struct {
+		prec  string
+		flops float64
+		bytes float64
+		ok    bool
+	}
+	estCache := make(map[estKey]estVal, 64)
+
 	type pointKey struct {
-		kernelName string
-		ownerOp    string
+		kernNameID uint32
+		opNameID   uint32
 		precision  string
+		devID      int32
 	}
 	type pointAcc struct {
 		key       pointKey
@@ -305,29 +436,43 @@ func buildRooflineSummary(tr *trace.Trace, idx *correlate.Index, gpuIncluded []b
 		totalUs   float64
 		flops     float64
 		bytes     float64
-		dimsSamp  string
+		dimsID    uint32
 		maxCallUs float64
 	}
 	accMap := make(map[pointKey]*pointAcc, 64)
 
-	for opIdx, exec := range byOp {
-		opEv := &events[opIdx]
+	for i := range execs {
+		exec := &execs[i]
+		opEv := &events[exec.opIdx]
 		if opEv.InputDimsID == 0 || exec.totalDurUs <= 0 {
 			continue
 		}
-		opName := tr.EventName(*opEv)
-		dimsStr := tr.Strings.Get(opEv.InputDimsID)
-		if dimsStr == "" {
-			continue
+		kernEv := &events[exec.primaryKernIdx]
+		ek := estKey{
+			opNameID:    opEv.NameID,
+			inputDimsID: opEv.InputDimsID,
+			inputDtype:  opEv.InputDtype,
+			kernNameID:  kernEv.NameID,
 		}
-		kernName := tr.EventName(events[exec.primaryKernIdx])
-		prec, elemBytes := inferKernelPrecision(kernName, opName)
-		flops, memBytes, ok := estimateOpFLOPsAndBytes(opName, dimsStr, elemBytes)
-		if !ok || flops <= 0 || memBytes <= 0 {
+		evEst, cached := estCache[ek]
+		if !cached {
+			opName := tr.Strings.Get(opEv.NameID)
+			dimsStr := tr.Strings.Get(opEv.InputDimsID)
+			kernName := tr.Strings.Get(kernEv.NameID)
+			prec, elemBytes := resolveKernelPrecision(opEv.InputDtype, kernName, opName)
+			flops, memBytes, estOK := estimateOpFLOPsAndBytes(opName, dimsStr, elemBytes)
+			if !estOK || flops <= 0 || memBytes <= 0 || math.IsNaN(flops) || math.IsInf(flops, 0) || math.IsNaN(memBytes) || math.IsInf(memBytes, 0) {
+				evEst = estVal{ok: false}
+			} else {
+				evEst = estVal{prec: prec, flops: flops, bytes: memBytes, ok: true}
+			}
+			estCache[ek] = evEst
+		}
+		if !evEst.ok {
 			continue
 		}
 
-		pk := pointKey{kernelName: kernName, ownerOp: opName, precision: prec}
+		pk := pointKey{kernNameID: kernEv.NameID, opNameID: opEv.NameID, precision: evEst.prec, devID: exec.devID}
 		a, exists := accMap[pk]
 		if !exists {
 			a = &pointAcc{key: pk}
@@ -335,18 +480,18 @@ func buildRooflineSummary(tr *trace.Trace, idx *correlate.Index, gpuIncluded []b
 		}
 		a.calls++
 		a.totalUs += exec.totalDurUs
-		a.flops += flops
-		a.bytes += memBytes
-		if exec.totalDurUs > a.maxCallUs || a.dimsSamp == "" {
+		a.flops += evEst.flops
+		a.bytes += evEst.bytes
+		if exec.totalDurUs > a.maxCallUs || a.dimsID == 0 {
 			a.maxCallUs = exec.totalDurUs
-			a.dimsSamp = dimsStr
+			a.dimsID = opEv.InputDimsID
 		}
 	}
 
 	if len(accMap) == 0 {
 		return RooflineSummary{
 			HasRoofline: false,
-			GPU:         spec,
+			GPU:         primarySpec,
 		}
 	}
 
@@ -355,6 +500,10 @@ func buildRooflineSummary(tr *trace.Trace, idx *correlate.Index, gpuIncluded []b
 	var compBound, memBound int
 
 	for _, a := range accMap {
+		spec := primarySpec
+		if ds, hasDS := devSpecs[a.key.devID]; hasDS {
+			spec = ds
+		}
 		ai := a.flops / a.bytes
 		// TFLOPS = FLOPs / (us * 1e6)
 		achTFLOPS := a.flops / (a.totalUs * 1e6)
@@ -363,11 +512,31 @@ func buildRooflineSummary(tr *trace.Trace, idx *correlate.Index, gpuIncluded []b
 
 		peakTFLOPS := spec.PeakFP32TFLOPS
 		ridge := spec.RidgePointFP32
-		if a.key.precision == "fp16" || a.key.precision == "bf16" || a.key.precision == "fp8" {
+		switch a.key.precision {
+		case "fp16", "bf16":
 			peakTFLOPS = spec.PeakFP16TFLOPS
 			ridge = spec.RidgePointFP16
-			if a.key.precision == "fp8" && spec.ComputeCap >= "sm_89" {
+		case "fp8":
+			peakTFLOPS = spec.PeakFP16TFLOPS
+			// P0-2: Integer ComputeCapNum comparison works accurately on sm_89, sm_90, sm_100 (B200), sm_120 (RTX 5090)!
+			if spec.ComputeCapNum >= 89 {
 				peakTFLOPS = spec.PeakFP16TFLOPS * 2.0
+			}
+			if spec.PeakHBMBandwidthGBs > 0 {
+				ridge = peakTFLOPS * 1000.0 / spec.PeakHBMBandwidthGBs
+			}
+		case "tf32":
+			// TF32 Tensor Core peak is half of FP16 Tensor Core peak on Ampere/Hopper/Blackwell.
+			peakTFLOPS = spec.PeakFP16TFLOPS * 0.5
+			if peakTFLOPS < spec.PeakFP32TFLOPS {
+				peakTFLOPS = spec.PeakFP32TFLOPS
+			}
+			if spec.PeakHBMBandwidthGBs > 0 {
+				ridge = peakTFLOPS * 1000.0 / spec.PeakHBMBandwidthGBs
+			}
+		case "fp64":
+			peakTFLOPS = spec.PeakFP32TFLOPS * 0.5
+			if spec.PeakHBMBandwidthGBs > 0 {
 				ridge = peakTFLOPS * 1000.0 / spec.PeakHBMBandwidthGBs
 			}
 		}
@@ -396,8 +565,8 @@ func buildRooflineSummary(tr *trace.Trace, idx *correlate.Index, gpuIncluded []b
 		mfuWeightSum += mfuPct * a.totalUs
 
 		points = append(points, RooflinePoint{
-			KernelName:           a.key.kernelName,
-			OwnerOp:              a.key.ownerOp,
+			KernelName:           tr.Strings.Get(a.key.kernNameID),
+			OwnerOp:              tr.Strings.Get(a.key.opNameID),
 			Precision:            a.key.precision,
 			Calls:                a.calls,
 			TotalUs:              sanitizeFloat(a.totalUs),
@@ -410,15 +579,15 @@ func buildRooflineSummary(tr *trace.Trace, idx *correlate.Index, gpuIncluded []b
 			BandwidthUtilPct:     sanitizeFloat(bwPct),
 			RoofTFLOPS:           sanitizeFloat(roofTFLOPS),
 			Bound:                bound,
-			InputDimsSample:      a.dimsSamp,
+			InputDimsSample:      tr.Strings.Get(a.dimsID),
 		})
 	}
 
-	sort.Slice(points, func(i, j int) bool {
-		if points[i].TotalUs != points[j].TotalUs {
-			return points[i].TotalUs > points[j].TotalUs
+	slices.SortFunc(points, func(a, b RooflinePoint) int {
+		if c := cmp.Compare(b.TotalUs, a.TotalUs); c != 0 {
+			return c
 		}
-		return points[i].KernelName < points[j].KernelName
+		return cmp.Compare(a.KernelName, b.KernelName)
 	})
 
 	weightedTFLOPS := 0.0
@@ -434,7 +603,7 @@ func buildRooflineSummary(tr *trace.Trace, idx *correlate.Index, gpuIncluded []b
 
 	return RooflineSummary{
 		HasRoofline:       true,
-		GPU:               spec,
+		GPU:               primarySpec,
 		AnalyzedKernels:   len(points),
 		ComputeBoundCount: compBound,
 		MemoryBoundCount:  memBound,
@@ -447,23 +616,49 @@ func buildRooflineSummary(tr *trace.Trace, idx *correlate.Index, gpuIncluded []b
 	}
 }
 
+// resolveKernelPrecision prefers exact PyTorch cpu_op "Input type" when available (P1-2),
+// refining FP32 inputs executed on TF32 Tensor Core kernels, and falls back to symbol inspection.
+func resolveKernelPrecision(inputDtype trace.InputDtype, kernelName, opName string) (string, float64) {
+	if inputDtype != trace.DtypeUnknown {
+		switch inputDtype {
+		case trace.DtypeFP8:
+			return "fp8", 1.0
+		case trace.DtypeBF16:
+			return "bf16", 2.0
+		case trace.DtypeFP16:
+			return "fp16", 2.0
+		case trace.DtypeFP64:
+			return "fp64", 8.0
+		case trace.DtypeFP32:
+			lk := strings.ToLower(kernelName)
+			if strings.Contains(lk, "tf32") || strings.Contains(lk, "s168") {
+				return "tf32", 4.0
+			}
+			return "fp32", 4.0
+		}
+	}
+	return inferKernelPrecision(kernelName, opName)
+}
+
 func inferKernelPrecision(kernelName, opName string) (string, float64) {
 	lk := strings.ToLower(kernelName)
 	switch {
 	case strings.Contains(lk, "fp8") || strings.Contains(lk, "e4m3") || strings.Contains(lk, "e5m2"):
 		return "fp8", 1.0
-	case strings.Contains(lk, "bf16") || strings.Contains(lk, "bfloat16"):
+	case strings.Contains(lk, "bf16") || strings.Contains(lk, "bfloat16") ||
+		strings.Contains(lk, "nvjet_bsh") || strings.Contains(lk, "nvjet_bss") || strings.Contains(lk, "nvjet_bsb"):
 		return "bf16", 2.0
 	case strings.Contains(lk, "fp16") || strings.Contains(lk, "f16") || strings.Contains(lk, "half") ||
-		strings.Contains(lk, "h884") || strings.Contains(lk, "h168") || strings.Contains(lk, "s168") ||
-		strings.Contains(lk, "nvjet_hsh") || strings.Contains(lk, "nvjet_hss") || strings.Contains(lk, "hgemm"):
+		strings.Contains(lk, "h884") || strings.Contains(lk, "h168") ||
+		strings.Contains(lk, "nvjet_hsh") || strings.Contains(lk, "nvjet_hss") || strings.Contains(lk, "nvjet_tst") || strings.Contains(lk, "hgemm"):
 		return "fp16", 2.0
+	case strings.Contains(lk, "tf32") || strings.Contains(lk, "s168"):
+		return "tf32", 4.0
+	case strings.Contains(lk, "fp64") || strings.Contains(lk, "f64") || strings.Contains(lk, "dgemm"):
+		return "fp64", 8.0
 	case strings.Contains(lk, "fp32") || strings.Contains(lk, "f32") || strings.Contains(lk, "sgemm") || strings.Contains(lk, "float"):
 		return "fp32", 4.0
-	case strings.Contains(lk, "fp64") || strings.Contains(lk, "f64") || strings.Contains(lk, "dgemm"):
-		return "fp32", 8.0
 	default:
-		// Triton or generic GEMM/attention kernels without explicit dtype tag default to FP16 if attention, else FP32.
 		if strings.Contains(strings.ToLower(opName), "attention") {
 			return "fp16", 2.0
 		}
@@ -472,7 +667,7 @@ func inferKernelPrecision(kernelName, opName string) (string, float64) {
 }
 
 // estimateOpFLOPsAndBytes parses Kineto's "Input Dims" JSON array string (e.g. "[[3072, 512], [512, 2048]]")
-// and returns (FLOPs, memoryBytes, ok) for core DL/LLM operators.
+// and returns (FLOPs, memoryBytes, ok) using overflow-safe float64 math (P1-3).
 func estimateOpFLOPsAndBytes(opName, dimsStr string, elemBytes float64) (float64, float64, bool) {
 	dims := parseInputDims(dimsStr)
 	if len(dims) == 0 {
@@ -485,8 +680,9 @@ func estimateOpFLOPsAndBytes(opName, dimsStr string, elemBytes float64) (float64
 			m, k := dims[0][0], dims[0][1]
 			k2, n := dims[1][0], dims[1][1]
 			if m > 0 && k > 0 && n > 0 && k == k2 {
-				flops := 2.0 * float64(m) * float64(n) * float64(k)
-				bytes := elemBytes * float64(m*k+k*n+m*n)
+				fm, fk, fn := float64(m), float64(k), float64(n)
+				flops := 2.0 * fm * fn * fk
+				bytes := elemBytes * (fm*fk + fk*fn + fm*fn)
 				return flops, bytes, true
 			}
 		}
@@ -497,12 +693,13 @@ func estimateOpFLOPsAndBytes(opName, dimsStr string, elemBytes float64) (float64
 			m, k := dims[1][0], dims[1][1]
 			k2, n := dims[2][0], dims[2][1]
 			if m > 0 && k > 0 && n > 0 && k == k2 {
-				flops := 2.0 * float64(m) * float64(n) * float64(k)
-				biasElems := prodDims(dims[0])
+				fm, fk, fn := float64(m), float64(k), float64(n)
+				flops := 2.0 * fm * fn * fk
+				biasElems := prodDimsFloat(dims[0])
 				if biasElems <= 0 {
-					biasElems = n
+					biasElems = fn
 				}
-				bytes := elemBytes * float64(m*k+k*n+m*n+biasElems)
+				bytes := elemBytes * (fm*fk + fk*fn + fm*fn + biasElems)
 				return flops, bytes, true
 			}
 		}
@@ -513,8 +710,9 @@ func estimateOpFLOPsAndBytes(opName, dimsStr string, elemBytes float64) (float64
 			b, m, k := dims[0][0], dims[0][1], dims[0][2]
 			b2, k2, n := dims[1][0], dims[1][1], dims[1][2]
 			if b > 0 && m > 0 && k > 0 && n > 0 && b == b2 && k == k2 {
-				flops := 2.0 * float64(b) * float64(m) * float64(n) * float64(k)
-				bytes := elemBytes * float64(b) * float64(m*k+k*n+m*n)
+				fb, fm, fk, fn := float64(b), float64(m), float64(k), float64(n)
+				flops := 2.0 * fb * fm * fn * fk
+				bytes := elemBytes * fb * (fm*fk + fk*fn + fm*fn)
 				return flops, bytes, true
 			}
 		}
@@ -523,11 +721,12 @@ func estimateOpFLOPsAndBytes(opName, dimsStr string, elemBytes float64) (float64
 		// dims = [[..., K], [N, K], [optional bias]]
 		if len(dims) >= 2 && len(dims[0]) >= 2 && len(dims[1]) == 2 {
 			k := dims[0][len(dims[0])-1]
-			m := prodDims(dims[0][:len(dims[0])-1])
+			fm := prodDimsFloat(dims[0][:len(dims[0])-1])
 			n, k2 := dims[1][0], dims[1][1]
-			if m > 0 && k > 0 && n > 0 && k == k2 {
-				flops := 2.0 * float64(m) * float64(n) * float64(k)
-				bytes := elemBytes * float64(m*k+n*k+m*n)
+			if fm > 0 && k > 0 && n > 0 && k == k2 {
+				fk, fn := float64(k), float64(n)
+				flops := 2.0 * fm * fn * fk
+				bytes := elemBytes * (fm*fk + fn*fk + fm*fn)
 				return flops, bytes, true
 			}
 		}
@@ -540,20 +739,24 @@ func estimateOpFLOPsAndBytes(opName, dimsStr string, elemBytes float64) (float64
 			k2 := b[len(b)-2]
 			n := b[len(b)-1]
 			if m > 0 && k > 0 && n > 0 && k == k2 {
-				batchA := prodDims(a[:len(a)-2])
-				if batchA <= 0 {
+				baDims := a[:len(a)-2]
+				bbDims := b[:len(b)-2]
+				batchA := prodDimsFloat(baDims)
+				if len(baDims) == 0 {
 					batchA = 1
 				}
-				batchB := prodDims(b[:len(b)-2])
-				if batchB <= 0 {
+				batchB := prodDimsFloat(bbDims)
+				if len(bbDims) == 0 {
 					batchB = 1
 				}
-				batch := batchA
-				if batchB > batch {
-					batch = batchB
+				// P2-4: Exact elementwise broadcasted batch product for 4D+ matmul (e.g. [2,1,M,K] x [1,4,K,N] -> 8).
+				batchOut, bOK := broadcastBatchProduct(baDims, bbDims)
+				if !bOK || batchA <= 0 || batchB <= 0 {
+					return 0, 0, false
 				}
-				flops := 2.0 * float64(batch) * float64(m) * float64(n) * float64(k)
-				bytes := elemBytes * (float64(batchA*m*k) + float64(batchB*k*n) + float64(batch*m*n))
+				fm, fk, fn := float64(m), float64(k), float64(n)
+				flops := 2.0 * batchOut * fm * fn * fk
+				bytes := elemBytes * (batchA*fm*fk + batchB*fk*fn + batchOut*fm*fn)
 				return flops, bytes, true
 			}
 		}
@@ -568,102 +771,146 @@ func estimateOpFLOPsAndBytes(opName, dimsStr string, elemBytes float64) (float64
 		"aten::_scaled_dot_product_efficient_attention_backward",
 		"aten::_efficient_attention_backward",
 		"aten::_flash_attention_backward":
-		// Locate Q and K 4D shapes.
-		var q, k []int64
+		// Collect up to first 4 4D tensor shapes.
+		var shapes4D [4][]int64
+		n4D := 0
 		for _, d := range dims {
 			if len(d) == 4 && d[0] > 0 && d[1] > 0 && d[2] > 0 && d[3] > 0 {
-				if q == nil {
-					q = d
-				} else if k == nil {
-					k = d
+				shapes4D[n4D] = d
+				n4D++
+				if n4D == 4 {
 					break
 				}
 			}
 		}
-		if q != nil {
-			if k == nil {
-				k = q
+		if n4D > 0 {
+			isBwd := strings.HasSuffix(opName, "_backward")
+			var q, k []int64
+			// P1-4: For *_backward attention ops, inputs are [dO, Q, K, V, ...] so skip dO (shapes4D[0])!
+			if isBwd && n4D >= 3 {
+				q = shapes4D[1]
+				k = shapes4D[2]
+			} else {
+				q = shapes4D[0]
+				if n4D >= 2 {
+					k = shapes4D[1]
+				} else {
+					k = q
+				}
 			}
-			var b, h, sq, sk, d int64
-			// aten::_efficient_attention_* uses [B, S, H, D]; aten::_scaled_dot_product_* uses [B, H, S, D].
+			var b, h, hkv, sq, sk, d int64
+			// aten::_efficient_attention_* / _flash_attention_* use [B, S, H, D]; aten::_scaled_dot_product_* use [B, H, S, D].
 			if strings.Contains(opName, "_efficient_attention_") || strings.Contains(opName, "_flash_attention_") {
 				b, sq, h, d = q[0], q[1], q[2], q[3]
-				sk = k[1]
+				sk, hkv = k[1], k[2]
 			} else {
 				b, h, sq, d = q[0], q[1], q[2], q[3]
-				sk = k[2]
+				hkv, sk = k[1], k[2]
+			}
+			if hkv <= 0 {
+				hkv = h
 			}
 			if b > 0 && h > 0 && sq > 0 && sk > 0 && d > 0 {
-				isBwd := strings.HasSuffix(opName, "_backward")
-				// Forward: 4*B*H*Sq*Sk*D FLOPs, IO-aware Flash/MemEff reads Q,K,V and writes O.
-				// Backward: ~10*B*H*Sq*Sk*D FLOPs (2.5x fwd), reads Q,K,V,O,dO and writes dQ,dK,dV.
+				fb, fh, fhkv, fsq, fsk, fd := float64(b), float64(h), float64(hkv), float64(sq), float64(sk), float64(d)
 				if isBwd {
-					flops := 10.0 * float64(b) * float64(h) * float64(sq) * float64(sk) * float64(d)
-					bytes := elemBytes * float64(b*h*d) * float64(4*sq+4*sk)
+					flops := 10.0 * fb * fh * fsq * fsk * fd
+					// Reads Q,O,dO and writes dQ (4*Hq*Sq); reads K,V and writes dK,dV (4*Hkv*Sk).
+					bytes := elemBytes * fb * fd * (4.0*fh*fsq + 4.0*fhkv*fsk)
 					return flops, bytes, true
 				}
-				flops := 4.0 * float64(b) * float64(h) * float64(sq) * float64(sk) * float64(d)
-				bytes := elemBytes * float64(b*h*d) * float64(2*sq+2*sk)
+				flops := 4.0 * fb * fh * fsq * fsk * fd
+				// Reads Q, writes O (2*Hq*Sq); reads K,V (2*Hkv*Sk).
+				bytes := elemBytes * fb * fd * (2.0*fh*fsq + 2.0*fhkv*fsk)
 				return flops, bytes, true
 			}
 		}
 
 	case "aten::native_layer_norm", "aten::layer_norm", "aten::rms_norm":
-		if n := prodDims(dims[0]); n > 0 {
-			flops := 7.0 * float64(n)
-			bytes := elemBytes * 2.0 * float64(n)
-			return flops, bytes, true
+		if fn := prodDimsFloat(dims[0]); fn > 0 {
+			return 7.0 * fn, elemBytes * 2.0 * fn, true
 		}
 
 	case "aten::add", "aten::add_", "aten::mul", "aten::mul_", "aten::sub", "aten::div":
-		if n := prodDims(dims[0]); n > 0 {
+		if fn := prodDimsFloat(dims[0]); fn > 0 {
 			tensorCount := 2.0
-			if len(dims) >= 2 && prodDims(dims[1]) == n {
+			if len(dims) >= 2 && prodDimsFloat(dims[1]) == fn {
 				tensorCount = 3.0
 			}
-			return float64(n), elemBytes * tensorCount * float64(n), true
+			return fn, elemBytes * tensorCount * fn, true
 		}
 
 	case "aten::gelu", "aten::silu", "aten::relu", "aten::relu_", "aten::native_dropout", "aten::_softmax":
-		if n := prodDims(dims[0]); n > 0 {
+		if fn := prodDimsFloat(dims[0]); fn > 0 {
 			flopsPerElem := 1.0
 			if opName == "aten::gelu" || opName == "aten::silu" || opName == "aten::_softmax" {
 				flopsPerElem = 4.0
 			}
-			return flopsPerElem * float64(n), elemBytes * 2.0 * float64(n), true
+			return flopsPerElem * fn, elemBytes * 2.0 * fn, true
 		}
 	}
 
 	return 0, 0, false
 }
 
-// parseInputDims parses nested integer lists like "[[3072, 512], [512, 2048], []]".
+// broadcastBatchProduct computes the NumPy/PyTorch broadcasted batch product of two batch prefixes.
+func broadcastBatchProduct(a, b []int64) (float64, bool) {
+	maxLen := len(a)
+	if len(b) > maxLen {
+		maxLen = len(b)
+	}
+	prod := 1.0
+	for i := 0; i < maxLen; i++ {
+		da := int64(1)
+		if idxA := len(a) - 1 - i; idxA >= 0 {
+			da = a[idxA]
+		}
+		db := int64(1)
+		if idxB := len(b) - 1 - i; idxB >= 0 {
+			db = b[idxB]
+		}
+		if da <= 0 || db <= 0 {
+			return 0, false
+		}
+		if da != db && da != 1 && db != 1 {
+			return 0, false
+		}
+		d := da
+		if db > d {
+			d = db
+		}
+		prod *= float64(d)
+	}
+	return prod, true
+}
+
+// parseInputDims parses nested integer lists like "[[3072, 512], [512, 2048], []]"
+// using stack-backed backing storage for typical <=16-int shapes.
 func parseInputDims(s string) [][]int64 {
-	var out [][]int64
-	var cur []int64
+	var flatBuf [32]int64
+	flat := flatBuf[:0]
+	var outBuf [8][]int64
+	out := outBuf[:0]
+
 	inSub := false
+	subStart := 0
 	numStart := -1
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		switch {
 		case c == '[':
-			if inSub {
-				// deeper nesting not expected; ignore
-			} else if i > 0 {
+			if !inSub && i > 0 {
 				inSub = true
-				cur = cur[:0]
+				subStart = len(flat)
 			}
 		case c == ']':
 			if numStart >= 0 && inSub {
 				if v, err := strconv.ParseInt(s[numStart:i], 10, 64); err == nil {
-					cur = append(cur, v)
+					flat = append(flat, v)
 				}
 				numStart = -1
 			}
 			if inSub {
-				cp := make([]int64, len(cur))
-				copy(cp, cur)
-				out = append(out, cp)
+				out = append(out, flat[subStart:len(flat):len(flat)])
 				inSub = false
 			}
 		case (c >= '0' && c <= '9') || c == '-':
@@ -673,7 +920,7 @@ func parseInputDims(s string) [][]int64 {
 		default:
 			if numStart >= 0 && inSub {
 				if v, err := strconv.ParseInt(s[numStart:i], 10, 64); err == nil {
-					cur = append(cur, v)
+					flat = append(flat, v)
 				}
 				numStart = -1
 			}
@@ -682,19 +929,16 @@ func parseInputDims(s string) [][]int64 {
 	return out
 }
 
-func prodDims(d []int64) int64 {
+func prodDimsFloat(d []int64) float64 {
 	if len(d) == 0 {
 		return 0
 	}
-	var p int64 = 1
+	p := 1.0
 	for _, v := range d {
 		if v <= 0 {
 			return 0
 		}
-		if p > math.MaxInt64/v {
-			return 0
-		}
-		p *= v
+		p *= float64(v)
 	}
 	return p
 }

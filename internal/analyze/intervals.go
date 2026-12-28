@@ -1,6 +1,9 @@
 package analyze
 
-import "sort"
+import (
+	"cmp"
+	"slices"
+)
 
 // Interval represents a half-open time interval [Start, End) in microseconds.
 type Interval struct {
@@ -26,12 +29,15 @@ func MergeIntervals(in []Interval) []Interval {
 		return nil
 	}
 
-	sort.Slice(work, func(i, j int) bool {
-		if work[i].Start != work[j].Start {
-			return work[i].Start < work[j].Start
+	cmpIV := func(a, b Interval) int {
+		if c := cmp.Compare(a.Start, b.Start); c != 0 {
+			return c
 		}
-		return work[i].End < work[j].End
-	})
+		return cmp.Compare(a.End, b.End)
+	}
+	if !slices.IsSortedFunc(work, cmpIV) {
+		slices.SortFunc(work, cmpIV)
+	}
 
 	out := work[:1]
 	for i := 1; i < len(work); i++ {
@@ -130,7 +136,8 @@ func SubtractIntervals(base, sub []Interval) []Interval {
 	return out
 }
 
-// UnionTwo computes the exact union of two already-merged interval slices.
+// UnionTwo computes the exact union of two already-merged (sorted, disjoint) interval slices
+// in O(|a| + |b|) time without re-sorting.
 func UnionTwo(a, b []Interval) []Interval {
 	if len(a) == 0 {
 		return b
@@ -138,10 +145,41 @@ func UnionTwo(a, b []Interval) []Interval {
 	if len(b) == 0 {
 		return a
 	}
-	combined := make([]Interval, 0, len(a)+len(b))
-	combined = append(combined, a...)
-	combined = append(combined, b...)
-	return MergeIntervals(combined)
+	out := make([]Interval, 0, len(a)+len(b))
+	i, j := 0, 0
+	push := func(iv Interval) {
+		if iv.End <= iv.Start {
+			return
+		}
+		if len(out) == 0 {
+			out = append(out, iv)
+			return
+		}
+		last := &out[len(out)-1]
+		if iv.Start <= last.End {
+			if iv.End > last.End {
+				last.End = iv.End
+			}
+		} else {
+			out = append(out, iv)
+		}
+	}
+	for i < len(a) && j < len(b) {
+		if a[i].Start < b[j].Start || (a[i].Start == b[j].Start && a[i].End <= b[j].End) {
+			push(a[i])
+			i++
+		} else {
+			push(b[j])
+			j++
+		}
+	}
+	for ; i < len(a); i++ {
+		push(a[i])
+	}
+	for ; j < len(b); j++ {
+		push(b[j])
+	}
+	return out
 }
 
 // IntersectIntervals computes the exact interval intersection (a ∩ b) in O(|a| + |b|)

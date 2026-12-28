@@ -522,3 +522,109 @@ func TestWave4BOccupancyLongestSampleSubpartitionAndOverflow(t *testing.T) {
 		t.Fatalf("P1-4: expected longest invocation grid=[160,1,1] (100%% wave eff), got %+v", rep.Kernels[0])
 	}
 }
+
+func TestWave5BRooflineAndClipRegressions(t *testing.T) {
+	// P0-1: aten::linear -> child aten::t (no Input Dims, 10us transpose) + child aten::addmm (2000us GEMM)
+	// MUST NOT double-count FLOPs or produce >10,000% MFU!
+	p01JSON := `{
+		"deviceProperties":[{"id":0,"name":"Tesla T4","computeMajor":7,"computeMinor":5,"numSms":40,"maxThreadsPerMultiprocessor":1024,"regsPerMultiprocessor":65536,"sharedMemPerMultiprocessor":65536,"warpSize":32}],
+		"traceEvents":[
+			{"ph":"X","cat":"cpu_op","name":"aten::linear","pid":1,"tid":1,"ts":100,"dur":2500,"args":{"Input Dims":[[2048,4096],[4096,4096],[4096]],"Input type":["c10::Half","c10::Half","c10::Half"]}},
+			{"ph":"X","cat":"cpu_op","name":"aten::t","pid":1,"tid":1,"ts":110,"dur":20},
+			{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":115,"dur":5,"args":{"correlation":1}},
+			{"ph":"X","cat":"kernel","name":"copy_transpose_fp16_kernel","pid":0,"tid":7,"ts":120,"dur":10,"args":{"device":0,"stream":7,"correlation":1}},
+			{"ph":"X","cat":"cpu_op","name":"aten::addmm","pid":1,"tid":1,"ts":200,"dur":100,"args":{"Input Dims":[[4096],[2048,4096],[4096,4096]],"Input type":["c10::Half","c10::Half","c10::Half"]}},
+			{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":210,"dur":10,"args":{"correlation":2}},
+			{"ph":"X","cat":"kernel","name":"turing_fp16_gemm","pid":0,"tid":7,"ts":220,"dur":2000,"args":{"device":0,"stream":7,"correlation":2}}
+		]
+	}`
+	tr01, err := parser.ParseReader(strings.NewReader(p01JSON))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep01 := Analyze(tr01, DefaultOptions())
+	wantFlops := 2.0 * 2048 * 4096 * 4096
+	if len(rep01.Roofline.Points) != 1 || math.Abs(rep01.Roofline.TotalFLOPs-wantFlops)/wantFlops > 1e-6 {
+		t.Fatalf("P0-1: expected 1 roofline point with exact FLOPs=%.3e, got n=%d flops=%.3e points=%+v",
+			wantFlops, len(rep01.Roofline.Points), rep01.Roofline.TotalFLOPs, rep01.Roofline.Points)
+	}
+	if rep01.Roofline.Points[0].HardwareMFUPct > 100.0 {
+		t.Fatalf("P0-1: unrealistic MFU %.1f%%", rep01.Roofline.Points[0].HardwareMFUPct)
+	}
+
+	// P0-2: Blackwell B200 (sm_100) FP8 kernel must use 2x FP16 peak = 4500 TFLOPS (NOT 2250!).
+	b200JSON := `{
+		"deviceProperties":[{"id":0,"name":"NVIDIA B200","computeMajor":10,"computeMinor":0,"numSms":148,"maxThreadsPerMultiprocessor":2048,"regsPerMultiprocessor":65536,"sharedMemPerMultiprocessor":233472,"warpSize":32}],
+		"traceEvents":[
+			{"ph":"X","cat":"cpu_op","name":"aten::mm","pid":1,"tid":1,"ts":10,"dur":100,"args":{"Input Dims":[[4096,4096],[4096,4096]],"Input type":["c10::Float8_e4m3fn","c10::Float8_e4m3fn"]}},
+			{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":20,"dur":10,"args":{"correlation":1}},
+			{"ph":"X","cat":"kernel","name":"cutlass_fp8_e4m3_gemm_nt","pid":0,"tid":7,"ts":30,"dur":50,"args":{"device":0,"stream":7,"correlation":1}}
+		]
+	}`
+	trB200, _ := parser.ParseReader(strings.NewReader(b200JSON))
+	repB200 := Analyze(trB200, DefaultOptions())
+	if !repB200.Roofline.HasRoofline || repB200.Roofline.GPU.ComputeCapNum != 100 || math.Abs(repB200.Roofline.Points[0].RoofTFLOPS-4500.0) > 1.0 {
+		t.Fatalf("P0-2: B200 sm_100 FP8 roof = %.1f (ccNum=%d), want 4500.0", repB200.Roofline.Points[0].RoofTFLOPS, repB200.Roofline.GPU.ComputeCapNum)
+	}
+
+	// P1-2: Hopper nvjet_bsh (BF16) and ampere_s1688gemm_tf32 (TF32) precision classification.
+	prec, eb := inferKernelPrecision("nvjet_bsh_128x128_64x4_2x1_v_bz_TNT", "aten::mm")
+	if prec != "bf16" || eb != 2.0 {
+		t.Fatalf("P1-2: nvjet_bsh -> (%s, %v), want (bf16, 2)", prec, eb)
+	}
+	prec2, eb2 := inferKernelPrecision("ampere_s1688gemm_tf32_128x128_ldg8_tn", "aten::mm")
+	if prec2 != "tf32" || eb2 != 4.0 {
+		t.Fatalf("P1-2: ampere_s1688gemm_tf32 -> (%s, %v), want (tf32, 4)", prec2, eb2)
+	}
+	prec3, eb3 := inferKernelPrecision("dgemm_nn", "aten::mm")
+	if prec3 != "fp64" || eb3 != 8.0 {
+		t.Fatalf("P1-2: dgemm -> (%s, %v), want (fp64, 8)", prec3, eb3)
+	}
+
+	// P1-3: Huge dimensions must compute bytes in float64 without int64 wraparound!
+	flHuge, byHuge, okHuge := estimateOpFLOPsAndBytes("aten::mm", "[[4294967296, 4294967296], [4294967296, 1]]", 2.0)
+	if !okHuge || byHuge < 1e18 || flHuge/byHuge > 10.0 {
+		t.Fatalf("P1-3: int64 wrap in bytes! flops=%.3e bytes=%.3e ai=%.3e", flHuge, byHuge, flHuge/byHuge)
+	}
+
+	// P1-4: Attention backward with Sq=16, Sk=1024, Hq=8, Hkv=2 (GQA) must read Q,K from 2nd & 3rd 4D tensors!
+	flBwd, byBwd, okBwd := estimateOpFLOPsAndBytes(
+		"aten::_efficient_attention_backward",
+		"[[2,16,8,64],[2,16,8,64],[2,1024,2,64],[2,1024,2,64]]",
+		2.0,
+	)
+	wantFlBwd := 10.0 * 2 * 8 * 16 * 1024 * 64
+	wantByBwd := 2.0 * 2 * 64 * (4.0*8*16 + 4.0*2*1024)
+	if !okBwd || math.Abs(flBwd-wantFlBwd)/wantFlBwd > 1e-6 || math.Abs(byBwd-wantByBwd)/wantByBwd > 1e-6 {
+		t.Fatalf("P1-4: bwd attention got (flops=%.3e, bytes=%.3e), want (%.3e, %.3e)", flBwd, byBwd, wantFlBwd, wantByBwd)
+	}
+
+	// P2-4: A100-SXM4-40GB must match 1555 GB/s (40GB) rather than 2039 GB/s (80GB SXM);
+	// 4D+ broadcasted matmul [2,1,16,32] x [1,4,32,64] must use broadcast batch 8!
+	sp40, ok40 := ResolveGPUSpec(&trace.DeviceProperty{Name: "NVIDIA A100-SXM4-40GB", ComputeMajor: 8, ComputeMinor: 0})
+	if !ok40 || sp40.PeakHBMBandwidthGBs != 1555.0 {
+		t.Fatalf("P2-4: A100-SXM4-40GB BW = %.1f, want 1555.0", sp40.PeakHBMBandwidthGBs)
+	}
+	flMM, _, okMM := estimateOpFLOPsAndBytes("aten::matmul", "[[2,1,16,32],[1,4,32,64]]", 2.0)
+	if !okMM || math.Abs(flMM-2.0*8*16*64*32) > 1.0 {
+		t.Fatalf("P2-4: 4D broadcast matmul flops = %.1f, want %.1f", flMM, 2.0*8*16*64*32)
+	}
+
+	// P1-10: Warmup kernel launched in Step 1 executing during Step 2 must NOT inflate Step 2 KernelCount!
+	stepLeakJSON := `{"traceEvents":[
+		{"ph":"X","cat":"user_annotation","name":"ProfilerStep#1","pid":1,"tid":1,"ts":100,"dur":500},
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":550,"dur":10,"args":{"correlation":1}},
+		{"ph":"X","cat":"kernel","name":"warmup_spill","pid":0,"tid":7,"ts":1050,"dur":200,"args":{"device":0,"stream":7,"correlation":1}},
+		{"ph":"X","cat":"user_annotation","name":"ProfilerStep#2","pid":1,"tid":1,"ts":1000,"dur":1000},
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":1100,"dur":10,"args":{"correlation":2}},
+		{"ph":"X","cat":"kernel","name":"step2_kernel","pid":0,"tid":7,"ts":1300,"dur":300,"args":{"device":0,"stream":7,"correlation":2}}
+	]}`
+	trStep, _ := parser.ParseReader(strings.NewReader(stepLeakJSON))
+	optsClip := DefaultOptions()
+	optsClip.ClipToSteps = true
+	optsClip.SkipWarmupSteps = 1
+	repStep := Analyze(trStep, optsClip)
+	if len(repStep.Kernels) != 1 || repStep.Steps.Steps[0].KernelCount != 1 {
+		t.Fatalf("P1-10: clipped Step 2 KernelCount = %d (Kernels=%d), want 1", repStep.Steps.Steps[0].KernelCount, len(repStep.Kernels))
+	}
+}

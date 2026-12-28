@@ -1,7 +1,9 @@
 package correlate
 
 import (
+	"cmp"
 	"math"
+	"slices"
 	"sort"
 
 	"github.com/LynPtl/pt-go-kinetodiff/internal/trace"
@@ -72,9 +74,11 @@ func Build(tr *trace.Trace) *Index {
 	// and spill to corrMulti only when a correlation ID collides (e.g., merged multi-rank traces).
 	corrFirst := make(map[int64]int32, n/4)
 	var corrMulti map[int64][]int32
-	extByPID := make(map[pidExtKey]int32, n/4)
-	extFirst := make(map[int64]int32, n/4)
+	// Lazily build External ID maps ONLY if an unattributed GPU event needs fallback (P1-1).
+	var extByPID map[pidExtKey]int32
+	var extFirst map[int64]int32
 	var extMulti map[int64][]int32
+	extBuilt := false
 
 	hostPIDSet := make(map[int64]struct{}, 4)
 	gpuDevSet := make(map[int32]struct{}, 4)
@@ -142,32 +146,50 @@ func Build(tr *trace.Trace) *Index {
 		return idx.sortedThreadKeys[i].TID < idx.sortedThreadKeys[j].TID
 	})
 
-	// Step 2: Reconstruct per-thread CPU containment tree via sweep-line stack.
+	// Step 2: Reconstruct per-thread CPU containment tree via sweep-line stack
+	// using L1-resident stack slots for exact child interval union (zero map allocs).
+	type stackEntry struct {
+		evIdx        int32
+		childSum     float64
+		lastChildEnd float64
+		hasChild     bool
+	}
 	events := tr.Events
+	stack := make([]stackEntry, 0, 64)
+
 	for _, key := range idx.sortedThreadKeys {
 		spans := idx.ThreadSpans[key]
-		sort.Slice(spans, func(a, b int) bool {
-			ea := &events[spans[a]]
-			eb := &events[spans[b]]
-			if ea.TS != eb.TS {
-				return ea.TS < eb.TS
+		cmpSpan := func(a, b int32) int {
+			ea := &events[a]
+			eb := &events[b]
+			if c := cmp.Compare(ea.TS, eb.TS); c != 0 {
+				return c
 			}
-			if ea.Dur != eb.Dur {
-				return ea.Dur > eb.Dur // enclosing span first
+			if c := cmp.Compare(eb.Dur, ea.Dur); c != 0 { // enclosing span first
+				return c
 			}
-			pa := kindNestPriority(ea.Kind)
-			pb := kindNestPriority(eb.Kind)
-			if pa != pb {
-				return pa < pb
+			if c := cmp.Compare(kindNestPriority(ea.Kind), kindNestPriority(eb.Kind)); c != 0 {
+				return c
 			}
-			return spans[a] < spans[b]
-		})
+			return cmp.Compare(a, b)
+		}
+		if !slices.IsSortedFunc(spans, cmpSpan) {
+			slices.SortFunc(spans, cmpSpan)
+		}
 
-		stack := make([]int32, 0, 32)
-		childSum := make(map[int32]float64, len(spans)/2)
-		lastChildEnd := make(map[int32]float64, len(spans)/2)
+		stack = stack[:0]
 		prefMax := make([]float64, len(spans))
 		runMax := math.Inf(-1)
+
+		popTop := func() {
+			top := &stack[len(stack)-1]
+			self := events[top.evIdx].Dur - top.childSum
+			if self < 0 {
+				self = 0
+			}
+			idx.SelfTimeUs[top.evIdx] = self
+			stack = stack[:len(stack)-1]
+		}
 
 		for si, evIdx := range spans {
 			ev := &events[evIdx]
@@ -182,33 +204,34 @@ func Build(tr *trace.Trace) *Index {
 			// pop top unless top has strictly higher nesting priority (e.g., cpu_op enclosing 0-dur launch).
 			evEnd := ev.End()
 			for len(stack) > 0 {
-				topIdx := stack[len(stack)-1]
+				topIdx := stack[len(stack)-1].evIdx
 				top := &events[topIdx]
 				topEnd := top.End()
 				if topEnd < ev.TS-1e-9 {
-					stack = stack[:len(stack)-1]
+					popTop()
 					continue
 				}
 				if math.Abs(topEnd-ev.TS) <= 1e-9 {
 					if ev.Dur > 0 || top.Dur > 0 {
-						stack = stack[:len(stack)-1]
+						popTop()
 						continue
 					}
 					if kindNestPriority(top.Kind) >= kindNestPriority(ev.Kind) {
-						stack = stack[:len(stack)-1]
+						popTop()
 						continue
 					}
 				}
 				// Non-enclosing overlap: if ev extends meaningfully beyond top.End, top is an overlapping sibling, not a parent.
 				if evEnd > topEnd+1e-6 && ev.Dur > 0 {
-					stack = stack[:len(stack)-1]
+					popTop()
 					continue
 				}
 				break
 			}
 
 			if len(stack) > 0 {
-				parent := stack[len(stack)-1]
+				pSlot := &stack[len(stack)-1]
+				parent := pSlot.evIdx
 				idx.ParentIdx[evIdx] = parent
 				// Compute exact interval union of direct children to prevent double-counting overlapping siblings.
 				childStart := ev.TS
@@ -220,14 +243,15 @@ func Build(tr *trace.Trace) *Index {
 					childEnd = pEnd
 				}
 				if childEnd > childStart {
-					if prevEnd, ok := lastChildEnd[parent]; ok && childStart < prevEnd {
-						if childEnd > prevEnd {
-							childSum[parent] += childEnd - prevEnd
-							lastChildEnd[parent] = childEnd
+					if pSlot.hasChild && childStart < pSlot.lastChildEnd {
+						if childEnd > pSlot.lastChildEnd {
+							pSlot.childSum += childEnd - pSlot.lastChildEnd
+							pSlot.lastChildEnd = childEnd
 						}
 					} else {
-						childSum[parent] += childEnd - childStart
-						lastChildEnd[parent] = childEnd
+						pSlot.childSum += childEnd - childStart
+						pSlot.lastChildEnd = childEnd
+						pSlot.hasChild = true
 					}
 				}
 			}
@@ -235,16 +259,11 @@ func Build(tr *trace.Trace) *Index {
 			// Determine nearest owning cpu_op (or annotation/python fallback).
 			if ev.Kind == trace.KindCPUOp {
 				idx.OwnerCPUOp[evIdx] = evIdx
-				// Leaf-most cpu_op on this PID overwrites extByPID because children are visited after parents.
-				if ev.HasExternalID() {
-					k := pidExtKey{pid: ev.PID, extID: ev.ExternalID}
-					extByPID[k] = evIdx
-				}
 			} else {
 				owner := int32(-1)
 				fallback := int32(-1)
 				for s := len(stack) - 1; s >= 0; s-- {
-					cand := stack[s]
+					cand := stack[s].evIdx
 					ck := events[cand].Kind
 					if ck == trace.KindCPUOp {
 						owner = cand
@@ -261,43 +280,57 @@ func Build(tr *trace.Trace) *Index {
 				}
 			}
 
-			stack = append(stack, evIdx)
+			stack = append(stack, stackEntry{evIdx: evIdx})
+		}
+
+		for len(stack) > 0 {
+			popTop()
 		}
 
 		idx.threadPrefixMax[key] = prefMax
-
-		for _, evIdx := range spans {
-			self := events[evIdx].Dur - childSum[evIdx]
-			if self < 0 {
-				self = 0
-			}
-			idx.SelfTimeUs[evIdx] = self
-		}
 	}
 
-	// Build extFirst/extMulti from final leaf-most per-PID entries (sorted deterministically by PID).
-	extKeys := make([]pidExtKey, 0, len(extByPID))
-	for k := range extByPID {
-		extKeys = append(extKeys, k)
-	}
-	sort.Slice(extKeys, func(i, j int) bool {
-		if extKeys[i].extID != extKeys[j].extID {
-			return extKeys[i].extID < extKeys[j].extID
+	ensureExtMaps := func() {
+		if extBuilt {
+			return
 		}
-		return extKeys[i].pid < extKeys[j].pid
-	})
-	for _, k := range extKeys {
-		opIdx := extByPID[k]
-		if prev, exists := extFirst[k.extID]; !exists {
-			extFirst[k.extID] = opIdx
-		} else {
-			if extMulti == nil {
-				extMulti = make(map[int64][]int32, 64)
+		extBuilt = true
+		extByPID = make(map[pidExtKey]int32, 64)
+		for _, key := range idx.sortedThreadKeys {
+			for _, evIdx := range idx.ThreadSpans[key] {
+				ev := &events[evIdx]
+				if ev.Kind == trace.KindCPUOp && ev.HasExternalID() {
+					extByPID[pidExtKey{pid: ev.PID, extID: ev.ExternalID}] = evIdx
+				}
 			}
-			if len(extMulti[k.extID]) == 0 {
-				extMulti[k.extID] = []int32{prev, opIdx}
+		}
+		if len(extByPID) == 0 {
+			return
+		}
+		extFirst = make(map[int64]int32, len(extByPID))
+		extKeys := make([]pidExtKey, 0, len(extByPID))
+		for k := range extByPID {
+			extKeys = append(extKeys, k)
+		}
+		slices.SortFunc(extKeys, func(a, b pidExtKey) int {
+			if c := cmp.Compare(a.extID, b.extID); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.pid, b.pid)
+		})
+		for _, k := range extKeys {
+			opIdx := extByPID[k]
+			if prev, exists := extFirst[k.extID]; !exists {
+				extFirst[k.extID] = opIdx
 			} else {
-				extMulti[k.extID] = append(extMulti[k.extID], opIdx)
+				if extMulti == nil {
+					extMulti = make(map[int64][]int32, 64)
+				}
+				if len(extMulti[k.extID]) == 0 {
+					extMulti[k.extID] = []int32{prev, opIdx}
+				} else {
+					extMulti[k.extID] = append(extMulti[k.extID], opIdx)
+				}
 			}
 		}
 	}
@@ -379,9 +412,12 @@ func Build(tr *trace.Trace) *Index {
 		}
 	}
 
-	// Track which device claimed each runtime event so multi-rank collisions prefer unclaimed runtimes
-	// while still allowing cudaGraphLaunch (1 runtime -> many kernels on the same device).
-	claimedDevice := make(map[int32]int32, n/4)
+	// Track which device claimed each runtime event ONLY when multi-candidate collisions exist
+	// (avoids allocating a large map on standard single-rank traces).
+	var claimedDevice map[int32]int32
+	if corrMulti != nil || len(flowToRuntime) > 0 {
+		claimedDevice = make(map[int32]int32, 64)
+	}
 
 	pickBestRuntime := func(cands []int32, gpuEv *trace.Event) int32 {
 		if len(cands) == 0 {
@@ -421,8 +457,10 @@ func Build(tr *trace.Trace) *Index {
 			}
 
 			// Penalize candidates already claimed by a different GPU device.
-			if otherDev, claimed := claimedDevice[rtIdx]; claimed && otherDev != dev {
-				tier += 20
+			if claimedDevice != nil {
+				if otherDev, claimed := claimedDevice[rtIdx]; claimed && otherDev != dev {
+					tier += 20
+				}
 			}
 			// Prefer non-negative launch latency (rt.TS <= gpu.TS) over negative skew.
 			if lat < -1e-6 {
@@ -486,7 +524,9 @@ func Build(tr *trace.Trace) *Index {
 
 		if rtIdx >= 0 {
 			idx.RuntimeOfGPU[i] = rtIdx
-			claimedDevice[rtIdx] = dev
+			if claimedDevice != nil {
+				claimedDevice[rtIdx] = dev
+			}
 			idx.Stats.CorrelatedGPUEvents++
 			if viaFlow {
 				idx.Stats.FlowFallbacks++
@@ -510,6 +550,7 @@ func Build(tr *trace.Trace) *Index {
 
 		// Fallback attribution via PyTorch External id (scoped by PID / device host PID first).
 		if ev.HasExternalID() {
+			ensureExtMaps()
 			opIdx := int32(-1)
 			if candidate, ok := extByPID[pidExtKey{pid: ev.PID, extID: ev.ExternalID}]; ok {
 				opIdx = candidate
