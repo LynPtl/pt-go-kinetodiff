@@ -273,10 +273,13 @@ func buildRooflineSummary(tr *trace.Trace, idx *correlate.Index, gpuIncluded []b
 		if owner < 0 {
 			continue
 		}
-		// Walk up at most 1 CPU op hop if the direct owner has no Input Dims (e.g. wrapper).
+		// Walk up at most 1 CPU op hop if the direct owner has no Input Dims (e.g. wrapper);
+		// skip ops with no Input Dims altogether to avoid unnecessary map allocations on large traces.
 		if events[owner].InputDimsID == 0 {
 			if p := idx.ParentIdx[owner]; p >= 0 && events[p].Kind == trace.KindCPUOp && events[p].InputDimsID != 0 {
 				owner = p
+			} else {
+				continue
 			}
 		}
 		exec, exists := byOp[owner]
