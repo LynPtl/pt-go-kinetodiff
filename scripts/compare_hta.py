@@ -21,9 +21,10 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 
 def find_trace_file(trace_dir: str) -> str:
@@ -37,18 +38,26 @@ def find_trace_file(trace_dir: str) -> str:
     raise FileNotFoundError(f"No .json or .json.gz trace found in {trace_dir}")
 
 
-def run_kinetodiff(kinetodiff_bin: str, trace_path: str, kernel_wait_us: float) -> Tuple[Dict[str, Any], float]:
+def run_kinetodiff(
+    kinetodiff_bin: str,
+    trace_path: str,
+    kernel_wait_us: float,
+    clip_to_steps: bool = False,
+) -> Tuple[Dict[str, Any], float]:
+    cmd = [
+        kinetodiff_bin,
+        "analyze",
+        trace_path,
+        "--format",
+        "json",
+        "--kernel-wait-us",
+        str(kernel_wait_us),
+    ]
+    if clip_to_steps:
+        cmd.append("--clip-to-steps")
     t0 = time.perf_counter()
     proc = subprocess.run(
-        [
-            kinetodiff_bin,
-            "analyze",
-            trace_path,
-            "--format",
-            "json",
-            "--kernel-wait-us",
-            str(kernel_wait_us),
-        ],
+        cmd,
         capture_output=True,
         text=True,
         check=False,
@@ -59,7 +68,7 @@ def run_kinetodiff(kinetodiff_bin: str, trace_path: str, kernel_wait_us: float) 
     return json.loads(proc.stdout), elapsed
 
 
-def run_hta(trace_dir: str, kernel_wait_us: float) -> Tuple[Dict[str, Any], float]:
+def run_hta(trace_path: str, kernel_wait_us: float) -> Tuple[Dict[str, Any], float]:
     try:
         from hta.trace_analysis import TraceAnalysis  # type: ignore
     except ImportError as exc:
@@ -68,43 +77,43 @@ def run_hta(trace_dir: str, kernel_wait_us: float) -> Tuple[Dict[str, Any], floa
             "Install it with: pip install HolisticTraceAnalysis"
         ) from exc
 
-    work_dir = trace_dir
-    temp_dir: Optional[str] = None
-    if os.path.isfile(trace_dir):
-        temp_dir = os.path.join(os.path.dirname(os.path.abspath(trace_dir)), ".hta_tmp_single")
-        os.makedirs(temp_dir, exist_ok=True)
-        dst = os.path.join(temp_dir, os.path.basename(trace_dir))
-        if not os.path.exists(dst):
-            shutil.copy2(trace_dir, dst)
-        work_dir = temp_dir
+    # Always isolate the exact single trace file in a fresh temp directory so
+    # kinetodiff and Meta HTA analyze the exact same file (never mixing sibling traces
+    # and never writing into read-only input directories).
+    with tempfile.TemporaryDirectory(prefix="kinetodiff_hta_") as temp_dir:
+        dst = os.path.join(temp_dir, os.path.basename(trace_path))
+        try:
+            os.symlink(os.path.abspath(trace_path), dst)
+        except OSError:
+            shutil.copy2(trace_path, dst)
 
-    t0 = time.perf_counter()
-    analyzer = TraceAnalysis(trace_dir=work_dir)
-    tb_df = analyzer.get_temporal_breakdown(visualize=False)
-    idle_df = analyzer.get_idle_time_breakdown(
-        consecutive_kernel_delay=int(kernel_wait_us),
-        visualize=False,
-    )
-    if isinstance(idle_df, tuple):
-        idle_df = idle_df[0]
+        t0 = time.perf_counter()
+        analyzer = TraceAnalysis(trace_dir=temp_dir)
+        tb_df = analyzer.get_temporal_breakdown(visualize=False)
+        idle_df = analyzer.get_idle_time_breakdown(
+            consecutive_kernel_delay=int(kernel_wait_us),
+            visualize=False,
+        )
+        if isinstance(idle_df, tuple):
+            idle_df = idle_df[0]
 
-    overlap_df = None
-    try:
-        overlap_df = analyzer.get_comm_comp_overlap(visualize=False)
-    except Exception:
         overlap_df = None
+        try:
+            overlap_df = analyzer.get_comm_comp_overlap(visualize=False)
+        except Exception:
+            overlap_df = None
 
-    kern_df = None
-    try:
-        kern_res = analyzer.get_gpu_kernel_breakdown(visualize=False)
-        if isinstance(kern_res, tuple) and len(kern_res) >= 2:
-            kern_df = kern_res[1]
-        else:
-            kern_df = kern_res
-    except Exception:
         kern_df = None
+        try:
+            kern_res = analyzer.get_gpu_kernel_breakdown(visualize=False)
+            if isinstance(kern_res, tuple) and len(kern_res) >= 2:
+                kern_df = kern_res[1]
+            else:
+                kern_df = kern_res
+        except Exception:
+            kern_df = None
 
-    elapsed = time.perf_counter() - t0
+        elapsed = time.perf_counter() - t0
 
     result: Dict[str, Any] = {
         "compute_pct": float(tb_df["compute_time_pctg"].mean()) if "compute_time_pctg" in tb_df else 0.0,
@@ -117,9 +126,18 @@ def run_hta(trace_dir: str, kernel_wait_us: float) -> Tuple[Dict[str, Any], floa
     }
 
     if idle_df is not None and not idle_df.empty and "idle_category" in idle_df.columns:
-        pct_col = "idle_time_ratio" if "idle_time_ratio" in idle_df.columns else "percentage"
-        if pct_col in idle_df.columns:
-            scale = 100.0 if idle_df[pct_col].max() <= 1.01 else 1.0
+        # Base scaling strictly on the column name (ratio in [0,1] vs percentage in [0,100])
+        # so small percentage values (e.g. <= 1.0%) are never mis-scaled by 100x.
+        if "idle_time_ratio" in idle_df.columns:
+            pct_col = "idle_time_ratio"
+            scale = 100.0
+        elif "percentage" in idle_df.columns:
+            pct_col = "percentage"
+            scale = 1.0
+        else:
+            pct_col = ""
+            scale = 1.0
+        if pct_col:
             for cat, grp in idle_df.groupby("idle_category"):
                 val = float(grp[pct_col].mean()) * scale
                 if str(cat).lower() == "host_wait":
@@ -142,9 +160,6 @@ def run_hta(trace_dir: str, kernel_wait_us: float) -> Tuple[Dict[str, Any], floa
                 for _, row in top.iterrows()
             ]
 
-    if temp_dir and os.path.isdir(temp_dir):
-        shutil.rmtree(temp_dir, ignore_errors=True)
-
     return result, elapsed
 
 
@@ -153,6 +168,7 @@ def main() -> int:
     ap.add_argument("--trace-dir", required=True, help="Directory containing Kineto trace(s) or path to a single trace")
     ap.add_argument("--kinetodiff", default="kinetodiff", help="Path to kinetodiff binary")
     ap.add_argument("--kernel-wait-us", type=float, default=30.0, help="Kernel wait threshold in us (default 30)")
+    ap.add_argument("--clip-to-steps", action="store_true", help="Pass --clip-to-steps to kinetodiff for HTA-exact iteration bounds")
     ap.add_argument("--tolerance-pp", type=float, default=2.5, help="Max allowed percentage-point delta (default 2.5 pp)")
     ap.add_argument("--json-out", default="", help="Optional path to save comparison JSON")
     args = ap.parse_args()
@@ -160,8 +176,8 @@ def main() -> int:
     trace_path = find_trace_file(args.trace_dir)
     print(f"Trace file: {trace_path} ({os.path.getsize(trace_path) / (1024 * 1024):.2f} MiB)")
 
-    kd_rep, kd_sec = run_kinetodiff(args.kinetodiff, trace_path, args.kernel_wait_us)
-    hta_rep, hta_sec = run_hta(args.trace_dir, args.kernel_wait_us)
+    kd_rep, kd_sec = run_kinetodiff(args.kinetodiff, trace_path, args.kernel_wait_us, args.clip_to_steps)
+    hta_rep, hta_sec = run_hta(trace_path, args.kernel_wait_us)
 
     speedup = hta_sec / max(kd_sec, 1e-6)
     print(f"\nRuntime: kinetodiff={kd_sec:.3f}s | Meta HTA={hta_sec:.3f}s | Speedup={speedup:.1f}x\n")

@@ -49,8 +49,21 @@ jobs:
       - name: Run fuzz smoke tests (Linux)
         if: runner.os == 'Linux'
         run: |
-          go test -fuzz=FuzzParseTrace -fuzztime=5s ./internal/parser
-          go test -fuzz=FuzzSweepLine -fuzztime=5s ./internal/analyze
+          go test -run=^$ -fuzz=FuzzParseTrace -fuzztime=5s ./internal/parser
+          go test -run=^$ -fuzz=FuzzSweepLine -fuzztime=5s ./internal/analyze
 
       - name: Build static binary
-        run: go build -trimpath -o kinetodiff ./cmd/kinetodiff
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          EXT=""
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            EXT=".exe"
+          fi
+          VERSION="${GITHUB_REF_NAME:-dev}"
+          COMMIT="${GITHUB_SHA:0:8}"
+          DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          LDFLAGS="-s -w -X github.com/LynPtl/pt-go-kinetodiff/internal/version.Version=${VERSION} -X github.com/LynPtl/pt-go-kinetodiff/internal/version.Commit=${COMMIT} -X github.com/LynPtl/pt-go-kinetodiff/internal/version.Date=${DATE}"
+          go build -trimpath -ldflags "${LDFLAGS}" -o "kinetodiff${EXT}" ./cmd/kinetodiff
+          "./kinetodiff${EXT}" version

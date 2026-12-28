@@ -1,0 +1,16 @@
+# Enforce LF line endings for all source, config, and text files so gofmt and shell scripts
+# behave identically on Linux, macOS, and Windows CI runners.
+* text=auto eol=lf
+*.go text eol=lf
+*.mod text eol=lf
+*.sum text eol=lf
+*.py text eol=lf
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.html text eol=lf
+*.css text eol=lf
+*.js text eol=lf
+*.gz binary
