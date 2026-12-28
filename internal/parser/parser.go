@@ -91,15 +91,16 @@ func estimateCapacities(sizeHint int64, isGzip bool) (int, int) {
 		// Real Kineto JSON compresses ~12-16x under gzip.
 		estBytes = sizeHint * 14
 	}
-	// Typical Kineto complete event averages ~300-400 bytes in JSON (excluding metadata/flows).
-	evCap := int(estBytes / 320)
+	// Typical Kineto complete event averages ~200-260 bytes in compact JSON;
+	// sizing by /205 avoids a final slice doubling on large traces.
+	evCap := int(estBytes / 205)
 	if evCap < 4096 {
 		evCap = 4096
 	}
 	if evCap > 2_000_000 {
 		evCap = 2_000_000
 	}
-	detailCap := evCap / 4
+	detailCap := evCap / 3
 	if detailCap < 1024 {
 		detailCap = 1024
 	}

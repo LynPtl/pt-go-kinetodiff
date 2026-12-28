@@ -50,7 +50,7 @@ func BenchmarkParseLargeTrace(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		tr, err := parser.ParseReader(bytes.NewReader(largeJSONBytes))
+		tr, err := parser.ParseReaderWithSizeHint(bytes.NewReader(largeJSONBytes), int64(len(largeJSONBytes)))
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -66,7 +66,7 @@ func BenchmarkParseGzipLargeTrace(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		tr, err := parser.ParseReader(bytes.NewReader(largeGzipBytes))
+		tr, err := parser.ParseReaderWithSizeHint(bytes.NewReader(largeGzipBytes), int64(len(largeGzipBytes)))
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -82,7 +82,7 @@ func BenchmarkEndToEndLargeTrace(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		tr, err := parser.ParseReader(bytes.NewReader(largeJSONBytes))
+		tr, err := parser.ParseReaderWithSizeHint(bytes.NewReader(largeJSONBytes), int64(len(largeJSONBytes)))
 		if err != nil {
 			b.Fatal(err)
 		}

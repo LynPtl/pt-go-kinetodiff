@@ -102,7 +102,19 @@ func (s *scanner) skipBOM() {
 }
 
 // nextNonWS skips JSON whitespace directly in the L1-resident slice and returns the next byte.
+// Split into a tiny inlineable fast path for non-whitespace bytes (the 98% case in compact Kineto JSON).
 func (s *scanner) nextNonWS() (byte, error) {
+	if s.pos < s.end {
+		b := s.buf[s.pos]
+		if b > ' ' {
+			s.pos++
+			return b, nil
+		}
+	}
+	return s.nextNonWSSlow()
+}
+
+func (s *scanner) nextNonWSSlow() (byte, error) {
 	for {
 		buf := s.buf
 		pos := s.pos
@@ -110,11 +122,7 @@ func (s *scanner) nextNonWS() (byte, error) {
 		for pos < end {
 			b := buf[pos]
 			pos++
-			if b > ' ' {
-				s.pos = pos
-				return b, nil
-			}
-			if b != ' ' && b != '\t' && b != '\n' && b != '\r' {
+			if b > ' ' || (b != ' ' && b != '\t' && b != '\n' && b != '\r') {
 				s.pos = pos
 				return b, nil
 			}

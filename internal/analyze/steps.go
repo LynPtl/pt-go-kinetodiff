@@ -140,16 +140,14 @@ func buildStepSummary(tr *trace.Trace, idx *correlate.Index, allGPUIntervals, co
 			winDur = rs.gpuDur
 		}
 		winEnd := winStart + winDur
-		winSlice := []Interval{{Start: winStart, End: winEnd}}
 
-		activeUs := IntersectDuration(allGPUIntervals, winSlice)
-		compUs := IntersectDuration(compIntervals, winSlice)
+		activeUs := intersectSingleWindow(allGPUIntervals, winStart, winEnd)
+		compUs := intersectSingleWindow(compIntervals, winStart, winEnd)
 		idleUs := winDur - activeUs
 		if idleUs < 0 {
 			idleUs = 0
 		}
-		stepIdleIntervals := SubtractIntervals(winSlice, allGPUIntervals)
-		syncStallUs := IntersectDuration(stepIdleIntervals, syncMerged)
+		syncStallUs := syncOverlapInWindow(allGPUIntervals, syncMerged, winStart, winEnd)
 
 		lo := sort.SearchFloat64s(gpuTS, winStart)
 		hi := sort.SearchFloat64s(gpuTS, winEnd)
@@ -227,4 +225,54 @@ func parseStepNumber(name string) int {
 		return 0
 	}
 	return n
+}
+
+// intersectSingleWindow computes exact overlap of sorted disjoint intervals with [winStart, winEnd) in O(log N + K).
+func intersectSingleWindow(sorted []Interval, winStart, winEnd float64) float64 {
+	if len(sorted) == 0 || winEnd <= winStart {
+		return 0
+	}
+	idx := sort.Search(len(sorted), func(i int) bool {
+		return sorted[i].End > winStart
+	})
+	var total float64
+	for i := idx; i < len(sorted) && sorted[i].Start < winEnd; i++ {
+		lo := sorted[i].Start
+		if winStart > lo {
+			lo = winStart
+		}
+		hi := sorted[i].End
+		if winEnd < hi {
+			hi = winEnd
+		}
+		if hi > lo {
+			total += hi - lo
+		}
+	}
+	return total
+}
+
+// syncOverlapInWindow computes exact overlap of idle gaps in [winStart, winEnd) with syncMerged in O(log N + K).
+func syncOverlapInWindow(active, syncMerged []Interval, winStart, winEnd float64) float64 {
+	if len(syncMerged) == 0 || winEnd <= winStart {
+		return 0
+	}
+	sIdx := sort.Search(len(syncMerged), func(i int) bool {
+		return syncMerged[i].End > winStart
+	})
+	if sIdx >= len(syncMerged) || syncMerged[sIdx].Start >= winEnd {
+		return 0
+	}
+	// Slice active intervals overlapping [winStart, winEnd) and subtract locally.
+	aLo := sort.Search(len(active), func(i int) bool { return active[i].End > winStart })
+	aHi := aLo
+	for aHi < len(active) && active[aHi].Start < winEnd {
+		aHi++
+	}
+	sHi := sIdx
+	for sHi < len(syncMerged) && syncMerged[sHi].Start < winEnd {
+		sHi++
+	}
+	idleLocal := SubtractIntervals([]Interval{{Start: winStart, End: winEnd}}, active[aLo:aHi])
+	return IntersectDuration(idleLocal, syncMerged[sIdx:sHi])
 }
