@@ -1,0 +1,836 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>kinetodiff Studio — Local PyTorch GPU Performance Workbench</title>
+<style>
+  :root {
+    --bg: #0b0f19;
+    --panel: #111827;
+    --panel-2: #172033;
+    --border: #243047;
+    --text: #e5e7eb;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --accent-2: #818cf8;
+    --good: #10b981;
+    --warn: #f59e0b;
+    --bad: #f43f5e;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+  }
+  [data-theme="light"] {
+    --bg: #f8fafc;
+    --panel: #ffffff;
+    --panel-2: #f1f5f9;
+    --border: #cbd5e1;
+    --text: #0f172a;
+    --muted: #475569;
+    --accent: #0284c7;
+    --accent-2: #4f46e5;
+    --good: #059669;
+    --warn: #d97706;
+    --bad: #e11d48;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 13px;
+  }
+  .app { display: flex; flex-direction: column; height: 100vh; }
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+    flex-shrink: 0; flex-wrap: wrap;
+  }
+  .brand-wrap { display: flex; align-items: center; gap: 10px; }
+  .brand { font-weight: 800; font-size: 16px; letter-spacing: -0.02em; color: var(--accent); }
+  .badge {
+    font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em;
+    padding: 2px 8px; border-radius: 999px;
+    background: rgba(56,189,248,0.16); color: var(--accent); border: 1px solid rgba(56,189,248,0.3);
+  }
+  .ws-pill {
+    font-size: 11px; color: var(--muted); font-family: var(--mono);
+    background: var(--panel-2); border: 1px solid var(--border);
+    padding: 3px 9px; border-radius: 999px;
+  }
+  .nav-tabs { display: flex; gap: 4px; background: var(--panel-2); padding: 3px; border-radius: 9px; border: 1px solid var(--border); }
+  .nav-tab {
+    background: transparent; border: none; color: var(--muted); font-weight: 600; font-size: 12px;
+    padding: 6px 12px; border-radius: 7px; cursor: pointer; transition: all 0.12s;
+  }
+  .nav-tab:hover { color: var(--text); }
+  .nav-tab.active { background: var(--accent); color: #07121f; }
+  .top-right { display: flex; align-items: center; gap: 8px; }
+  select, input[type="text"], input[type="number"] {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 9px; font-size: 12px; outline: none;
+  }
+  select:focus, input:focus { border-color: var(--accent); }
+  .btn {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 5px;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn.primary { background: var(--accent); color: #07121f; border-color: var(--accent); }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn.accent2 { background: rgba(129,140,248,0.18); color: var(--accent-2); border-color: rgba(129,140,248,0.45); }
+  .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+
+  .workspace-body { display: flex; flex: 1; min-height: 0; }
+  .sidebar {
+    width: 340px; flex-shrink: 0; background: var(--panel); border-right: 1px solid var(--border);
+    overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 14px;
+  }
+  .sidebar.collapsed { display: none; }
+  .card {
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px; display: flex; flex-direction: column; gap: 9px;
+  }
+  .card-title {
+    font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--muted); display: flex; align-items: center; justify-content: space-between;
+  }
+  .field { display: flex; flex-direction: column; gap: 4px; }
+  .field label { font-size: 11px; color: var(--muted); font-weight: 600; }
+  .field select, .field input { width: 100%; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .check-row { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text); cursor: pointer; }
+  .check-row input { width: auto; accent-color: var(--accent); }
+
+  .dropzone {
+    border: 1.5px dashed var(--border); border-radius: 8px; padding: 12px 10px;
+    text-align: center; cursor: pointer; color: var(--muted); font-size: 11.5px;
+    background: rgba(56,189,248,0.03); transition: all 0.12s;
+  }
+  .dropzone:hover, .dropzone.dragover { border-color: var(--accent); color: var(--text); background: rgba(56,189,248,0.09); }
+  .dropzone strong { color: var(--accent); }
+  .upload-list { font-size: 11px; font-family: var(--mono); color: var(--good); word-break: break-all; }
+  .checklist {
+    max-height: 150px; overflow-y: auto; border: 1px solid var(--border); border-radius: 7px;
+    padding: 6px; background: var(--panel); display: flex; flex-direction: column; gap: 4px;
+  }
+  .checklist label { display: flex; align-items: center; gap: 6px; font-size: 11px; font-family: var(--mono); cursor: pointer; }
+
+  .stage { flex: 1; display: flex; flex-direction: column; min-width: 0; background: var(--bg); }
+  .stage-bar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
+  }
+  .stage-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .stage-title { font-weight: 700; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 420px; }
+  .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .pill.good { background: rgba(16,185,129,0.16); color: var(--good); }
+  .pill.bad { background: rgba(244,63,94,0.16); color: var(--bad); }
+  .pill.neutral { background: rgba(148,163,184,0.16); color: var(--muted); }
+  .stage-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+  .viewport { flex: 1; position: relative; min-height: 0; }
+  iframe.report-frame { width: 100%; height: 100%; border: none; background: var(--bg); display: block; }
+  .empty-state {
+    height: 100%; overflow-y: auto; padding: 36px 28px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 20px;
+  }
+  .empty-hero { text-align: center; max-width: 660px; }
+  .empty-hero h1 { margin: 0 0 8px; font-size: 24px; letter-spacing: -0.02em; }
+  .empty-hero p { margin: 0; color: var(--muted); font-size: 13.5px; line-height: 1.5; }
+  .quick-grid { display: grid; grid-template-columns: repeat(2, minmax(240px, 320px)); gap: 12px; width: 100%; justify-content: center; }
+  .quick-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 15px; text-align: left; cursor: pointer; transition: all 0.14s;
+    display: flex; flex-direction: column; gap: 6px;
+  }
+  .quick-card:hover { border-color: var(--accent); transform: translateY(-1px); }
+  .quick-card .qc-head { font-weight: 700; font-size: 14px; color: var(--text); }
+  .quick-card .qc-sub { font-size: 12px; color: var(--muted); line-height: 1.4; }
+  .quick-card .qc-tag { font-size: 10.5px; font-family: var(--mono); color: var(--accent); }
+
+  .error-banner {
+    display: none; margin: 10px 14px 0; padding: 10px 12px; border-radius: 8px;
+    background: rgba(244,63,94,0.12); border: 1px solid rgba(244,63,94,0.45); color: var(--bad);
+    font-size: 12px; font-weight: 600;
+  }
+  .toast {
+    position: fixed; right: 16px; bottom: 16px; z-index: 9999;
+    background: var(--panel); color: var(--text); border: 1px solid var(--accent);
+    padding: 8px 14px; border-radius: 8px; font-size: 12px; font-weight: 600;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.35); display: none;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand-wrap">
+      <span class="brand">kinetodiff</span>
+      <span class="badge">Studio</span>
+      <span class="ws-pill" id="wsSummary">Scanning workspace...</span>
+    </div>
+
+    <nav class="nav-tabs" role="tablist" aria-label="Studio Modes">
+      <button class="nav-tab active" data-mode="analyze" role="tab" aria-selected="true">Analyze</button>
+      <button class="nav-tab" data-mode="diff" role="tab" aria-selected="false">TraceDiff &amp; CI Gate</button>
+      <button class="nav-tab" data-mode="cluster" role="tab" aria-selected="false">Cluster Straggler</button>
+      <button class="nav-tab" data-mode="trend" role="tab" aria-selected="false">Longitudinal Trend</button>
+    </nav>
+
+    <div class="top-right">
+      <select id="demoSelect" aria-label="Instant Demo Scenario">
+        <option value="sync-leak">Demo: Sync-Leak Diff + Gate</option>
+        <option value="cluster-straggler">Demo: 4-Rank Cluster Straggler</option>
+        <option value="trend-creep">Demo: 8-Run Trend Creep</option>
+        <option value="analyze">Demo: Single-Trace Analyze</option>
+      </select>
+      <button class="btn accent2" id="runDemoBtn">Try Instant Demo</button>
+      <button class="btn" id="themeToggle">Light Theme</button>
+    </div>
+  </header>
+
+  <div class="workspace-body">
+    <aside class="sidebar" id="sidebar">
+      <!-- Trace Input Card -->
+      <div class="card">
+        <div class="card-title">
+          <span id="inputCardTitle">Trace Input</span>
+          <button class="btn" id="refreshWsBtn" style="padding:2px 7px;font-size:10.5px;">Refresh</button>
+        </div>
+
+        <div class="field">
+          <label for="wsSearch">Filter Workspace Traces</label>
+          <input type="text" id="wsSearch" placeholder="e.g. real_baseline, sync_leak..." />
+        </div>
+
+        <!-- Analyze inputs -->
+        <div id="modeInputsAnalyze" class="mode-inputs">
+          <div class="field">
+            <label for="analyzeSelect">Workspace Trace (.json / .json.gz)</label>
+            <select id="analyzeSelect"></select>
+          </div>
+        </div>
+
+        <!-- Diff inputs -->
+        <div id="modeInputsDiff" class="mode-inputs" style="display:none;gap:8px;flex-direction:column;">
+          <div class="field">
+            <label for="diffBaseSelect">Baseline Trace</label>
+            <select id="diffBaseSelect"></select>
+          </div>
+          <div class="field">
+            <label for="diffCandSelect">Candidate Trace</label>
+            <select id="diffCandSelect"></select>
+          </div>
+        </div>
+
+        <!-- Cluster / Trend inputs -->
+        <div id="modeInputsMulti" class="mode-inputs" style="display:none;gap:8px;flex-direction:column;">
+          <div class="field">
+            <label for="multiDirSelect">Workspace Trace Directory</label>
+            <select id="multiDirSelect"></select>
+          </div>
+          <div class="field">
+            <label>Or Select Specific Workspace Files</label>
+            <div class="checklist" id="multiChecklist"></div>
+          </div>
+          <div class="field" id="trendLabelsWrap" style="display:none;">
+            <label for="trendLabels">Optional Run Labels (comma-separated)</label>
+            <input type="text" id="trendLabels" placeholder="c1,c2,c3,..." />
+          </div>
+        </div>
+
+        <!-- Drag & drop upload -->
+        <div class="dropzone" id="dropzone" tabindex="0" role="button" aria-label="Upload local trace files">
+          <div>Drop <strong>.json / .json.gz</strong> file(s) here or click to upload</div>
+          <input type="file" id="fileInput" accept=".json,.gz,.json.gz" style="display:none;" />
+        </div>
+        <div id="uploadStatus" class="upload-list" style="display:none;"></div>
+        <button class="btn" id="clearUploadBtn" style="display:none;font-size:11px;padding:4px 8px;">Clear Uploaded Files</button>
+      </div>
+
+      <!-- Analysis Options -->
+      <div class="card">
+        <div class="card-title">Analysis Options</div>
+        <label class="check-row"><input type="checkbox" id="optClipSteps" /> Clip window to ProfilerStep#*</label>
+        <label class="check-row" id="optNormWrap" style="display:none;"><input type="checkbox" id="optNormalize" checked /> Normalize Triton/Inductor kernel hashes</label>
+        <div class="grid-2">
+          <div class="field">
+            <label for="optSkipWarmup">Skip Warmup Steps</label>
+            <input type="number" id="optSkipWarmup" min="0" step="1" value="0" />
+          </div>
+          <div class="field">
+            <label for="optKernelWait">Kernel Wait (us)</label>
+            <input type="number" id="optKernelWait" min="1" step="5" value="30" />
+          </div>
+        </div>
+      </div>
+
+      <!-- Diff Gate Thresholds -->
+      <div class="card" id="gateCardDiff" style="display:none;">
+        <div class="card-title">CI Regression Gate (Diff)</div>
+        <div class="grid-2">
+          <div class="field"><label for="gDiffBubble">Max Bubble +pp</label><input type="number" id="gDiffBubble" step="0.5" placeholder="e.g. 2.0" /></div>
+          <div class="field"><label for="gDiffSync">Max Sync +ms</label><input type="number" id="gDiffSync" step="0.1" placeholder="e.g. 0.5" /></div>
+          <div class="field"><label for="gDiffWall">Max Wall +%</label><input type="number" id="gDiffWall" step="1" placeholder="e.g. 5.0" /></div>
+          <div class="field"><label for="gDiffMem">Max VRAM +%</label><input type="number" id="gDiffMem" step="1" placeholder="e.g. 10.0" /></div>
+          <div class="field"><label for="gDiffKern">Max Kernel +%</label><input type="number" id="gDiffKern" step="1" placeholder="e.g. 15.0" /></div>
+          <div class="field"><label for="gDiffAdded">Max Added ms</label><input type="number" id="gDiffAdded" step="0.5" placeholder="e.g. 2.0" /></div>
+        </div>
+      </div>
+
+      <!-- Cluster Gate Thresholds -->
+      <div class="card" id="gateCardCluster" style="display:none;">
+        <div class="card-title">Distributed CI Gate (Cluster)</div>
+        <div class="grid-2">
+          <div class="field"><label for="gClustComp">Max Compute Skew %</label><input type="number" id="gClustComp" step="1" placeholder="e.g. 15.0" /></div>
+          <div class="field"><label for="gClustComm">Max Comm Skew %</label><input type="number" id="gClustComm" step="1" placeholder="e.g. 25.0" /></div>
+          <div class="field"><label for="gClustMem">Max VRAM Imbal %</label><input type="number" id="gClustMem" step="1" placeholder="e.g. 20.0" /></div>
+          <div class="field"><label for="gClustAct">Min Active GPU %</label><input type="number" id="gClustAct" step="1" placeholder="e.g. 75.0" /></div>
+        </div>
+      </div>
+
+      <!-- Trend Gate Thresholds -->
+      <div class="card" id="gateCardTrend" style="display:none;">
+        <div class="card-title">Longitudinal CI Gate (Trend)</div>
+        <div class="grid-2">
+          <div class="field"><label for="gTrendCum">Max Cumul Reg %</label><input type="number" id="gTrendCum" step="1" placeholder="e.g. 15.0" /></div>
+          <div class="field"><label for="gTrendSlope">Max Slope %/run</label><input type="number" id="gTrendSlope" step="0.5" placeholder="e.g. 2.0" /></div>
+          <div class="field"><label for="gTrendBubble">Max Bubble +pp</label><input type="number" id="gTrendBubble" step="0.5" placeholder="e.g. 3.0" /></div>
+          <div class="field"><label for="gTrendVRAM">Max VRAM Drift %</label><input type="number" id="gTrendVRAM" step="1" placeholder="e.g. 10.0" /></div>
+        </div>
+      </div>
+
+      <button class="btn primary" id="runBtn" style="justify-content:center;padding:9px 12px;font-size:13px;">Run Analysis</button>
+    </aside>
+
+    <main class="stage">
+      <div class="stage-bar">
+        <div class="stage-left">
+          <button class="btn" id="toggleSidebarBtn" title="Toggle controls sidebar">Controls</button>
+          <span class="stage-title" id="stageTitle">Ready — Select a trace or run an Instant Demo</span>
+          <span id="stageGatePill"></span>
+          <span class="pill neutral" id="stageTiming" style="display:none;"></span>
+        </div>
+        <div class="stage-actions" id="exportActions" style="display:none;">
+          <button class="btn" id="copyMdBtn">Copy PR Markdown</button>
+          <button class="btn" id="dlHtmlBtn">Download HTML</button>
+          <button class="btn" id="dlJsonBtn">JSON</button>
+          <button class="btn" id="dlMdBtn">MD</button>
+          <button class="btn" id="dlSpeedscopeBtn" style="display:none;">Speedscope</button>
+          <button class="btn" id="dlFoldedBtn" style="display:none;">Folded</button>
+          <button class="btn" id="dlPolicyBtn" style="display:none;">Policy JSON</button>
+        </div>
+      </div>
+
+      <div id="errorBanner" class="error-banner" role="alert"></div>
+
+      <div class="viewport">
+        <div id="emptyState" class="empty-state">
+          <div class="empty-hero">
+            <h1>KinetoDiff Local Performance Studio</h1>
+            <p>Zero-dependency, air-gapped PyTorch GPU trace workbench. Analyze NVIDIA Roofline &amp; bubbles, diff commits with live CI regression gates, inspect multi-rank NCCL stragglers, or track longitudinal performance creep.</p>
+          </div>
+          <div class="quick-grid">
+            <button class="quick-card" id="quickAnalyzeReal">
+              <span class="qc-tag">ANALYZE • ROOFLINE &amp; TIMELINE</span>
+              <span class="qc-head">Inspect Workspace Trace</span>
+              <span class="qc-sub">Load the first discovered workspace trace (or generate a synthetic baseline) with full Roofline &amp; Flamegraph exports.</span>
+            </button>
+            <button class="quick-card" data-demo="sync-leak">
+              <span class="qc-tag">DIFF • LIVE CI REGRESSION GATE</span>
+              <span class="qc-head">Instant Sync-Leak TraceDiff</span>
+              <span class="qc-sub">Compare baseline vs hidden .item() sync-stall regression with automated CI Gate failure &amp; PR Markdown comment.</span>
+            </button>
+            <button class="quick-card" data-demo="cluster-straggler">
+              <span class="qc-tag">CLUSTER • MULTI-RANK STRAGGLER</span>
+              <span class="qc-head">4-Rank NCCL Straggler Heatmap</span>
+              <span class="qc-sub">Detect persistent Rank 3 hardware lag, wasted peer NCCL barrier wait, and Rank 0 VRAM OOM hotspot.</span>
+            </button>
+            <button class="quick-card" data-demo="trend-creep">
+              <span class="qc-tag">TREND • OLS CREEP &amp; CHANGE-POINT</span>
+              <span class="qc-head">8-Commit Longitudinal Creep</span>
+              <span class="qc-sub">Catch death-by-a-thousand-cuts kernel creep and pinpoint exact step-function change-point commits.</span>
+            </button>
+          </div>
+        </div>
+        <iframe id="reportFrame" class="report-frame" style="display:none;" title="Interactive KinetoDiff Report"></iframe>
+      </div>
+    </main>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+(function() {
+  let currentMode = 'analyze';
+  let workspace = { workspace_name: '.', files: [], dirs: [] };
+  let uploadedFiles = [];
+  let lastResult = null;
+
+  const themeBtn = document.getElementById('themeToggle');
+  const sidebar = document.getElementById('sidebar');
+  const reportFrame = document.getElementById('reportFrame');
+  const emptyState = document.getElementById('emptyState');
+  const errorBanner = document.getElementById('errorBanner');
+  const toastEl = document.getElementById('toast');
+  const fileInput = document.getElementById('fileInput');
+  const dropzone = document.getElementById('dropzone');
+
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.style.display = 'block';
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => { toastEl.style.display = 'none'; }, 2400);
+  }
+
+  function showError(msg) {
+    if (!msg) {
+      errorBanner.style.display = 'none';
+      errorBanner.textContent = '';
+      return;
+    }
+    errorBanner.textContent = msg;
+    errorBanner.style.display = 'block';
+  }
+
+  function syncIframeTheme(theme) {
+    try {
+      const doc = reportFrame.contentDocument;
+      if (doc && doc.documentElement) {
+        doc.documentElement.setAttribute('data-theme', theme);
+        const btn = doc.getElementById('themeToggle');
+        if (btn) btn.textContent = theme === 'dark' ? 'Light Theme' : 'Dark Theme';
+        if (reportFrame.contentWindow) {
+          reportFrame.contentWindow.dispatchEvent(new Event('resize'));
+        }
+      }
+    } catch (e) {}
+  }
+
+  function applyTheme(t, syncFrame) {
+    document.documentElement.setAttribute('data-theme', t);
+    themeBtn.textContent = t === 'dark' ? 'Light Theme' : 'Dark Theme';
+    try { localStorage.setItem('kinetodiff-theme', t); } catch (e) {}
+    if (syncFrame) syncIframeTheme(t);
+  }
+  themeBtn.addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+    applyTheme(cur === 'dark' ? 'light' : 'dark', true);
+  });
+  try {
+    const saved = localStorage.getItem('kinetodiff-theme');
+    if (saved === 'light' || saved === 'dark') applyTheme(saved, false);
+  } catch (e) {}
+
+  reportFrame.addEventListener('load', () => {
+    const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+    syncIframeTheme(cur);
+  });
+
+  document.getElementById('toggleSidebarBtn').addEventListener('click', () => {
+    sidebar.classList.toggle('collapsed');
+    setTimeout(() => {
+      try { reportFrame.contentWindow && reportFrame.contentWindow.dispatchEvent(new Event('resize')); } catch (e) {}
+    }, 60);
+  });
+
+  function setMode(mode) {
+    currentMode = mode;
+    document.querySelectorAll('.nav-tab').forEach(btn => {
+      const active = btn.dataset.mode === mode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+    document.getElementById('modeInputsAnalyze').style.display = mode === 'analyze' ? 'block' : 'none';
+    document.getElementById('modeInputsDiff').style.display = mode === 'diff' ? 'flex' : 'none';
+    document.getElementById('modeInputsMulti').style.display = (mode === 'cluster' || mode === 'trend') ? 'flex' : 'none';
+    document.getElementById('trendLabelsWrap').style.display = mode === 'trend' ? 'block' : 'none';
+    document.getElementById('optNormWrap').style.display = (mode === 'diff' || mode === 'trend') ? 'flex' : 'none';
+    document.getElementById('gateCardDiff').style.display = mode === 'diff' ? 'flex' : 'none';
+    document.getElementById('gateCardCluster').style.display = mode === 'cluster' ? 'flex' : 'none';
+    document.getElementById('gateCardTrend').style.display = mode === 'trend' ? 'flex' : 'none';
+    fileInput.multiple = (mode !== 'analyze');
+    clearUploads();
+    showError('');
+  }
+
+  document.querySelectorAll('.nav-tab').forEach(btn => {
+    btn.addEventListener('click', () => setMode(btn.dataset.mode));
+  });
+
+  function clearUploads() {
+    uploadedFiles = [];
+    fileInput.value = '';
+    document.getElementById('uploadStatus').style.display = 'none';
+    document.getElementById('clearUploadBtn').style.display = 'none';
+  }
+  document.getElementById('clearUploadBtn').addEventListener('click', clearUploads);
+
+  function setUploadedFiles(fileList) {
+    uploadedFiles = Array.from(fileList || []);
+    const st = document.getElementById('uploadStatus');
+    const clr = document.getElementById('clearUploadBtn');
+    if (!uploadedFiles.length) {
+      clearUploads();
+      return;
+    }
+    st.textContent = 'Uploaded (' + uploadedFiles.length + '): ' + uploadedFiles.map(f => f.name).join(', ');
+    st.style.display = 'block';
+    clr.style.display = 'inline-flex';
+  }
+
+  dropzone.addEventListener('click', () => fileInput.click());
+  dropzone.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); } });
+  dropzone.addEventListener('dragover', e => { e.preventDefault(); dropzone.classList.add('dragover'); });
+  dropzone.addEventListener('dragleave', () => dropzone.classList.remove('dragover'));
+  dropzone.addEventListener('drop', e => {
+    e.preventDefault();
+    dropzone.classList.remove('dragover');
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+      setUploadedFiles(e.dataTransfer.files);
+    }
+  });
+  fileInput.addEventListener('change', () => setUploadedFiles(fileInput.files));
+
+  function populateSelect(sel, files, preferredIdx) {
+    const prev = sel.value;
+    sel.innerHTML = '';
+    if (!files.length) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = '(No workspace .json/.json.gz traces found)';
+      sel.appendChild(opt);
+      return;
+    }
+    files.forEach(f => {
+      const opt = document.createElement('option');
+      opt.value = f.path;
+      const kb = (f.size_bytes / 1024).toFixed(0);
+      opt.textContent = f.path + ' (' + kb + ' KiB)';
+      sel.appendChild(opt);
+    });
+    if (prev && files.some(f => f.path === prev)) {
+      sel.value = prev;
+    } else if (preferredIdx >= 0 && preferredIdx < files.length) {
+      sel.value = files[preferredIdx].path;
+    }
+  }
+
+  function renderWorkspacePickers() {
+    const q = (document.getElementById('wsSearch').value || '').trim().toLowerCase();
+    const files = (workspace.files || []).filter(f => !q || f.path.toLowerCase().includes(q));
+    const dirs = (workspace.dirs || []).filter(d => !q || d.path.toLowerCase().includes(q));
+
+    let baseIdx = files.findIndex(f => f.path.includes('real_baseline'));
+    if (baseIdx < 0) baseIdx = 0;
+    let candIdx = files.findIndex(f => f.path.includes('real_sync_leak'));
+    if (candIdx < 0) candIdx = Math.min(1, Math.max(0, files.length - 1));
+
+    populateSelect(document.getElementById('analyzeSelect'), files, baseIdx);
+    populateSelect(document.getElementById('diffBaseSelect'), files, baseIdx);
+    populateSelect(document.getElementById('diffCandSelect'), files, candIdx);
+
+    const dirSel = document.getElementById('multiDirSelect');
+    const prevDir = dirSel.value;
+    dirSel.innerHTML = '<option value="">(Use checked files or uploads)</option>';
+    dirs.forEach(d => {
+      const opt = document.createElement('option');
+      opt.value = d.path;
+      opt.textContent = d.path + ' (' + d.count + ' files)';
+      dirSel.appendChild(opt);
+    });
+    if (prevDir && dirs.some(d => d.path === prevDir)) {
+      dirSel.value = prevDir;
+    } else if (dirs.length) {
+      dirSel.value = dirs[0].path;
+    }
+
+    const cl = document.getElementById('multiChecklist');
+    cl.innerHTML = '';
+    files.slice(0, 80).forEach(f => {
+      const lbl = document.createElement('label');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.value = f.path;
+      lbl.appendChild(cb);
+      lbl.appendChild(document.createTextNode(f.path));
+      cl.appendChild(lbl);
+    });
+  }
+
+  async function loadWorkspace() {
+    try {
+      const res = await fetch('/api/workspace');
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Workspace scan failed');
+      workspace = data.workspace || { workspace_name: '.', files: [], dirs: [] };
+      const cnt = (workspace.files || []).length;
+      document.getElementById('wsSummary').textContent =
+        workspace.workspace_name + ' • ' + cnt + ' trace' + (cnt === 1 ? '' : 's') + (workspace.truncated ? '+' : '');
+      renderWorkspacePickers();
+    } catch (err) {
+      document.getElementById('wsSummary').textContent = 'Workspace error';
+      showError(err.message);
+    }
+  }
+
+  document.getElementById('wsSearch').addEventListener('input', renderWorkspacePickers);
+  document.getElementById('refreshWsBtn').addEventListener('click', loadWorkspace);
+
+  function optNum(id) {
+    const raw = (document.getElementById(id).value || '').trim();
+    if (raw === '') return null;
+    const v = Number(raw);
+    return Number.isFinite(v) ? v : null;
+  }
+
+  function displayResult(data, title, elapsedMs) {
+    lastResult = data;
+    showError('');
+    emptyState.style.display = 'none';
+    reportFrame.style.display = 'block';
+    reportFrame.srcdoc = data.html || '';
+
+    document.getElementById('stageTitle').textContent = title;
+    const tEl = document.getElementById('stageTiming');
+    tEl.textContent = elapsedMs + ' ms';
+    tEl.style.display = 'inline-block';
+
+    const gEl = document.getElementById('stageGatePill');
+    if (data.gate && data.gate.evaluated) {
+      gEl.innerHTML = '<span class="pill ' + (data.gate.passed ? 'good' : 'bad') + '">' +
+        (data.gate.passed ? 'CI GATE PASS' : 'CI GATE FAIL') + '</span>';
+    } else {
+      gEl.innerHTML = '';
+    }
+
+    document.getElementById('exportActions').style.display = 'flex';
+    document.getElementById('dlSpeedscopeBtn').style.display = data.speedscope ? 'inline-flex' : 'none';
+    document.getElementById('dlFoldedBtn').style.display = data.folded ? 'inline-flex' : 'none';
+    document.getElementById('dlPolicyBtn').style.display = data.policy_json ? 'inline-flex' : 'none';
+  }
+
+  function setBusy(busy) {
+    const runBtn = document.getElementById('runBtn');
+    const demoBtn = document.getElementById('runDemoBtn');
+    runBtn.disabled = busy;
+    demoBtn.disabled = busy;
+    runBtn.textContent = busy ? 'Analyzing...' : 'Run Analysis';
+  }
+
+  async function runAnalysis() {
+    setBusy(true);
+    showError('');
+    const t0 = performance.now();
+    try {
+      const clip = document.getElementById('optClipSteps').checked;
+      const norm = document.getElementById('optNormalize').checked;
+      const skip = Number(document.getElementById('optSkipWarmup').value || 0);
+      const kw = Number(document.getElementById('optKernelWait').value || 30);
+
+      let url = '/api/' + currentMode;
+      let fetchOpts = { method: 'POST' };
+      let title = currentMode.toUpperCase();
+
+      if (currentMode === 'analyze') {
+        if (uploadedFiles.length > 0) {
+          const fd = new FormData();
+          fd.append('file', uploadedFiles[0]);
+          fd.append('clip_to_steps', String(clip));
+          fd.append('skip_warmup_steps', String(skip));
+          fd.append('kernel_wait_us', String(kw));
+          fetchOpts.body = fd;
+          title = 'Analyze: ' + uploadedFiles[0].name;
+        } else {
+          const p = document.getElementById('analyzeSelect').value;
+          if (!p) throw new Error('Select a workspace trace or upload a .json/.json.gz file.');
+          fetchOpts.headers = { 'Content-Type': 'application/json' };
+          fetchOpts.body = JSON.stringify({ path: p, clip_to_steps: clip, skip_warmup_steps: skip, kernel_wait_us: kw });
+          title = 'Analyze: ' + p;
+        }
+      } else if (currentMode === 'diff') {
+        const gBubble = optNum('gDiffBubble'), gSync = optNum('gDiffSync'), gWall = optNum('gDiffWall'),
+              gMem = optNum('gDiffMem'), gKern = optNum('gDiffKern'), gAdded = optNum('gDiffAdded');
+        if (uploadedFiles.length >= 2) {
+          const fd = new FormData();
+          fd.append('baseline_file', uploadedFiles[0]);
+          fd.append('candidate_file', uploadedFiles[1]);
+          fd.append('clip_to_steps', String(clip));
+          fd.append('skip_warmup_steps', String(skip));
+          fd.append('kernel_wait_us', String(kw));
+          fd.append('normalize_kernels', String(norm));
+          if (gBubble != null) fd.append('max_bubble_increase_pct', String(gBubble));
+          if (gSync != null) fd.append('max_sync_increase_ms', String(gSync));
+          if (gWall != null) fd.append('max_wall_regression_pct', String(gWall));
+          if (gMem != null) fd.append('max_memory_increase_pct', String(gMem));
+          if (gKern != null) fd.append('max_kernel_regression_pct', String(gKern));
+          if (gAdded != null) fd.append('max_added_kernel_ms', String(gAdded));
+          fetchOpts.body = fd;
+          title = 'Diff: ' + uploadedFiles[0].name + ' vs ' + uploadedFiles[1].name;
+        } else {
+          const b = document.getElementById('diffBaseSelect').value;
+          const c = document.getElementById('diffCandSelect').value;
+          if (!b || !c) throw new Error('Select both Baseline and Candidate traces (or upload 2 files).');
+          const body = {
+            baseline_path: b, candidate_path: c,
+            clip_to_steps: clip, skip_warmup_steps: skip, kernel_wait_us: kw, normalize_kernels: norm
+          };
+          if (gBubble != null) body.max_bubble_increase_pct = gBubble;
+          if (gSync != null) body.max_sync_increase_ms = gSync;
+          if (gWall != null) body.max_wall_regression_pct = gWall;
+          if (gMem != null) body.max_memory_increase_pct = gMem;
+          if (gKern != null) body.max_kernel_regression_pct = gKern;
+          if (gAdded != null) body.max_added_kernel_ms = gAdded;
+          fetchOpts.headers = { 'Content-Type': 'application/json' };
+          fetchOpts.body = JSON.stringify(body);
+          title = 'Diff: ' + b + ' vs ' + c;
+        }
+      } else if (currentMode === 'cluster' || currentMode === 'trend') {
+        const checked = Array.from(document.querySelectorAll('#multiChecklist input:checked')).map(cb => cb.value);
+        const dir = document.getElementById('multiDirSelect').value;
+        const labelsRaw = (document.getElementById('trendLabels').value || '').trim();
+        if (uploadedFiles.length > 0) {
+          const fd = new FormData();
+          uploadedFiles.forEach(f => fd.append('files', f));
+          fd.append('clip_to_steps', String(clip));
+          fd.append('skip_warmup_steps', String(skip));
+          fd.append('kernel_wait_us', String(kw));
+          if (currentMode === 'trend') {
+            fd.append('normalize_kernels', String(norm));
+            if (labelsRaw) fd.append('labels', labelsRaw);
+            const c1 = optNum('gTrendCum'), c2 = optNum('gTrendSlope'), c3 = optNum('gTrendBubble'), c4 = optNum('gTrendVRAM');
+            if (c1 != null) fd.append('max_cumulative_regression_pct', String(c1));
+            if (c2 != null) fd.append('max_slope_pct_per_run', String(c2));
+            if (c3 != null) fd.append('max_bubble_drift_pct', String(c3));
+            if (c4 != null) fd.append('max_vram_drift_pct', String(c4));
+          } else {
+            const c1 = optNum('gClustComp'), c2 = optNum('gClustComm'), c3 = optNum('gClustMem'), c4 = optNum('gClustAct');
+            if (c1 != null) fd.append('max_compute_skew_pct', String(c1));
+            if (c2 != null) fd.append('max_comm_skew_pct', String(c2));
+            if (c3 != null) fd.append('max_mem_imbalance_pct', String(c3));
+            if (c4 != null) fd.append('min_cluster_active_pct', String(c4));
+          }
+          fetchOpts.body = fd;
+          title = (currentMode === 'cluster' ? 'Cluster' : 'Trend') + ' (' + uploadedFiles.length + ' uploaded files)';
+        } else {
+          if (!checked.length && !dir) throw new Error('Select a workspace directory, check trace files, or upload files.');
+          const body = { clip_to_steps: clip, skip_warmup_steps: skip, kernel_wait_us: kw };
+          if (checked.length) body.paths = checked; else body.dir = dir;
+          if (currentMode === 'trend') {
+            body.normalize_kernels = norm;
+            if (labelsRaw) body.labels = labelsRaw.split(',').map(s => s.trim()).filter(Boolean);
+            const c1 = optNum('gTrendCum'), c2 = optNum('gTrendSlope'), c3 = optNum('gTrendBubble'), c4 = optNum('gTrendVRAM');
+            if (c1 != null) body.max_cumulative_regression_pct = c1;
+            if (c2 != null) body.max_slope_pct_per_run = c2;
+            if (c3 != null) body.max_bubble_drift_pct = c3;
+            if (c4 != null) body.max_vram_drift_pct = c4;
+          } else {
+            const c1 = optNum('gClustComp'), c2 = optNum('gClustComm'), c3 = optNum('gClustMem'), c4 = optNum('gClustAct');
+            if (c1 != null) body.max_compute_skew_pct = c1;
+            if (c2 != null) body.max_comm_skew_pct = c2;
+            if (c3 != null) body.max_mem_imbalance_pct = c3;
+            if (c4 != null) body.min_cluster_active_pct = c4;
+          }
+          fetchOpts.headers = { 'Content-Type': 'application/json' };
+          fetchOpts.body = JSON.stringify(body);
+          title = (currentMode === 'cluster' ? 'Cluster: ' : 'Trend: ') + (checked.length ? (checked.length + ' files') : dir);
+        }
+      }
+
+      const res = await fetch(url, fetchOpts);
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || ('Request failed (' + res.status + ')'));
+      displayResult(data, title, Math.round(performance.now() - t0));
+    } catch (err) {
+      showError(err.message || String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function runDemo(scenario) {
+    setBusy(true);
+    showError('');
+    const t0 = performance.now();
+    try {
+      const modeMap = { 'analyze': 'analyze', 'sync-leak': 'diff', 'cluster-straggler': 'cluster', 'trend-creep': 'trend' };
+      if (modeMap[scenario]) setMode(modeMap[scenario]);
+      const res = await fetch('/api/demo', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scenario })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || 'Demo failed');
+      displayResult(data, 'Instant Demo: ' + scenario, Math.round(performance.now() - t0));
+    } catch (err) {
+      showError(err.message || String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  document.getElementById('runBtn').addEventListener('click', runAnalysis);
+  document.getElementById('runDemoBtn').addEventListener('click', () => {
+    runDemo(document.getElementById('demoSelect').value);
+  });
+  document.querySelectorAll('.quick-card[data-demo]').forEach(el => {
+    el.addEventListener('click', () => runDemo(el.dataset.demo));
+  });
+  document.getElementById('quickAnalyzeReal').addEventListener('click', () => {
+    setMode('analyze');
+    if (workspace.files && workspace.files.length > 0) {
+      runAnalysis();
+    } else {
+      runDemo('analyze');
+    }
+  });
+
+  function downloadBlob(content, filename, mime) {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  document.getElementById('copyMdBtn').addEventListener('click', async () => {
+    if (!lastResult || !lastResult.markdown) return;
+    try {
+      await navigator.clipboard.writeText(lastResult.markdown);
+      showToast('Copied PR Markdown to clipboard!');
+    } catch (e) {
+      downloadBlob(lastResult.markdown, 'kinetodiff_report.md', 'text/markdown;charset=utf-8');
+      showToast('Downloaded Markdown (clipboard blocked)');
+    }
+  });
+  document.getElementById('dlHtmlBtn').addEventListener('click', () => {
+    if (lastResult && lastResult.html) downloadBlob(lastResult.html, 'kinetodiff_' + lastResult.mode + '.html', 'text/html;charset=utf-8');
+  });
+  document.getElementById('dlJsonBtn').addEventListener('click', () => {
+    if (lastResult && lastResult.json_report) downloadBlob(lastResult.json_report, 'kinetodiff_' + lastResult.mode + '.json', 'application/json;charset=utf-8');
+  });
+  document.getElementById('dlMdBtn').addEventListener('click', () => {
+    if (lastResult && lastResult.markdown) downloadBlob(lastResult.markdown, 'kinetodiff_' + lastResult.mode + '.md', 'text/markdown;charset=utf-8');
+  });
+  document.getElementById('dlSpeedscopeBtn').addEventListener('click', () => {
+    if (lastResult && lastResult.speedscope) downloadBlob(lastResult.speedscope, 'kinetodiff_gpu.speedscope.json', 'application/json;charset=utf-8');
+  });
+  document.getElementById('dlFoldedBtn').addEventListener('click', () => {
+    if (lastResult && lastResult.folded) downloadBlob(lastResult.folded, 'kinetodiff_gpu.folded', 'text/plain;charset=utf-8');
+  });
+  document.getElementById('dlPolicyBtn').addEventListener('click', () => {
+    if (lastResult && lastResult.policy_json) downloadBlob(lastResult.policy_json, 'kinetodiff_policy.json', 'application/json;charset=utf-8');
+  });
+
+  loadWorkspace();
+})();
+</script>
+</body>
+</html>

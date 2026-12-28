@@ -1,16 +1,19 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"io"
 	"math"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/LynPtl/pt-go-kinetodiff/internal/analyze"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/cluster"
@@ -18,6 +21,7 @@ import (
 	"github.com/LynPtl/pt-go-kinetodiff/internal/gate"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/parser"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/report"
+	"github.com/LynPtl/pt-go-kinetodiff/internal/server"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/synth"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/trace"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/trend"
@@ -82,6 +86,8 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 		return runTrend(args[1:], stdout, stderr)
 	case "export":
 		return runExport(args[1:], stdin, stdout, stderr)
+	case "serve":
+		return runServe(args[1:], stdout, stderr)
 	case "gen-demo":
 		return runGenDemo(args[1:], stdout, stderr)
 	case "version", "--version", "-v":
@@ -106,6 +112,7 @@ Usage:
   kinetodiff cluster <dir-or-rank-traces...> [flags]
   kinetodiff trend <dir-or-run-files...> [flags]
   kinetodiff export <trace.json[.gz] | -> --format folded|speedscope [flags]
+  kinetodiff serve [--addr 127.0.0.1:8787] [--workspace .] [flags]
   kinetodiff gen-demo --out-dir <dir> [flags]
   kinetodiff version
 
@@ -115,6 +122,7 @@ Commands:
   cluster   Multi-rank distributed DDP/FSDP/TP straggler, NCCL barrier skew, and Rank-0 VRAM imbalance analysis
   trend     Longitudinal CI performance creep, OLS regression slope, and change-point detection across N commits/runs
   export    Export trace call-tree stacks to Brendan Gregg folded stacks or Speedscope v0.0.1 JSON
+  serve     Launch zero-dependency local KinetoDiff Web Studio (analyze, diff, cluster, trend, instant demos)
   gen-demo  Generate realistic synthetic PyTorch Kineto demo traces (baseline, pathologies, cluster-straggler, or trend-creep)
   version   Print version and build metadata
 
@@ -1079,6 +1087,60 @@ func runGenDemo(args []string, stdout, stderr io.Writer) int {
 			sizeMB = float64(fi.Size()) / (1024 * 1024)
 		}
 		fmt.Fprintf(stdout, "generated %s (%.2f MiB)\n", p, sizeMB)
+	}
+	return exitOK
+}
+
+func runServe(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	addr := fs.String("addr", server.DefaultAddr, "HTTP bind address (loopback default 127.0.0.1:8787; supports :0 ephemeral port)")
+	workspace := fs.String("workspace", ".", "Read-only workspace root directory exposed to trace picker")
+	maxUploadMB := fs.Int64("max-upload-mb", 256, "Maximum HTTP upload body size in MiB (> 0)")
+	maxTraceBytes := fs.Int64("max-trace-bytes", parser.DefaultMaxDecompressedBytes, "Maximum decompressed trace size in bytes")
+
+	if err := fs.Parse(reorderFlags(args, nil)); err != nil {
+		if err == flag.ErrHelp {
+			return exitOK
+		}
+		return exitErr
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "error: serve does not accept positional arguments (got %q)\n", fs.Arg(0))
+		return exitErr
+	}
+	if strings.TrimSpace(*addr) == "" {
+		fmt.Fprintln(stderr, "error: --addr must not be empty")
+		return exitErr
+	}
+	if *maxUploadMB <= 0 {
+		fmt.Fprintf(stderr, "error: --max-upload-mb must be > 0 (got %d)\n", *maxUploadMB)
+		return exitErr
+	}
+	if *maxTraceBytes <= 0 {
+		fmt.Fprintf(stderr, "error: --max-trace-bytes must be > 0 (got %d)\n", *maxTraceBytes)
+		return exitErr
+	}
+
+	srv, err := server.New(server.Config{
+		Addr:           *addr,
+		WorkspaceDir:   *workspace,
+		MaxUploadBytes: (*maxUploadMB) << 20,
+		MaxTraceBytes:  *maxTraceBytes,
+		LogOut:         stdout,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return exitErr
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := srv.ListenAndServe(ctx); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return exitErr
 	}
 	return exitOK
 }

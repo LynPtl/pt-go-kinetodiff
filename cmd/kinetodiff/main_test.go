@@ -387,3 +387,22 @@ func TestCLITrendCreepEndToEndGateAndCollisions(t *testing.T) {
 		t.Fatalf("expected exitErr (2) for colliding trend output paths, got %d", code)
 	}
 }
+
+func TestCLIServeFlagValidation(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"serve", "--help"}, &out, &errBuf); code != exitOK {
+		t.Fatalf("serve --help expected exit 0, got %d", code)
+	}
+	errBuf.Reset()
+	if code := run([]string{"serve", "--addr", ""}, &out, &errBuf); code != exitErr {
+		t.Fatalf("serve empty --addr expected exit 2, got %d", code)
+	}
+	errBuf.Reset()
+	if code := run([]string{"serve", "--max-upload-mb", "0"}, &out, &errBuf); code != exitErr {
+		t.Fatalf("serve --max-upload-mb 0 expected exit 2, got %d", code)
+	}
+	errBuf.Reset()
+	if code := run([]string{"serve", "--workspace", filepath.Join(t.TempDir(), "does-not-exist")}, &out, &errBuf); code != exitErr {
+		t.Fatalf("serve nonexistent workspace expected exit 2, got %d", code)
+	}
+}
