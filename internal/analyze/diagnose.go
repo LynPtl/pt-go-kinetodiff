@@ -18,7 +18,7 @@ func diagnose(r *Report) []Finding {
 		totalSyncHostUs += sc.TotalUs
 		totalSyncCalls += sc.Calls
 	}
-	if r.Idle.SyncStallPct >= 5.0 || r.Idle.SyncStallUs >= 2000.0 || (r.GPUWindowUs > 0 && totalSyncHostUs/r.GPUWindowUs*100 >= 8.0) {
+	if r.Idle.SyncStallPct >= 3.0 || (r.Idle.SyncStallPct >= 2.0 && r.Idle.SyncStallUs >= 2000.0) || (r.GPUWindowUs > 0 && totalSyncHostUs/r.GPUWindowUs*100 >= 12.0 && r.Idle.SyncStallPct >= 2.0) {
 		sev := SeverityWarn
 		if r.Idle.SyncStallPct >= 15.0 || r.Idle.SyncStallUs >= 20000.0 {
 			sev = SeverityCritical
@@ -170,7 +170,34 @@ func diagnose(r *Report) []Finding {
 		}
 	}
 
-	// 6. Trace Integrity Warning (Truncated tail / unclosed B events)
+	// 6. High Step-to-Step Jitter (ProfilerStep#* variance)
+	if r.Steps.HasSteps && r.Steps.StepCount >= 3 && r.Steps.JitterCVPct >= 15.0 {
+		sev := SeverityWarn
+		if r.Steps.JitterCVPct >= 30.0 {
+			sev = SeverityCritical
+		}
+		var slowest StepStat
+		for _, st := range r.Steps.Steps {
+			if st.EffectiveUs > slowest.EffectiveUs {
+				slowest = st
+			}
+		}
+		findings = append(findings, Finding{
+			ID:       "step_jitter",
+			Severity: sev,
+			Category: "Step Variance / Jitter",
+			Title:    "High Step-to-Step Execution Jitter Across ProfilerSteps",
+			Metric:   fmt.Sprintf("CV %.1f%% (mean %.2f ms, max %.2f ms in %s)", r.Steps.JitterCVPct, r.Steps.MeanStepUs/1000.0, slowest.EffectiveUs/1000.0, slowest.Name),
+			Summary: fmt.Sprintf("Iteration latency varied significantly across %d steps (min %.2f ms, P50 %.2f ms, max %.2f ms).",
+				r.Steps.StepCount, r.Steps.MinStepUs/1000.0, r.Steps.P50StepUs/1000.0, r.Steps.MaxStepUs/1000.0),
+			Evidence: []string{
+				fmt.Sprintf("Slowest step %s: %.2f ms (GPU active %.1f%%, idle %.1f%%)", slowest.Name, slowest.EffectiveUs/1000.0, slowest.GPUActivePct, slowest.IdlePct),
+			},
+			Recommendation: "Skip warmup iterations before profiling, check intermittent DataLoader stalls, Python GC pauses (gc.disable() / manual collection), or dynamic tensor shapes triggering re-compilation / allocator retries.",
+		})
+	}
+
+	// 7. Trace Integrity Warning (Truncated tail / unclosed B events)
 	if r.TraceStats.TruncatedTail || r.TraceStats.UnclosedBEvents > 0 {
 		findings = append(findings, Finding{
 			ID:             "trace_integrity_warning",

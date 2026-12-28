@@ -60,6 +60,21 @@ func WriteAnalyzeText(w io.Writer, rep *analyze.Report, topN int) error {
 			orNone(rep.Memory.PeakOp))
 	}
 
+	// Per-Step Breakdown
+	if rep.Steps.HasSteps {
+		st := rep.Steps
+		fmt.Fprintf(&b, "\n--- PER-STEP PERFORMANCE & JITTER (%d ProfilerSteps) ----------------------------\n", st.StepCount)
+		fmt.Fprintf(&b, "  Mean: %.2f ms | P50: %.2f ms | P95: %.2f ms | Max: %.2f ms | Jitter CV: %.1f%%\n",
+			st.MeanStepUs/1000.0, st.P50StepUs/1000.0, st.P95StepUs/1000.0, st.MaxStepUs/1000.0, st.JitterCVPct)
+		fmt.Fprintf(&b, "  %-18s %10s %10s %9s %9s %9s %8s\n",
+			"Step", "Dur(ms)", "Active%", "Comp%", "Idle%", "Sync(ms)", "Kernels")
+		for _, s := range st.Steps {
+			fmt.Fprintf(&b, "  %-18s %10.2f %9.1f%% %8.1f%% %8.1f%% %9.2f %8d\n",
+				trunc(s.Name, 18), s.EffectiveUs/1000.0, s.GPUActivePct, s.ComputePct,
+				s.IdlePct, s.SyncStallUs/1000.0, s.KernelCount)
+		}
+	}
+
 	// Findings
 	if len(rep.Findings) > 0 {
 		fmt.Fprintf(&b, "\n--- AUTOMATED ROOT-CAUSE FINDINGS ----------------------------------------------\n")

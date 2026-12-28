@@ -29,14 +29,19 @@ type streamParser struct {
 	hasLastTS   bool
 }
 
-// ParseFile opens a Kineto trace (.json or .json.gz) and streams it into a compact Trace.
+// ParseFile opens a Kineto trace (.json or .json.gz) and streams it into a compact Trace,
+// using the file size to pre-size internal slices and avoid repeated reallocations.
 func ParseFile(path string) (*trace.Trace, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("open trace %q: %w", path, err)
 	}
 	defer f.Close()
-	tr, err := ParseReader(f)
+	var sizeHint int64
+	if fi, serr := f.Stat(); serr == nil {
+		sizeHint = fi.Size()
+	}
+	tr, err := ParseReaderWithSizeHint(f, sizeHint)
 	if err != nil {
 		return nil, fmt.Errorf("parse trace %q: %w", path, err)
 	}
@@ -48,11 +53,23 @@ func ParseFile(path string) (*trace.Trace, error) {
 
 // ParseReader streams a Kineto trace from r, auto-detecting gzip compression via magic bytes.
 func ParseReader(r io.Reader) (*trace.Trace, error) {
-	br := bufio.NewReaderSize(r, 4096)
-	tr := trace.NewTrace()
+	return ParseReaderWithSizeHint(r, 0)
+}
 
-	// Auto-detect gzip magic header 0x1f 0x8b.
+// ParseReaderWithSizeHint streams a Kineto trace from r using sizeHint (in bytes, 0 if unknown)
+// to pre-allocate compact Event slices.
+func ParseReaderWithSizeHint(r io.Reader, sizeHint int64) (*trace.Trace, error) {
+	br := bufio.NewReaderSize(r, 4096)
+
+	isGzip := false
 	if magic, err := br.Peek(2); err == nil && len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+		isGzip = true
+	}
+
+	evCap, detailCap := estimateCapacities(sizeHint, isGzip)
+	tr := trace.NewTraceWithCapacity(evCap, detailCap)
+
+	if isGzip {
 		gz, err := gzip.NewReader(br)
 		if err != nil {
 			return nil, fmt.Errorf("open gzip stream: %w", err)
@@ -63,6 +80,30 @@ func ParseReader(r io.Reader) (*trace.Trace, error) {
 	}
 
 	return parseStream(br, tr)
+}
+
+func estimateCapacities(sizeHint int64, isGzip bool) (int, int) {
+	if sizeHint <= 0 {
+		return 4096, 1024
+	}
+	estBytes := sizeHint
+	if isGzip {
+		// Real Kineto JSON compresses ~12-16x under gzip.
+		estBytes = sizeHint * 14
+	}
+	// Typical Kineto complete event averages ~300-400 bytes in JSON (excluding metadata/flows).
+	evCap := int(estBytes / 320)
+	if evCap < 4096 {
+		evCap = 4096
+	}
+	if evCap > 2_000_000 {
+		evCap = 2_000_000
+	}
+	detailCap := evCap / 4
+	if detailCap < 1024 {
+		detailCap = 1024
+	}
+	return evCap, detailCap
 }
 
 func parseStream(r io.Reader, tr *trace.Trace) (*trace.Trace, error) {
@@ -280,6 +321,8 @@ func (p *streamParser) parseEventObject() error {
 		deviceType       int32 = -1
 		metaArgNameBytes []byte
 		hasMetaArgName   bool
+		flowID           int64
+		hasFlowID        bool
 	)
 
 	next, err := p.sc.peekNonWS()
@@ -312,6 +355,8 @@ func (p *streamParser) parseEventObject() error {
 				fieldTag = 4
 			} else if k0 == 'p' && k1 == 'h' {
 				fieldTag = 3
+			} else if k0 == 'i' && k1 == 'd' {
+				fieldTag = 9
 			}
 		case 3:
 			if k0 == 'c' && string(keyBytes) == "cat" {
@@ -384,6 +429,13 @@ func (p *streamParser) parseEventObject() error {
 			if err != nil {
 				return err
 			}
+		case 9: // id (used by ac2g flow events)
+			v, err := p.sc.readIDValue(p.strIDs, &p.nextSynthID)
+			if err != nil {
+				return err
+			}
+			flowID = v
+			hasFlowID = true
 		default:
 			if err := p.sc.skipValue(); err != nil {
 				return err
@@ -478,8 +530,18 @@ func (p *streamParser) parseEventObject() error {
 		p.tr.Events = append(p.tr.Events, ev)
 	case trace.PhaseCounter:
 		// Counters without memory fields are skipped to keep Events compact.
+	case trace.PhaseFlowStart, trace.PhaseFlowEnd:
+		if hasFlowID && (p.tr.Strings.Get(ev.CatID) == "ac2g" || p.tr.Strings.Get(ev.NameID) == "ac2g") {
+			p.tr.Flows = append(p.tr.Flows, trace.FlowEvent{
+				ID:    flowID,
+				TS:    ev.TS,
+				PID:   ev.PID,
+				TID:   ev.TID,
+				Phase: ev.Phase,
+			})
+		}
 	default:
-		// Flow arrows ('s','t','f') and unknown phases are skipped.
+		// Flow step ('t') and unknown phases are skipped.
 	}
 
 	return nil

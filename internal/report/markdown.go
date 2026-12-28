@@ -38,6 +38,11 @@ func WriteAnalyzeMarkdown(w io.Writer, rep *analyze.Report, topN int) error {
 			analyze.FormatBytes(rep.Memory.PeakReservedBytes),
 			mdEscape(orNone(rep.Memory.PeakOp)))
 	}
+	if rep.Steps.HasSteps {
+		fmt.Fprintf(&b, "| Per-Step Latency (%d steps) | Mean **%.2f ms** / P50 %.2f ms / P95 %.2f ms / Jitter CV **%.1f%%** |\n",
+			rep.Steps.StepCount, rep.Steps.MeanStepUs/1000.0, rep.Steps.P50StepUs/1000.0,
+			rep.Steps.P95StepUs/1000.0, rep.Steps.JitterCVPct)
+	}
 
 	if len(rep.Findings) > 0 {
 		fmt.Fprintf(&b, "\n### Root-Cause Findings\n\n")

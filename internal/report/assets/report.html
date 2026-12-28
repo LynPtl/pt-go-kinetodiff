@@ -276,6 +276,22 @@ tbody tr:hover { background: var(--bg-hover); }
     </div>
   </section>
 
+  <section class="section" id="stepsSection" style="display:none">
+    <div class="section-header">
+      <h2 class="section-title">Per-Step Performance &amp; Jitter (ProfilerStep#*)</h2>
+      <span id="stepsSummaryMeta" style="font-family:var(--mono);font-size:12px;color:var(--text-muted)"></span>
+    </div>
+    <div class="card">
+      <canvas id="stepsCanvas" height="160" style="height:160px;margin-bottom:12px"></canvas>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Step</th><th class="num">Duration (ms)</th><th class="num">GPU Active %</th><th class="num">Compute %</th><th class="num">Idle / Bubble %</th><th class="num">Sync Stall (ms)</th><th class="num">Kernels</th></tr></thead>
+          <tbody id="stepsTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
   <section class="section" id="memorySection" style="display:none">
     <div class="section-header">
       <h2 class="section-title">GPU Memory Timeline &amp; Peak Attribution</h2>
@@ -780,6 +796,79 @@ tbody tr:hover { background: var(--bg-hover); }
     drawTimeline();
   });
 
+  // Per-Step (ProfilerStep#*) Chart & Table
+  function drawStepsSection() {
+    const st = ANALYZE.steps;
+    const baseSt = IS_DIFF ? DIFF.baseline.steps : null;
+    if (!st || !st.has_steps || !(st.steps && st.steps.length)) return;
+    document.getElementById('stepsSection').style.display = 'block';
+    let meta = st.step_count + ' steps • Mean: ' + fmtMs(st.mean_step_us) +
+      ' • P50: ' + fmtMs(st.p50_step_us) + ' • P95: ' + fmtMs(st.p95_step_us) +
+      ' • Jitter CV: ' + st.jitter_cv_pct.toFixed(1) + '%';
+    if (baseSt && baseSt.has_steps) {
+      meta += '  (Base Mean: ' + fmtMs(baseSt.mean_step_us) + ', CV ' + baseSt.jitter_cv_pct.toFixed(1) + '%)';
+    }
+    document.getElementById('stepsSummaryMeta').textContent = meta;
+
+    document.getElementById('stepsTableBody').innerHTML = st.steps.map(s =>
+      '<tr><td class="name-cell">' + esc(s.name) + '</td>' +
+      '<td class="num">' + (s.effective_us / 1000).toFixed(2) + '</td>' +
+      '<td class="num">' + s.gpu_active_pct.toFixed(1) + '%</td>' +
+      '<td class="num">' + s.compute_pct.toFixed(1) + '%</td>' +
+      '<td class="num">' + s.idle_pct.toFixed(1) + '%</td>' +
+      '<td class="num">' + (s.sync_stall_us / 1000).toFixed(2) + '</td>' +
+      '<td class="num">' + s.kernel_count + '</td></tr>'
+    ).join('');
+
+    const c = document.getElementById('stepsCanvas');
+    const { ctx, w, h } = setupHiDPI(c, 160);
+    ctx.clearRect(0, 0, w, h);
+    const padL = 62, padR = 16, padT = 16, padB = 26;
+    const plotW = w - padL - padR, plotH = h - padT - padB;
+    const steps = st.steps;
+    let maxUs = Math.max(1, ...steps.map(s => s.effective_us));
+    if (baseSt && baseSt.steps) {
+      maxUs = Math.max(maxUs, ...baseSt.steps.map(s => s.effective_us));
+    }
+    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+    const textCol = isLight ? '#475569' : '#94a3b8';
+    const gridCol = isLight ? '#e2e8f0' : '#1e293b';
+    ctx.font = '11px ui-monospace, monospace';
+
+    for (let i = 0; i <= 3; i++) {
+      const v = (maxUs * i) / 3;
+      const y = h - padB - (v / maxUs) * plotH;
+      ctx.strokeStyle = gridCol; ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+      ctx.fillStyle = textCol; ctx.fillText((v / 1000).toFixed(1) + 'ms', 6, y + 4);
+    }
+
+    const slotW = plotW / Math.max(1, steps.length);
+    const barW = Math.min(48, Math.max(10, slotW * 0.56));
+    steps.forEach((s, idx) => {
+      const cx = padL + idx * slotW + slotW / 2;
+      const x = cx - barW / 2;
+      const totalH = (s.effective_us / maxUs) * plotH;
+      const activeH = (s.gpu_active_us / maxUs) * plotH;
+      const idleH = Math.max(0, totalH - activeH);
+      const yTop = h - padB - totalH;
+      // Idle portion (rose/amber) on top, Active GPU (sky) on bottom
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillRect(x, h - padB - activeH, barW, activeH);
+      if (idleH > 0.5) {
+        ctx.fillStyle = s.sync_stall_us > s.idle_us * 0.3 ? '#f43f5e' : '#fb923c';
+        ctx.fillRect(x, yTop, barW, idleH);
+      }
+      if (baseSt && baseSt.steps && baseSt.steps[idx]) {
+        const by = h - padB - (baseSt.steps[idx].effective_us / maxUs) * plotH;
+        ctx.strokeStyle = '#10b981'; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(x - 3, by); ctx.lineTo(x + barW + 3, by); ctx.stroke();
+      }
+      ctx.fillStyle = textCol;
+      const shortLbl = s.name.replace('ProfilerStep', 'S');
+      ctx.fillText(shortLbl, Math.max(padL, cx - shortLbl.length * 3.2), h - 8);
+    });
+  }
+
   // Memory Chart
   function drawMemoryChart() {
     const mem = ANALYZE.memory;
@@ -1156,6 +1245,7 @@ tbody tr:hover { background: var(--bg-hover); }
 
   function drawAllCanvases() {
     drawTimeline();
+    drawStepsSection();
     drawMemoryChart();
     drawFlamegraph();
   }
@@ -1165,6 +1255,7 @@ tbody tr:hover { background: var(--bg-hover); }
   renderStatusFilters();
   renderTable();
   resetTimelineView();
+  drawStepsSection();
   drawMemoryChart();
   drawFlamegraph();
   window.addEventListener('resize', drawAllCanvases);

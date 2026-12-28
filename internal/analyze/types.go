@@ -284,6 +284,7 @@ type Report struct {
 	Temporal        TemporalBreakdown      `json:"temporal"`
 	Devices         []DeviceBreakdown      `json:"devices"`
 	Idle            IdleBreakdown          `json:"idle"`
+	Steps           StepSummary            `json:"steps"`
 	SmallKernels    SmallKernelStats       `json:"small_kernels"`
 	Memory          MemorySummary          `json:"memory"`
 	Kernels         []KernelStat           `json:"kernels"`

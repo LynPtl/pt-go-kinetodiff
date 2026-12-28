@@ -78,6 +78,7 @@ const (
 	KindCPUOp
 	KindPythonFunc
 	KindUserAnnotation
+	KindGPUUserAnnotation
 	KindCUDARuntime
 	KindCUDADriver
 	KindKernel
@@ -97,6 +98,8 @@ func (k EventKind) String() string {
 		return "python_function"
 	case KindUserAnnotation:
 		return "user_annotation"
+	case KindGPUUserAnnotation:
+		return "gpu_user_annotation"
 	case KindCUDARuntime:
 		return "cuda_runtime"
 	case KindCUDADriver:
@@ -229,6 +232,15 @@ type KernelDetail struct {
 	SharedMemory       int32
 }
 
+// FlowEvent captures an async CPU-to-GPU ("ac2g") flow arrow endpoint ("s" or "f").
+type FlowEvent struct {
+	ID    int64
+	TS    float64
+	PID   int64
+	TID   int64
+	Phase Phase
+}
+
 // MemoryEvent captures a PyTorch "[memory]" instant event sample.
 type MemoryEvent struct {
 	TS             float64
@@ -295,6 +307,7 @@ type Trace struct {
 	Events          []Event
 	KernelDetails   []KernelDetail // index 0 is unused sentinel
 	MemoryEvents    []MemoryEvent
+	Flows           []FlowEvent
 	DeviceProps     []DeviceProperty
 	DistributedInfo DistributedInfo
 	ProcessNames    map[int64]string
@@ -308,11 +321,24 @@ type Trace struct {
 
 // NewTrace constructs an initialized Trace with reasonable starting capacities.
 func NewTrace() *Trace {
+	return NewTraceWithCapacity(4096, 1024)
+}
+
+// NewTraceWithCapacity constructs a Trace with pre-sized Events and KernelDetails slices
+// to minimize slice reallocations and memmove overhead on large traces.
+func NewTraceWithCapacity(eventCap, detailCap int) *Trace {
+	if eventCap < 4096 {
+		eventCap = 4096
+	}
+	if detailCap < 1024 {
+		detailCap = 1024
+	}
 	return &Trace{
 		Strings:       NewStringTable(),
-		Events:        make([]Event, 0, 4096),
-		KernelDetails: make([]KernelDetail, 1, 1024), // 0 = no detail sentinel
+		Events:        make([]Event, 0, eventCap),
+		KernelDetails: make([]KernelDetail, 1, detailCap), // 0 = no detail sentinel
 		MemoryEvents:  make([]MemoryEvent, 0, 256),
+		Flows:         make([]FlowEvent, 0, 256),
 		ProcessNames:  make(map[int64]string, 16),
 		ThreadNames:   make(map[PIDTID]string, 64),
 	}
@@ -351,8 +377,10 @@ func ClassifyEvent(ph Phase, cat, name string) (EventKind, KernelClass, bool) {
 		return KindCPUOp, ClassNone, false
 	case "python_function":
 		return KindPythonFunc, ClassNone, false
-	case "user_annotation", "gpu_user_annotation":
+	case "user_annotation":
 		return KindUserAnnotation, ClassNone, false
+	case "gpu_user_annotation":
+		return KindGPUUserAnnotation, ClassNone, false
 	case "cuda_runtime", "hip_runtime":
 		return KindCUDARuntime, ClassNone, IsSyncRuntimeCall(name)
 	case "cuda_driver", "hip_driver":
@@ -372,6 +400,8 @@ func ClassifyEvent(ph Phase, cat, name string) (EventKind, KernelClass, bool) {
 		return KindCPUOp, ClassNone, false
 	case lcat == "python_function":
 		return KindPythonFunc, ClassNone, false
+	case lcat == "gpu_user_annotation":
+		return KindGPUUserAnnotation, ClassNone, false
 	case strings.Contains(lcat, "user_annotation"):
 		return KindUserAnnotation, ClassNone, false
 	case lcat == "cuda_runtime" || lcat == "hip_runtime":

@@ -1,0 +1,111 @@
+package analyze_test
+
+import (
+	"math"
+	"path/filepath"
+	"testing"
+
+	"github.com/LynPtl/pt-go-kinetodiff/internal/analyze"
+	"github.com/LynPtl/pt-go-kinetodiff/internal/diff"
+	"github.com/LynPtl/pt-go-kinetodiff/internal/parser"
+)
+
+func loadRealTrace(t *testing.T, filename string) *analyze.Report {
+	t.Helper()
+	path := filepath.Join("..", "..", "testdata", "real", filename)
+	tr, err := parser.ParseFile(path)
+	if err != nil {
+		t.Fatalf("ParseFile(%s): %v", filename, err)
+	}
+	if !tr.Stats.Gzipped {
+		t.Errorf("%s: expected gzipped=true", filename)
+	}
+	if tr.Stats.TruncatedTail {
+		t.Errorf("%s: unexpected truncated tail warnings: %v", filename, tr.Stats.Warnings)
+	}
+	if len(tr.Flows) == 0 {
+		t.Errorf("%s: expected real PyTorch ac2g flow events to be parsed", filename)
+	}
+	return analyze.Analyze(tr, analyze.DefaultOptions())
+}
+
+func TestRealT4PyTorchTracesAndHTAParity(t *testing.T) {
+	base := loadRealTrace(t, "real_baseline.pt.trace.json.gz")
+	syncLeak := loadRealTrace(t, "real_sync_leak.pt.trace.json.gz")
+	unfused := loadRealTrace(t, "real_unfused_ops.pt.trace.json.gz")
+	hostStarve := loadRealTrace(t, "real_host_starve.pt.trace.json.gz")
+
+	// 1. Real Tesla T4 device metadata & ProfilerStep#* extraction.
+	if len(base.DeviceProps) == 0 || base.DeviceProps[0].Name != "Tesla T4" {
+		t.Fatalf("expected Tesla T4 device property, got %+v", base.DeviceProps)
+	}
+	if !base.Steps.HasSteps || base.Steps.StepCount != 3 {
+		t.Fatalf("expected 3 ProfilerStep#* entries in real_baseline, got %+v", base.Steps)
+	}
+	if base.Steps.MeanStepUs <= 30000 {
+		t.Fatalf("unexpected mean step duration: %.2f us", base.Steps.MeanStepUs)
+	}
+
+	// 2. Exclusive sweep-line breakdown sums strictly to 100% on real traces.
+	for name, r := range map[string]*analyze.Report{
+		"baseline":    base,
+		"sync_leak":   syncLeak,
+		"unfused_ops": unfused,
+		"host_starve": hostStarve,
+	} {
+		tb := r.Temporal
+		sum := tb.ComputePct + tb.NonOverlappedCommPct + tb.NonOverlappedMemPct + tb.NonOverlappedOtherPct + tb.IdlePct
+		if math.Abs(sum-100.0) > 1e-6 {
+			t.Errorf("%s: exclusive temporal percentages sum to %.6f, want 100.0", name, sum)
+		}
+		if !r.Memory.HasMemoryEvents || r.Memory.PeakAllocatedBytes < 500*1024*1024 {
+			t.Errorf("%s: expected real GPU VRAM peak > 500 MiB, got %d", name, r.Memory.PeakAllocatedBytes)
+		}
+		if r.Memory.PeakOp == "" {
+			t.Errorf("%s: expected PeakOp attribution on real PyTorch trace", name)
+		}
+	}
+
+	// 3. Clean baseline must NOT emit false-positive CRITICAL/WARN sync_stall findings.
+	for _, f := range base.Findings {
+		if f.ID == "sync_stall" && (f.Severity == analyze.SeverityWarn || f.Severity == analyze.SeverityCritical) {
+			t.Errorf("clean real_baseline emitted false-positive sync_stall %s: %s", f.Severity, f.Metric)
+		}
+	}
+
+	// 4. Real Meta HTA parity checks (verified on Colab T4 with HolisticTraceAnalysis):
+	//    - real_baseline: HTA compute=94.96%, idle=3.97%
+	//    - real_host_starve: HTA compute=60.38%, idle=38.77%, host_wait share=96%, kernel_wait share=4%
+	if base.Temporal.ComputePct < 93.0 || base.Temporal.ComputePct > 98.0 {
+		t.Errorf("real_baseline ComputePct = %.2f%%, expected ~95-96%%", base.Temporal.ComputePct)
+	}
+	if hostStarve.Temporal.IdlePct < 30.0 {
+		t.Errorf("real_host_starve IdlePct = %.2f%%, expected >= 30%%", hostStarve.Temporal.IdlePct)
+	}
+	if hostStarve.Idle.HostWaitShare < 85.0 {
+		t.Errorf("real_host_starve HostWaitShare = %.2f%%, expected >= 85%% (HTA=96%%)", hostStarve.Idle.HostWaitShare)
+	}
+
+	// 5. Pathology discrimination across real traces:
+	//    - sync_leak has >2x idle % and 4x more sync calls than baseline.
+	if syncLeak.Temporal.IdlePct <= base.Temporal.IdlePct+2.0 {
+		t.Errorf("real_sync_leak IdlePct=%.2f%% did not clearly exceed baseline %.2f%%", syncLeak.Temporal.IdlePct, base.Temporal.IdlePct)
+	}
+	if syncLeak.CorrelateStats.TotalSyncEvents <= base.CorrelateStats.TotalSyncEvents*2 {
+		t.Errorf("real_sync_leak sync calls=%d vs baseline=%d", syncLeak.CorrelateStats.TotalSyncEvents, base.CorrelateStats.TotalSyncEvents)
+	}
+	//    - unfused_ops launches significantly more kernels than baseline.
+	if unfused.SmallKernels.TotalKernels <= base.SmallKernels.TotalKernels+300 {
+		t.Errorf("real_unfused_ops kernels=%d vs baseline=%d", unfused.SmallKernels.TotalKernels, base.SmallKernels.TotalKernels)
+	}
+
+	// 6. Semantic TraceDiff on real baseline vs real host_starve & real sync_leak.
+	drStarve := diff.Compare(base, hostStarve, diff.DefaultOptions())
+	if !drStarve.Steps.HasSteps || drStarve.Executive.IdlePctDeltaPP < 25.0 {
+		t.Errorf("expected >25 pp idle jump in baseline->host_starve diff, got %.2f pp", drStarve.Executive.IdlePctDeltaPP)
+	}
+	drSync := diff.Compare(base, syncLeak, diff.DefaultOptions())
+	if drSync.Executive.IdlePctDeltaPP < 2.0 {
+		t.Errorf("expected >2 pp idle jump in baseline->sync_leak diff, got %.2f pp", drSync.Executive.IdlePctDeltaPP)
+	}
+}

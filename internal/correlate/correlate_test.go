@@ -75,3 +75,35 @@ func TestBuildContainmentAndCorrelation(t *testing.T) {
 		t.Fatalf("expected active cpu_op at ts=150 to be aten::mm, got %d", active)
 	}
 }
+
+func TestAC2GFlowFallbackCorrelation(t *testing.T) {
+	// GPU kernel has NO args.correlation and NO args["External id"], only linked via ac2g s/f flow!
+	raw := `{"traceEvents":[
+		{"ph":"X","cat":"cpu_op","name":"aten::matmul","pid":10,"tid":1,"ts":100,"dur":80},
+		{"ph":"X","cat":"cuda_runtime","name":"cudaGraphLaunch","pid":10,"tid":1,"ts":110,"dur":20},
+		{"ph":"s","cat":"ac2g","name":"ac2g","id":9001,"pid":10,"tid":1,"ts":120},
+		{"ph":"f","cat":"ac2g","name":"ac2g","id":9001,"pid":0,"tid":7,"ts":150,"bp":"e"},
+		{"ph":"X","cat":"kernel","name":"graph_fused_gemm","pid":0,"tid":7,"ts":150,"dur":400,"args":{"device":0,"stream":7}}
+	]}`
+	tr, err := parser.ParseReader(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("ParseReader: %v", err)
+	}
+	if len(tr.Flows) != 2 {
+		t.Fatalf("expected 2 ac2g flow events, got %d", len(tr.Flows))
+	}
+	idx := Build(tr)
+	if idx.Stats.FlowFallbacks != 1 || idx.Stats.CorrelatedGPUEvents != 1 || idx.Stats.AttributedGPUEvents != 1 {
+		t.Fatalf("expected 1 flow fallback correlation & attribution, got %+v", idx.Stats)
+	}
+	for i, ev := range tr.Events {
+		if tr.EventName(ev) == "graph_fused_gemm" {
+			if owner := idx.OwnerCPUOp[i]; owner < 0 || tr.EventName(tr.Events[owner]) != "aten::matmul" {
+				t.Fatalf("expected owner aten::matmul via ac2g flow, got %d", owner)
+			}
+			if idx.LaunchLatencyUs[i] != 40.0 {
+				t.Fatalf("expected launch latency 40us, got %v", idx.LaunchLatencyUs[i])
+			}
+		}
+	}
+}

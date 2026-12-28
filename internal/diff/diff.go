@@ -168,12 +168,30 @@ type GateRuleResult struct {
 	Message     string  `json:"message"`
 }
 
+// StepDiff compares per-step ProfilerStep#* latency and jitter across Baseline and Candidate.
+type StepDiff struct {
+	HasSteps         bool    `json:"has_steps"`
+	BaseStepCount    int     `json:"base_step_count"`
+	CandStepCount    int     `json:"cand_step_count"`
+	BaseMeanStepUs   float64 `json:"base_mean_step_us"`
+	CandMeanStepUs   float64 `json:"cand_mean_step_us"`
+	DeltaMeanStepUs  float64 `json:"delta_mean_step_us"`
+	DeltaMeanStepPct float64 `json:"delta_mean_step_pct"`
+	BaseP50StepUs    float64 `json:"base_p50_step_us"`
+	CandP50StepUs    float64 `json:"cand_p50_step_us"`
+	BaseP95StepUs    float64 `json:"base_p95_step_us"`
+	CandP95StepUs    float64 `json:"cand_p95_step_us"`
+	BaseJitterCVPct  float64 `json:"base_jitter_cv_pct"`
+	CandJitterCVPct  float64 `json:"cand_jitter_cv_pct"`
+}
+
 // DiffReport is the full semantic Before/After comparison between two analyzed traces.
 type DiffReport struct {
 	SchemaVersion string            `json:"schema_version"`
 	BaselineName  string            `json:"baseline_name"`
 	CandidateName string            `json:"candidate_name"`
 	Executive     ExecutiveDiff     `json:"executive"`
+	Steps         StepDiff          `json:"steps"`
 	Categories    []CategoryDiff    `json:"categories"`
 	Kernels       []KernelDiff      `json:"kernels"`
 	CPUOps        []CPUOpDiff       `json:"cpu_ops"`
@@ -202,6 +220,7 @@ func Compare(base, cand *analyze.Report, opts Options) *DiffReport {
 	}
 
 	dr.Executive = buildExecutiveDiff(base, cand)
+	dr.Steps = buildStepDiff(base, cand)
 	dr.Categories = buildCategoryDiffs(base, cand)
 	dr.Kernels = buildKernelDiffs(base.Kernels, cand.Kernels, opts)
 	dr.CPUOps = buildCPUOpDiffs(base.CPUOps, cand.CPUOps, opts)
@@ -300,7 +319,34 @@ func buildExecutiveDiff(base, cand *analyze.Report) ExecutiveDiff {
 		)
 	}
 
+	if base.Steps.HasSteps && cand.Steps.HasSteps {
+		exec.KPIs = append(exec.KPIs,
+			makeKPI("mean_step", "Mean Step Time", "ms", base.Steps.MeanStepUs/1000.0, cand.Steps.MeanStepUs/1000.0, false, false),
+		)
+	}
+
 	return exec
+}
+
+func buildStepDiff(base, cand *analyze.Report) StepDiff {
+	if !base.Steps.HasSteps && !cand.Steps.HasSteps {
+		return StepDiff{}
+	}
+	return StepDiff{
+		HasSteps:         true,
+		BaseStepCount:    base.Steps.StepCount,
+		CandStepCount:    cand.Steps.StepCount,
+		BaseMeanStepUs:   base.Steps.MeanStepUs,
+		CandMeanStepUs:   cand.Steps.MeanStepUs,
+		DeltaMeanStepUs:  cand.Steps.MeanStepUs - base.Steps.MeanStepUs,
+		DeltaMeanStepPct: pctDelta(base.Steps.MeanStepUs, cand.Steps.MeanStepUs),
+		BaseP50StepUs:    base.Steps.P50StepUs,
+		CandP50StepUs:    cand.Steps.P50StepUs,
+		BaseP95StepUs:    base.Steps.P95StepUs,
+		CandP95StepUs:    cand.Steps.P95StepUs,
+		BaseJitterCVPct:  base.Steps.JitterCVPct,
+		CandJitterCVPct:  cand.Steps.JitterCVPct,
+	}
 }
 
 func buildCategoryDiffs(base, cand *analyze.Report) []CategoryDiff {

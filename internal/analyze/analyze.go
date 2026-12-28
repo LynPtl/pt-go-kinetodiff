@@ -118,6 +118,8 @@ func Analyze(tr *trace.Trace, opts Options) *Report {
 	sort.Slice(devIDs, func(i, j int) bool { return devIDs[i] < devIDs[j] })
 
 	var allBubbles []BubbleEvent
+	var globalActiveIntervals []Interval
+	var globalCompIntervals []Interval
 	rep.Devices = make([]DeviceBreakdown, 0, len(devIDs))
 
 	for _, devID := range devIDs {
@@ -165,6 +167,8 @@ func Analyze(tr *trace.Trace, opts Options) *Report {
 
 		allMerged := MergeIntervals(allRaw)
 		compMerged := MergeIntervals(compRaw)
+		globalActiveIntervals = append(globalActiveIntervals, allMerged...)
+		globalCompIntervals = append(globalCompIntervals, compMerged...)
 		commMerged := MergeIntervals(commRaw)
 		memMerged := MergeIntervals(memRaw)
 		otherMerged := MergeIntervals(otherRaw)
@@ -273,18 +277,30 @@ func Analyze(tr *trace.Trace, opts Options) *Report {
 			}
 
 			// Check for overlapping or immediately draining host-device sync call.
+			// Distinguish real sync queue-drains from normal micro KernelWait gaps while
+			// previously-queued kernels are still executing on the GPU stream.
 			for syncCursor < len(syncSpans) && syncSpans[syncCursor].end < gap.Start-50.0 {
 				syncCursor++
 			}
 			matchedSync := -1
 			for k := syncCursor; k < len(syncSpans) && syncSpans[k].start <= gap.End; k++ {
 				sp := syncSpans[k]
-				// Sync overlaps gap or finishes right as gap begins, and precedes next kernel's launch.
-				if sp.end >= gap.Start-50.0 && sp.start <= gap.End {
-					if !hasNextLaunch || nextLaunchTS >= sp.start-1.0 {
+				if sp.end < gap.Start-50.0 || sp.start > gap.End {
+					continue
+				}
+				if gapDur <= opts.KernelWaitThresholdUs {
+					// Micro-gaps between already-queued kernels during a sync are KernelWait,
+					// not SyncStall; only attribute to sync if the next kernel was launched
+					// after sync started and the gap occurs at/after queue drain.
+					if hasNextLaunch && nextLaunchTS >= sp.start-1.0 && gap.Start >= sp.end-50.0 {
 						matchedSync = k
 						break
 					}
+					continue
+				}
+				if !hasNextLaunch || nextLaunchTS >= sp.start-1.0 {
+					matchedSync = k
+					break
 				}
 			}
 
@@ -375,6 +391,9 @@ func Analyze(tr *trace.Trace, opts Options) *Report {
 
 	// Aggregate global Temporal & Idle across devices (exact single-device if 1 GPU, mean-weighted by window if multi-GPU).
 	aggregateGlobalTemporalAndIdle(rep, allBubbles)
+
+	// Per-step (ProfilerStep#*) performance & jitter breakdown.
+	rep.Steps = buildStepSummary(tr, idx, MergeIntervals(globalActiveIntervals), MergeIntervals(globalCompIntervals))
 
 	// Per-kernel, small-kernel, per-CPU-op, and sync call breakdowns.
 	buildKernelAndOpBreakdowns(rep, tr, idx)
@@ -1202,7 +1221,9 @@ func buildTimelineData(rep *Report, tr *trace.Trace, idx *correlate.Index, bubbl
 func isLaunchAPI(name string) bool {
 	switch name {
 	case "cudaLaunchKernel", "cudaLaunchKernelExC", "cudaLaunchCooperativeKernel",
-		"cudaMemcpyAsync", "cudaMemsetAsync", "cuLaunchKernel", "hipLaunchKernel", "hipModuleLaunchKernel":
+		"cudaGraphLaunch", "cuGraphLaunch", "hipGraphLaunch",
+		"cudaMemcpyAsync", "cudaMemsetAsync",
+		"cuLaunchKernel", "cuLaunchKernelEx", "hipLaunchKernel", "hipModuleLaunchKernel":
 		return true
 	}
 	return false

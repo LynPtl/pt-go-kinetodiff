@@ -168,12 +168,18 @@ def main() -> int:
 
     t = kd_rep["temporal"]
     idle = kd_rep["idle"]
+    # Note: Meta HTA groups memcpy + memset + non-overlapped comm into non_compute_time_pctg.
+    kd_non_compute_pct = (
+        t["non_overlapped_comm_pct"]
+        + t["non_overlapped_memory_pct"]
+        + t.get("non_overlapped_other_pct", 0.0)
+    )
     # Note: kinetodiff breaks Sync Stall out of Host Wait; HTA groups host-side waits under host_wait/other.
     kd_host_plus_sync_share = idle["host_wait_share_pct"] + idle["sync_stall_share_pct"]
 
     checks: List[Tuple[str, float, float]] = [
         ("Compute %", t["compute_pct"], hta_rep["compute_pct"]),
-        ("Non-Compute Comm %", t["non_overlapped_comm_pct"], hta_rep["non_compute_comm_pct"]),
+        ("Non-Compute (Comm+Mem) %", kd_non_compute_pct, hta_rep["non_compute_comm_pct"]),
         ("GPU Idle %", t["idle_pct"], hta_rep["idle_pct"]),
         ("Idle Share: Host+Sync %", kd_host_plus_sync_share, hta_rep["host_wait_share_pct"]),
         ("Idle Share: Kernel Wait %", idle["kernel_wait_share_pct"], hta_rep["kernel_wait_share_pct"]),

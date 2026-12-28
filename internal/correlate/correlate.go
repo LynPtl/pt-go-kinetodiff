@@ -13,6 +13,7 @@ type Stats struct {
 	CorrelatedGPUEvents    int     `json:"correlated_gpu_events"`
 	AttributedGPUEvents    int     `json:"attributed_gpu_events"`
 	ExternalIDFallbacks    int     `json:"external_id_fallbacks"`
+	FlowFallbacks          int     `json:"flow_fallbacks"`
 	TotalSyncEvents        int     `json:"total_sync_events"`
 	AttributedSyncEvents   int     `json:"attributed_sync_events"`
 	NegativeClockSkewCount int     `json:"negative_clock_skew_count"`
@@ -179,7 +180,10 @@ func Build(tr *trace.Trace) *Index {
 		}
 	}
 
-	// Step 3: Link GPU events -> runtime API -> owning CPU op.
+	// Step 3: Build ac2g flow fallback maps (if present) and link GPU events -> runtime API -> owning CPU op.
+	flowToRuntime := buildFlowToRuntime(tr, idx)
+	gpuFlowIDs := buildGPUFlowIndex(tr)
+
 	latencies := make([]float64, 0, n/4)
 	var latSum float64
 
@@ -190,25 +194,51 @@ func Build(tr *trace.Trace) *Index {
 		}
 		idx.Stats.TotalGPUEvents++
 
+		rtIdx := int32(-1)
+		viaFlow := false
 		if ev.HasCorrelation() {
-			if rtIdx, ok := corrToRuntime[ev.Correlation]; ok {
-				idx.RuntimeOfGPU[i] = rtIdx
-				idx.Stats.CorrelatedGPUEvents++
-
-				lat := ev.TS - events[rtIdx].TS
-				idx.LaunchLatencyUs[i] = lat
-				if lat < 0 {
-					idx.Stats.NegativeClockSkewCount++
-				} else {
-					latencies = append(latencies, lat)
-					latSum += lat
+			if r, ok := corrToRuntime[ev.Correlation]; ok {
+				rtIdx = r
+			}
+		}
+		if rtIdx < 0 && len(flowToRuntime) > 0 {
+			// Try matching via ac2g flow finish event at same (PID, TID, TS) or Correlation==Flow.ID.
+			if ev.HasCorrelation() {
+				if r, ok := flowToRuntime[ev.Correlation]; ok {
+					rtIdx = r
+					viaFlow = true
 				}
-
-				if owner := idx.OwnerCPUOp[rtIdx]; owner >= 0 {
-					idx.OwnerCPUOp[i] = owner
-					idx.Stats.AttributedGPUEvents++
-					continue
+			}
+			if rtIdx < 0 {
+				if fid, ok := lookupGPUFlow(gpuFlowIDs, ev.PID, ev.TID, ev.TS); ok {
+					if r, ok2 := flowToRuntime[fid]; ok2 {
+						rtIdx = r
+						viaFlow = true
+					}
 				}
+			}
+		}
+
+		if rtIdx >= 0 {
+			idx.RuntimeOfGPU[i] = rtIdx
+			idx.Stats.CorrelatedGPUEvents++
+			if viaFlow {
+				idx.Stats.FlowFallbacks++
+			}
+
+			lat := ev.TS - events[rtIdx].TS
+			idx.LaunchLatencyUs[i] = lat
+			if lat < 0 {
+				idx.Stats.NegativeClockSkewCount++
+			} else {
+				latencies = append(latencies, lat)
+				latSum += lat
+			}
+
+			if owner := idx.OwnerCPUOp[rtIdx]; owner >= 0 {
+				idx.OwnerCPUOp[i] = owner
+				idx.Stats.AttributedGPUEvents++
+				continue
 			}
 		}
 
@@ -356,4 +386,71 @@ func percentileSorted(sorted []float64, p float64) float64 {
 	}
 	frac := pos - float64(lo)
 	return sorted[lo]*(1-frac) + sorted[hi]*frac
+}
+
+type gpuFlowPoint struct {
+	ts float64
+	id int64
+}
+
+func buildFlowToRuntime(tr *trace.Trace, idx *Index) map[int64]int32 {
+	if len(tr.Flows) == 0 {
+		return nil
+	}
+	out := make(map[int64]int32, len(tr.Flows)/2)
+	events := tr.Events
+	for _, fl := range tr.Flows {
+		if fl.Phase != trace.PhaseFlowStart {
+			continue
+		}
+		spans := idx.ThreadSpans[trace.PIDTID{PID: fl.PID, TID: fl.TID}]
+		if len(spans) == 0 {
+			continue
+		}
+		hi := sort.Search(len(spans), func(i int) bool {
+			return events[spans[i]].TS > fl.TS+1e-3
+		})
+		for i := hi - 1; i >= 0 && hi-i <= 64; i-- {
+			evIdx := spans[i]
+			ev := &events[evIdx]
+			if ev.End() < fl.TS-1e-3 {
+				continue
+			}
+			if ev.Kind == trace.KindCUDARuntime || ev.Kind == trace.KindCUDADriver {
+				out[fl.ID] = evIdx
+				break
+			}
+		}
+	}
+	return out
+}
+
+func buildGPUFlowIndex(tr *trace.Trace) map[trace.PIDTID][]gpuFlowPoint {
+	if len(tr.Flows) == 0 {
+		return nil
+	}
+	m := make(map[trace.PIDTID][]gpuFlowPoint, 8)
+	for _, fl := range tr.Flows {
+		if fl.Phase != trace.PhaseFlowEnd {
+			continue
+		}
+		k := trace.PIDTID{PID: fl.PID, TID: fl.TID}
+		m[k] = append(m[k], gpuFlowPoint{ts: fl.TS, id: fl.ID})
+	}
+	for _, pts := range m {
+		sort.Slice(pts, func(i, j int) bool { return pts[i].ts < pts[j].ts })
+	}
+	return m
+}
+
+func lookupGPUFlow(idx map[trace.PIDTID][]gpuFlowPoint, pid, tid int64, ts float64) (int64, bool) {
+	pts := idx[trace.PIDTID{PID: pid, TID: tid}]
+	if len(pts) == 0 {
+		return 0, false
+	}
+	pos := sort.Search(len(pts), func(i int) bool { return pts[i].ts >= ts-1.0 })
+	if pos < len(pts) && math.Abs(pts[pos].ts-ts) <= 1.0 {
+		return pts[pos].id, true
+	}
+	return 0, false
 }
