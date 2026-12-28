@@ -1,6 +1,6 @@
 # kinetodiff
 
-**Zero-dependency, high-speed Go streaming analyzer, GPU hardware roofline engine, semantic Before/After `TraceDiff`, multi-rank distributed DDP/FSDP straggler analyzer (`kinetodiff cluster`), longitudinal CI trend & change-point detector (`kinetodiff trend`), flamegraph exporter (`kinetodiff export`), CI performance regression gate, and air-gapped interactive HTML report generator for PyTorch Kineto / Chrome traces (`*.json`, `*.json.gz`).**
+**Zero-dependency, high-speed Go streaming analyzer, GPU hardware roofline engine, semantic Before/After `TraceDiff`, multi-rank distributed DDP/FSDP straggler analyzer (`kinetodiff cluster`), longitudinal CI trend & change-point detector (`kinetodiff trend`), local interactive Web Studio (`kinetodiff serve`), flamegraph exporter (`kinetodiff export`), CI performance regression gate, and air-gapped interactive HTML report generator for PyTorch Kineto / Chrome traces (`*.json`, `*.json.gz`).**
 
 Validated head-to-head against **Meta Holistic Trace Analysis (HTA)** on real **NVIDIA Tesla T4 PyTorch 2.14.1+cu130** traces (including real **`torch.compile` Inductor/Triton** and **`torch.cuda.CUDAGraph`** captures) — delivering **23x–69x faster execution**, **17x–61x lower Peak RSS**, **477 MB/s streaming JSON parse throughput**, deterministic CI regression gating, and single-file interactive visualizations.
 
@@ -19,6 +19,9 @@ Validated head-to-head against **Meta Holistic Trace Analysis (HTA)** on real **
 
 ### 4. Longitudinal CI Performance Trend & Change-Point Dashboard (`kinetodiff trend`)
 ![Longitudinal CI Performance Creep & Step Change-Point Dashboard](docs/assets/trend-creep.png)
+
+### 5. Local Interactive Performance Studio (`kinetodiff serve`)
+![KinetoDiff Local Web Studio](docs/assets/serve-studio.png)
 
 ---
 
@@ -81,6 +84,9 @@ All 6 real PyTorch 2.14.1+cu130 Tesla T4 fixtures are committed in `testdata/rea
   - Catches cumulative "death-by-a-thousand-cuts" performance regressions across N commits/runs where individual PR diffs stay under single-PR thresholds.
   - Auto-detects both compact `kinetodiff analyze --format json` snapshots (instant load without trace re-parsing) and raw `.json`/`.json.gz` Kineto traces concurrently, dropping raw traces immediately after analysis to keep memory minimal even across 100+ runs.
   - Computes cumulative drift, OLS linear regression slope & $R^2$ goodness-of-fit, exact two-segment variance-reduction **step change-point detection** with culprit kernel attribution, per-kernel longitudinal drift tracking, longitudinal CI gates (`--max-cumulative-regression-pct`, `--max-slope-pct-per-run`, `--max-bubble-drift-pct`, `--max-vram-drift-pct`), and an air-gapped interactive **HTML Trend Dashboard** with OLS trendlines and change-point markers.
+- **Zero-Dependency Local Interactive Performance Studio (`internal/server`, `kinetodiff serve`)**
+  - Launches a loopback-bound (`127.0.0.1:8787`, never auto-opening the system browser) single-binary Web Studio unifying **Analyze**, **TraceDiff & CI Gate**, **Cluster Straggler**, **Longitudinal Trend**, and **1-Click Instant Demos**.
+  - Features a searchable read-only workspace trace picker (strict canonical symlink confinement + `.json`/`.json.gz` filter, zero absolute host path leaks), drag-and-drop uploads with `http.MaxBytesReader` (HTTP `413`), Origin CSRF/DNS-rebinding protection (HTTP `403`), bounded concurrency semaphore, live CI Gate threshold tuning, 1-click Copy PR Markdown, and standalone `.html`/`.json`/`.md`/`.folded`/`.speedscope.json`/Policy JSON downloads.
 - **Single-Pass Multi-Format Outputs & Air-Gapped Interactive HTML (`internal/report`)**
   - `text` (aligned terminal tables & progress bars), `json` (versioned schema `1.0`), `markdown` (GitHub PR Comment safe with dynamic code fences & HTML escaping), and single-file `html` (zero external CDNs, dark/light theme, CI gate banner, KPI cards, HTA stacked bars, root-cause findings, interactive Canvas Timeline & GPU Bubble Minimap with zoom/pan/bubble jump, Per-Step Jitter Chart, Memory Timeline with hover tooltips, keyboard-accessible searchable/sortable tables with safe CSV export, and interactive Flamegraph / Differential Call-Tree).
   - Emit multiple report formats in a **single parse pass** via `--out-md`, `--out-html`, `--out-json`, and `--out-text`, plus stdin (`-`) streaming and `--max-trace-bytes` DoS safety cap.
@@ -103,6 +109,7 @@ flowchart LR
     I --> H
     J --> H
     G --> H
+    H --> K["internal/server<br/>Local Web Studio<br/>(kinetodiff serve)"]
 ```
 
 ---
@@ -231,7 +238,14 @@ kinetodiff trend ./demo-trend \
   [WARN] Sustained Peak Allocated VRAM Growth Across Runs (+430.1 MiB (+19.6%, R^2=1.00))
 ```
 
-### 5. Export Flamegraphs (`kinetodiff export`)
+### 5. Launch Local Interactive Web Studio (`kinetodiff serve`)
+
+```bash
+# Start the zero-dependency local Studio bound to loopback (prints listening URL; never auto-opens browser)
+kinetodiff serve --addr 127.0.0.1:8787 --workspace .
+```
+
+### 6. Export Flamegraphs (`kinetodiff export`)
 
 ```bash
 # Export Brendan Gregg folded stacks (compatible with flamegraph.pl / inferno)
@@ -241,7 +255,7 @@ kinetodiff export testdata/real/real_baseline.pt.trace.json.gz --format folded -
 kinetodiff export testdata/real/real_baseline.pt.trace.json.gz --format speedscope --metric cpu --out trace.speedscope.json
 ```
 
-### 6. GitHub Actions CI Regression Gate
+### 7. GitHub Actions CI Regression Gate
 
 See ready-to-use templates in [`examples/policy.json`](examples/policy.json) and [`examples/github-actions-kinetodiff.yml`](examples/github-actions-kinetodiff.yml). Single-pass multi-output (`--out-md` + `--out-html`) parses both traces once in parallel, always uploads the interactive HTML report even when the gate fails, and captures the exit code safely under `bash -eo pipefail`:
 
