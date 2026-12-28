@@ -2,6 +2,7 @@ package analyze
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 )
@@ -10,6 +11,26 @@ import (
 // with exact metrics, top culprits, and actionable PyTorch/CUDA recommendations.
 func diagnose(r *Report) []Finding {
 	var findings []Finding
+
+	// 0. CPU-Only Trace Friendly Info Card
+	if r.GPUWindowUs <= 0 && len(r.CPUOps) > 0 {
+		var topEv []string
+		for i := 0; i < len(r.CPUOps) && i < 3; i++ {
+			o := r.CPUOps[i]
+			topEv = append(topEv, fmt.Sprintf("%s: %d calls, %.2f ms total CPU (%.2f ms self)",
+				shortName(o.Name, 48), o.Calls, o.TotalCPUUs/1000.0, o.SelfCPUUs/1000.0))
+		}
+		findings = append(findings, Finding{
+			ID:             "cpu_only_trace",
+			Severity:       SeverityInfo,
+			Category:       "CPU Profile",
+			Title:          "CPU-Only Trace Detected (No GPU Kernels Recorded)",
+			Metric:         fmt.Sprintf("%.2f ms wall time, %d CPU operators", r.WallTimeUs/1000.0, len(r.CPUOps)),
+			Summary:        "No CUDA/HIP GPU kernel events were found in this trace. Inspect the CPU Operators table and CPU Time flamegraph below.",
+			Evidence:       topEv,
+			Recommendation: "If GPU execution was expected, verify ProfilerActivity.CUDA is enabled in torch.profiler.profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]).",
+		})
+	}
 
 	// 1. Explicit Host-Device Sync Stalls
 	var totalSyncHostUs float64
@@ -135,7 +156,71 @@ func diagnose(r *Report) []Finding {
 		})
 	}
 
-	// 5. Memory Fragmentation / Peak VRAM Spike Attribution
+	// 5. GPU Occupancy & Wave Quantization Advisor
+	if len(r.DeviceProps) > 0 && len(r.Kernels) > 0 {
+		var occEv []string
+		var occShareSum float64
+		for _, k := range r.Kernels {
+			if k.Class != "compute" || k.ShareOfActivePct < 4.0 {
+				continue
+			}
+			lowOcc := k.TheoreticalOccupancyPct > 0 && k.TheoreticalOccupancyPct < 30.0
+			lowWave := k.WaveEfficiencyPct > 0 && k.WaveEfficiencyPct < 55.0
+			if lowOcc || lowWave {
+				occShareSum += k.ShareOfActivePct
+				if len(occEv) < 4 {
+					occEv = append(occEv, fmt.Sprintf("%s (%.1f%% share): occ=%.1f%% (limit=%s), wave=%.1f%%, grid=%v block=%v regs=%d shmem=%s",
+						shortName(k.Name, 44), k.ShareOfActivePct, k.TheoreticalOccupancyPct, k.OccupancyLimiter,
+						k.WaveEfficiencyPct, k.SampleGrid, k.SampleBlock, k.RegistersPerThread, FormatBytes(int64(k.SharedMemoryBytes))))
+				}
+			}
+		}
+		if len(occEv) > 0 {
+			sev := SeverityInfo
+			if occShareSum >= 25.0 {
+				sev = SeverityWarn
+			}
+			findings = append(findings, Finding{
+				ID:             "kernel_occupancy_wave_quantization",
+				Severity:       sev,
+				Category:       "GPU Hardware Efficiency",
+				Title:          "Low Theoretical Occupancy or SM Wave Quantization Detected",
+				Metric:         fmt.Sprintf("%d hotspot kernels (%.1f%% active GPU share)", len(occEv), occShareSum),
+				Summary:        "One or more major compute kernels under-utilize GPU SMs due to register/shared-memory occupancy limits or partial tail waves.",
+				Evidence:       occEv,
+				Recommendation: "Increase batch/sequence tiling to fill all SMs (avoid grid < numSms), tune Triton num_warps/num_stages or block dimensions to reduce register/shared-memory pressure, or pad GEMM dimensions to multiples of 8/16/64 for Tensor Core wave alignment.",
+			})
+		}
+	}
+
+	// 6. Low Achieved Memcpy Bandwidth Advisor (unpinned pageable transfers)
+	if r.GPUWindowUs > 0 {
+		var bwEv []string
+		var slowMemUs float64
+		for _, k := range r.Kernels {
+			if k.Class == "memcpy" && k.AchievedBandwidthGBs > 0 && k.AchievedBandwidthGBs < 4.0 && k.TotalUs >= 500.0 {
+				slowMemUs += k.TotalUs
+				if len(bwEv) < 3 {
+					bwEv = append(bwEv, fmt.Sprintf("%s: %.2f GB/s (%s in %.2f ms across %d calls)",
+						shortName(k.Name, 44), k.AchievedBandwidthGBs, FormatBytes(k.TotalBytes), k.TotalUs/1000.0, k.Calls))
+				}
+			}
+		}
+		if len(bwEv) > 0 && (slowMemUs >= 2000.0 || pct(slowMemUs, r.GPUWindowUs) >= 2.0) {
+			findings = append(findings, Finding{
+				ID:             "low_memcpy_bandwidth",
+				Severity:       SeverityWarn,
+				Category:       "Memory Transfer Bandwidth",
+				Title:          "Low Host/Device Memcpy Bandwidth Detected",
+				Metric:         fmt.Sprintf("%.2f ms in sub-4 GB/s transfers", slowMemUs/1000.0),
+				Summary:        "GPU memory copy kernels are achieving low effective bandwidth, typical of unpinned (pageable) host transfers or tiny fragmented copies.",
+				Evidence:       bwEv,
+				Recommendation: "Enable DataLoader(pin_memory=True) and tensor.to(device, non_blocking=True) to use DMA pinned memory, and batch small host-to-device tensor transfers.",
+			})
+		}
+	}
+
+	// 7. Memory Fragmentation / Peak VRAM Spike Attribution
 	if r.Memory.HasMemoryEvents && r.Memory.PeakAllocatedBytes > 0 {
 		if r.Memory.FragmentationRatio >= 1.50 && r.Memory.PeakReservedBytes >= 256*1024*1024 {
 			ev := []string{
@@ -170,7 +255,7 @@ func diagnose(r *Report) []Finding {
 		}
 	}
 
-	// 6. High Step-to-Step Jitter (ProfilerStep#* variance)
+	// 8. High Step-to-Step Jitter (ProfilerStep#* variance)
 	if r.Steps.HasSteps && r.Steps.StepCount >= 3 && r.Steps.JitterCVPct >= 15.0 {
 		sev := SeverityWarn
 		if r.Steps.JitterCVPct >= 30.0 {
@@ -197,7 +282,7 @@ func diagnose(r *Report) []Finding {
 		})
 	}
 
-	// 7. Trace Integrity Warning (Truncated tail / unclosed B events)
+	// 9. Trace Integrity Warning (Truncated tail / unclosed B events)
 	if r.TraceStats.TruncatedTail || r.TraceStats.UnclosedBEvents > 0 {
 		findings = append(findings, Finding{
 			ID:             "trace_integrity_warning",
@@ -211,7 +296,7 @@ func diagnose(r *Report) []Finding {
 		})
 	}
 
-	// 7. Healthy GPU utilization callout if no CRITICAL/WARN findings fired.
+	// 10. Healthy GPU utilization callout if no CRITICAL/WARN findings fired.
 	hasProblem := false
 	for _, f := range findings {
 		if f.Severity == SeverityCritical || f.Severity == SeverityWarn {
@@ -239,21 +324,31 @@ func diagnose(r *Report) []Finding {
 	return findings
 }
 
-// FormatBytes returns a compact human-readable byte string (B, KiB, MiB, GiB).
+// FormatBytes returns a compact human-readable byte string (B, KiB, MiB, GiB),
+// supporting both positive and negative deltas cleanly.
 func FormatBytes(b int64) string {
 	const (
-		KiB = 1024
-		MiB = 1024 * KiB
-		GiB = 1024 * MiB
+		KiB = 1024.0
+		MiB = 1024.0 * KiB
+		GiB = 1024.0 * MiB
 	)
+	sign := ""
+	mag := float64(b)
+	if b < 0 {
+		sign = "-"
+		mag = math.Abs(mag)
+	}
 	switch {
-	case b >= GiB:
-		return fmt.Sprintf("%.2f GiB", float64(b)/float64(GiB))
-	case b >= MiB:
-		return fmt.Sprintf("%.1f MiB", float64(b)/float64(MiB))
-	case b >= KiB:
-		return fmt.Sprintf("%.1f KiB", float64(b)/float64(KiB))
+	case mag >= GiB:
+		return fmt.Sprintf("%s%.2f GiB", sign, mag/GiB)
+	case mag >= MiB:
+		return fmt.Sprintf("%s%.1f MiB", sign, mag/MiB)
+	case mag >= KiB:
+		return fmt.Sprintf("%s%.1f KiB", sign, mag/KiB)
 	default:
+		if b < 0 {
+			return fmt.Sprintf("-%d B", int64(mag))
+		}
 		return fmt.Sprintf("%d B", b)
 	}
 }
@@ -262,8 +357,12 @@ func shortName(s string, maxLen int) string {
 	if s == "" {
 		return "<none>"
 	}
-	if len(s) <= maxLen {
+	runes := []rune(s)
+	if len(runes) <= maxLen {
 		return s
 	}
-	return s[:maxLen-3] + "..."
+	if maxLen <= 3 {
+		return string(runes[:maxLen])
+	}
+	return string(runes[:maxLen-3]) + "..."
 }

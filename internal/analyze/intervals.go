@@ -143,3 +143,32 @@ func UnionTwo(a, b []Interval) []Interval {
 	combined = append(combined, b...)
 	return MergeIntervals(combined)
 }
+
+// IntersectIntervals computes the exact interval intersection (a ∩ b) in O(|a| + |b|)
+// for two sorted, disjoint interval slices.
+func IntersectIntervals(a, b []Interval) []Interval {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	out := make([]Interval, 0, min(len(a), len(b)))
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		lo := a[i].Start
+		if b[j].Start > lo {
+			lo = b[j].Start
+		}
+		hi := a[i].End
+		if b[j].End < hi {
+			hi = b[j].End
+		}
+		if hi > lo {
+			out = append(out, Interval{Start: lo, End: hi})
+		}
+		if a[i].End < b[j].End {
+			i++
+		} else {
+			j++
+		}
+	}
+	return out
+}

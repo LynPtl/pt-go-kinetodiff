@@ -17,6 +17,12 @@ type Options struct {
 	TopN int
 	// MaxTimelineSpans bounds GPU spans retained for interactive HTML timeline rendering.
 	MaxTimelineSpans int
+	// ClipToSteps restricts GPU temporal and idle analysis strictly to complete ProfilerStep#*
+	// iteration windows (for HTA-exact iteration boundary alignment).
+	ClipToSteps bool
+	// SkipWarmupSteps skips the first N ProfilerStep#* iterations when ClipToSteps is enabled
+	// (or when computing step summary statistics if > 0).
+	SkipWarmupSteps int
 }
 
 // DefaultOptions returns industry-standard HTA-aligned defaults.
@@ -140,43 +146,62 @@ type MemorySamplePoint struct {
 	ReservedBytes  int64   `json:"reserved_bytes"`
 }
 
-// MemorySummary captures peak VRAM usage, fragmentation, and peak spike attribution.
-type MemorySummary struct {
-	HasMemoryEvents     bool                `json:"has_memory_events"`
+// DeviceMemorySummary tracks memory peak and downsampled timeline for a single GPU device.
+type DeviceMemorySummary struct {
+	DeviceID            int32               `json:"device_id"`
 	EventCount          int                 `json:"event_count"`
 	PeakAllocatedBytes  int64               `json:"peak_allocated_bytes"`
 	PeakReservedBytes   int64               `json:"peak_reserved_bytes"`
 	MaxSingleAllocBytes int64               `json:"max_single_alloc_bytes"`
-	FragmentationRatio  float64             `json:"fragmentation_ratio"` // reserved / allocated at peak
-	PeakTimestampUs     float64             `json:"peak_timestamp_us"`
-	PeakRelTimestampUs  float64             `json:"peak_rel_timestamp_us"`
-	PeakDevice          int32               `json:"peak_device"`
-	PeakOp              string              `json:"peak_op,omitempty"`
-	PeakCallPath        []string            `json:"peak_call_path,omitempty"`
-	MaxAllocOp          string              `json:"max_alloc_op,omitempty"`
+	FragmentationRatio  float64             `json:"fragmentation_ratio"`
+	UsedRunningSum      bool                `json:"used_running_sum,omitempty"`
 	Timeline            []MemorySamplePoint `json:"timeline,omitempty"`
+}
+
+// MemorySummary captures peak VRAM usage, fragmentation, and peak spike attribution.
+type MemorySummary struct {
+	HasMemoryEvents     bool                  `json:"has_memory_events"`
+	EventCount          int                   `json:"event_count"`
+	PeakAllocatedBytes  int64                 `json:"peak_allocated_bytes"`
+	PeakReservedBytes   int64                 `json:"peak_reserved_bytes"`
+	MaxSingleAllocBytes int64                 `json:"max_single_alloc_bytes"`
+	FragmentationRatio  float64               `json:"fragmentation_ratio"` // reserved / allocated at peak
+	PeakTimestampUs     float64               `json:"peak_timestamp_us"`
+	PeakRelTimestampUs  float64               `json:"peak_rel_timestamp_us"`
+	PeakDevice          int32                 `json:"peak_device"`
+	PeakOp              string                `json:"peak_op,omitempty"`
+	PeakCallPath        []string              `json:"peak_call_path,omitempty"`
+	MaxAllocOp          string                `json:"max_alloc_op,omitempty"`
+	UsedRunningSum      bool                  `json:"used_running_sum,omitempty"`
+	Timeline            []MemorySamplePoint   `json:"timeline,omitempty"`
+	Devices             []DeviceMemorySummary `json:"devices,omitempty"`
 }
 
 // KernelStat aggregates execution metrics for a unique GPU kernel/memcpy/memset name.
 type KernelStat struct {
-	Name               string   `json:"name"`
-	Class              string   `json:"class"`
-	Calls              int      `json:"calls"`
-	TotalUs            float64  `json:"total_us"`
-	ShareOfActivePct   float64  `json:"share_of_active_pct"`
-	MeanUs             float64  `json:"mean_us"`
-	MinUs              float64  `json:"min_us"`
-	P50Us              float64  `json:"p50_us"`
-	P95Us              float64  `json:"p95_us"`
-	P99Us              float64  `json:"p99_us"`
-	MaxUs              float64  `json:"max_us"`
-	AvgLaunchLatencyUs float64  `json:"avg_launch_latency_us"`
-	TotalBytes         int64    `json:"total_bytes,omitempty"`
-	RegistersPerThread int32    `json:"registers_per_thread,omitempty"`
-	SharedMemoryBytes  int32    `json:"shared_memory_bytes,omitempty"`
-	SampleGrid         [3]int32 `json:"sample_grid,omitempty"`
-	SampleBlock        [3]int32 `json:"sample_block,omitempty"`
-	TopOwnerOps        []string `json:"top_owner_ops,omitempty"`
+	Name                    string   `json:"name"`
+	Class                   string   `json:"class"`
+	Calls                   int      `json:"calls"`
+	TotalUs                 float64  `json:"total_us"`
+	ShareOfActivePct        float64  `json:"share_of_active_pct"`
+	MeanUs                  float64  `json:"mean_us"`
+	MinUs                   float64  `json:"min_us"`
+	P50Us                   float64  `json:"p50_us"`
+	P95Us                   float64  `json:"p95_us"`
+	P99Us                   float64  `json:"p99_us"`
+	MaxUs                   float64  `json:"max_us"`
+	AvgLaunchLatencyUs      float64  `json:"avg_launch_latency_us"`
+	TotalBytes              int64    `json:"total_bytes,omitempty"`
+	RegistersPerThread      int32    `json:"registers_per_thread,omitempty"`
+	SharedMemoryBytes       int32    `json:"shared_memory_bytes,omitempty"`
+	SampleGrid              [3]int32 `json:"sample_grid,omitempty"`
+	SampleBlock             [3]int32 `json:"sample_block,omitempty"`
+	TotalBlocks             int64    `json:"total_blocks,omitempty"`
+	TheoreticalOccupancyPct float64  `json:"theoretical_occupancy_pct,omitempty"`
+	OccupancyLimiter        string   `json:"occupancy_limiter,omitempty"`
+	WaveEfficiencyPct       float64  `json:"wave_efficiency_pct,omitempty"`
+	AchievedBandwidthGBs    float64  `json:"achieved_bandwidth_gbs,omitempty"`
+	TopOwnerOps             []string `json:"top_owner_ops,omitempty"`
 }
 
 // CPUOpStat aggregates host and attributed device metrics for a unique CPU operator.
@@ -279,9 +304,11 @@ type Report struct {
 	GPUWindowUs     float64                `json:"gpu_window_us"`
 	TraceStartUs    float64                `json:"trace_start_us"`
 	TraceEndUs      float64                `json:"trace_end_us"`
-	GPUStartUs      float64                `json:"gpu_start_us"`
-	GPUEndUs        float64                `json:"gpu_end_us"`
-	Temporal        TemporalBreakdown      `json:"temporal"`
+	GPUStartUs         float64           `json:"gpu_start_us"`
+	GPUEndUs           float64           `json:"gpu_end_us"`
+	ClippedToSteps     bool              `json:"clipped_to_steps,omitempty"`
+	SkippedWarmupSteps int               `json:"skipped_warmup_steps,omitempty"`
+	Temporal           TemporalBreakdown `json:"temporal"`
 	Devices         []DeviceBreakdown      `json:"devices"`
 	Idle            IdleBreakdown          `json:"idle"`
 	Steps           StepSummary            `json:"steps"`

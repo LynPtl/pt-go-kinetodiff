@@ -6,7 +6,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/LynPtl/pt-go-kinetodiff/internal/correlate"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/trace"
 )
 
@@ -43,20 +42,34 @@ type StepSummary struct {
 	Steps       []StepStat `json:"steps,omitempty"`
 }
 
-// buildStepSummary extracts ProfilerStep#* host & GPU spans and computes exact per-step
-// sweep-line GPU efficiency and step-to-step jitter.
-func buildStepSummary(tr *trace.Trace, idx *correlate.Index, allGPUIntervals, compIntervals []Interval) StepSummary {
-	type rawStep struct {
-		name      string
-		num       int
-		hasHost   bool
-		hostStart float64
-		hostDur   float64
-		hasGPU    bool
-		gpuStart  float64
-		gpuDur    float64
-	}
+type rawStep struct {
+	name      string
+	num       int
+	hasHost   bool
+	hostStart float64
+	hostDur   float64
+	hasGPU    bool
+	gpuStart  float64
+	gpuDur    float64
+}
 
+func (rs *rawStep) effectiveWindow() (float64, float64) {
+	if rs.hasGPU {
+		return rs.gpuStart, rs.gpuDur
+	}
+	return rs.hostStart, rs.hostDur
+}
+
+// deviceStepIntervals carries per-device merged GPU active, compute, and classified sync stall
+// intervals so multi-GPU ProfilerStep#* breakdowns average per device instead of merging GPUs.
+type deviceStepIntervals struct {
+	DeviceID         int32
+	ActiveIntervals  []Interval
+	ComputeIntervals []Interval
+	SyncStallGaps    []Interval
+}
+
+func extractRawSteps(tr *trace.Trace) []*rawStep {
 	stepMap := make(map[string]*rawStep, 16)
 	events := tr.Events
 
@@ -94,28 +107,8 @@ func buildStepSummary(tr *trace.Trace, idx *correlate.Index, allGPUIntervals, co
 	}
 
 	if len(stepMap) == 0 {
-		return StepSummary{}
+		return nil
 	}
-
-	// Sort GPU events by TS for fast per-step kernel counts.
-	gpuTS := make([]float64, 0, len(events)/4)
-	for i := range events {
-		ev := &events[i]
-		if ev.Phase == trace.PhaseComplete && ev.Kind.IsGPU() && ev.Dur > 0 {
-			gpuTS = append(gpuTS, ev.TS)
-		}
-	}
-	sort.Float64s(gpuTS)
-
-	// Build merged host sync intervals for per-step sync stall estimate.
-	syncRaw := make([]Interval, 0, len(idx.SyncEvents))
-	for _, sIdx := range idx.SyncEvents {
-		sev := &events[sIdx]
-		if sev.Dur > 0 {
-			syncRaw = append(syncRaw, Interval{Start: sev.TS, End: sev.End()})
-		}
-	}
-	syncMerged := MergeIntervals(syncRaw)
 
 	raws := make([]*rawStep, 0, len(stepMap))
 	for _, rs := range stepMap {
@@ -127,27 +120,58 @@ func buildStepSummary(tr *trace.Trace, idx *correlate.Index, allGPUIntervals, co
 		}
 		return raws[i].name < raws[j].name
 	})
+	return raws
+}
+
+// buildStepSummary extracts ProfilerStep#* host & GPU spans and computes exact per-device
+// averaged sweep-line GPU efficiency, consistent sync stall, and step-to-step jitter.
+func buildStepSummary(tr *trace.Trace, raws []*rawStep, devData []deviceStepIntervals, skipWarmup int) StepSummary {
+	if len(raws) == 0 {
+		return StepSummary{}
+	}
+	if skipWarmup > 0 {
+		if skipWarmup >= len(raws) {
+			skipWarmup = len(raws) - 1
+		}
+		raws = raws[skipWarmup:]
+	}
+
+	events := tr.Events
+	// Sort GPU events by TS for fast per-step kernel counts.
+	gpuTS := make([]float64, 0, len(events)/4)
+	for i := range events {
+		ev := &events[i]
+		if ev.Phase == trace.PhaseComplete && ev.Kind.IsGPU() && ev.Dur > 0 {
+			gpuTS = append(gpuTS, ev.TS)
+		}
+	}
+	sort.Float64s(gpuTS)
 
 	steps := make([]StepStat, 0, len(raws))
 	durs := make([]float64, 0, len(raws))
 	var sum float64
+	numDevs := float64(len(devData))
 
 	for _, rs := range raws {
-		winStart := rs.hostStart
-		winDur := rs.hostDur
-		if rs.hasGPU {
-			winStart = rs.gpuStart
-			winDur = rs.gpuDur
-		}
+		winStart, winDur := rs.effectiveWindow()
 		winEnd := winStart + winDur
 
-		activeUs := intersectSingleWindow(allGPUIntervals, winStart, winEnd)
-		compUs := intersectSingleWindow(compIntervals, winStart, winEnd)
-		idleUs := winDur - activeUs
-		if idleUs < 0 {
-			idleUs = 0
+		var activeUs, compUs, syncStallUs, idleUs float64
+		if numDevs > 0 {
+			var activeSum, compSum, syncSum float64
+			for _, d := range devData {
+				activeSum += intersectSingleWindow(d.ActiveIntervals, winStart, winEnd)
+				compSum += intersectSingleWindow(d.ComputeIntervals, winStart, winEnd)
+				syncSum += intersectSingleWindow(d.SyncStallGaps, winStart, winEnd)
+			}
+			activeUs = activeSum / numDevs
+			compUs = compSum / numDevs
+			syncStallUs = syncSum / numDevs
+			idleUs = winDur - activeUs
+			if idleUs < 0 {
+				idleUs = 0
+			}
 		}
-		syncStallUs := syncOverlapInWindow(allGPUIntervals, syncMerged, winStart, winEnd)
 
 		lo := sort.SearchFloat64s(gpuTS, winStart)
 		hi := sort.SearchFloat64s(gpuTS, winEnd)
@@ -159,18 +183,18 @@ func buildStepSummary(tr *trace.Trace, idx *correlate.Index, allGPUIntervals, co
 		st := StepStat{
 			Name:         rs.name,
 			StepNumber:   rs.num,
-			HostStartUs:  rs.hostStart,
-			HostDurUs:    rs.hostDur,
-			GPUStartUs:   rs.gpuStart,
-			GPUDurUs:     rs.gpuDur,
-			EffectiveUs:  winDur,
-			GPUActiveUs:  activeUs,
+			HostStartUs:  sanitizeFloat(rs.hostStart),
+			HostDurUs:    sanitizeFloat(rs.hostDur),
+			GPUStartUs:   sanitizeFloat(rs.gpuStart),
+			GPUDurUs:     sanitizeFloat(rs.gpuDur),
+			EffectiveUs:  sanitizeFloat(winDur),
+			GPUActiveUs:  sanitizeFloat(activeUs),
 			GPUActivePct: pct(activeUs, winDur),
-			ComputeUs:    compUs,
+			ComputeUs:    sanitizeFloat(compUs),
 			ComputePct:   pct(compUs, winDur),
-			IdleUs:       idleUs,
+			IdleUs:       sanitizeFloat(idleUs),
 			IdlePct:      pct(idleUs, winDur),
-			SyncStallUs:  syncStallUs,
+			SyncStallUs:  sanitizeFloat(syncStallUs),
 			KernelCount:  kCount,
 		}
 		steps = append(steps, st)
@@ -191,18 +215,18 @@ func buildStepSummary(tr *trace.Trace, idx *correlate.Index, allGPUIntervals, co
 	stdDev := math.Sqrt(varSum / float64(len(durs)))
 	cvPct := 0.0
 	if mean > 0 {
-		cvPct = (stdDev / mean) * 100.0
+		cvPct = sanitizeFloat((stdDev / mean) * 100.0)
 	}
 
 	return StepSummary{
 		HasSteps:    true,
 		StepCount:   len(steps),
-		MeanStepUs:  mean,
-		MinStepUs:   sortedDurs[0],
+		MeanStepUs:  sanitizeFloat(mean),
+		MinStepUs:   sanitizeFloat(sortedDurs[0]),
 		P50StepUs:   percentile(sortedDurs, 0.50),
 		P95StepUs:   percentile(sortedDurs, 0.95),
-		MaxStepUs:   sortedDurs[len(sortedDurs)-1],
-		StdDevUs:    stdDev,
+		MaxStepUs:   sanitizeFloat(sortedDurs[len(sortedDurs)-1]),
+		StdDevUs:    sanitizeFloat(stdDev),
 		JitterCVPct: cvPct,
 		Steps:       steps,
 	}
@@ -250,29 +274,4 @@ func intersectSingleWindow(sorted []Interval, winStart, winEnd float64) float64 
 		}
 	}
 	return total
-}
-
-// syncOverlapInWindow computes exact overlap of idle gaps in [winStart, winEnd) with syncMerged in O(log N + K).
-func syncOverlapInWindow(active, syncMerged []Interval, winStart, winEnd float64) float64 {
-	if len(syncMerged) == 0 || winEnd <= winStart {
-		return 0
-	}
-	sIdx := sort.Search(len(syncMerged), func(i int) bool {
-		return syncMerged[i].End > winStart
-	})
-	if sIdx >= len(syncMerged) || syncMerged[sIdx].Start >= winEnd {
-		return 0
-	}
-	// Slice active intervals overlapping [winStart, winEnd) and subtract locally.
-	aLo := sort.Search(len(active), func(i int) bool { return active[i].End > winStart })
-	aHi := aLo
-	for aHi < len(active) && active[aHi].Start < winEnd {
-		aHi++
-	}
-	sHi := sIdx
-	for sHi < len(syncMerged) && syncMerged[sHi].Start < winEnd {
-		sHi++
-	}
-	idleLocal := SubtractIntervals([]Interval{{Start: winStart, End: winEnd}}, active[aLo:aHi])
-	return IntersectDuration(idleLocal, syncMerged[sIdx:sHi])
 }

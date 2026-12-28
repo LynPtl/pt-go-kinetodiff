@@ -112,6 +112,214 @@ func TestAnalyzeEndToEndHTABreakdownAndDiagnostics(t *testing.T) {
 	if len(rep.Findings) == 0 {
 		t.Fatalf("expected automated findings to fire")
 	}
+	// P0-10: Step SyncStallUs must match classified Report.Idle.SyncStallUs.
+	if !rep.Steps.HasSteps || math.Abs(rep.Steps.Steps[0].SyncStallUs-350) > 1e-6 {
+		t.Fatalf("Step[0].SyncStallUs = %v, want 350", rep.Steps.Steps[0].SyncStallUs)
+	}
+}
+
+func TestMultiGPUStepsAndShareOfActivePct(t *testing.T) {
+	// P0-10 & P1-1 Repro #5: 2 GPUs each 50% active over [0, 1000] during ProfilerStep#1.
+	// GPU 0 active [0, 250] U [750, 1000] = 500us; GPU 1 active [250, 750] = 500us.
+	// Step GPU active MUST be 50% (NOT 100%!), and kernel ShareOfActivePct MUST be 100% (NOT 200%!).
+	raw := `{"traceEvents":[
+		{"ph":"X","cat":"user_annotation","name":"ProfilerStep#1","pid":1,"tid":1,"ts":0,"dur":1000},
+		{"ph":"X","cat":"kernel","name":"shared_gemm","pid":0,"tid":7,"ts":0,"dur":250,"args":{"device":0,"stream":7}},
+		{"ph":"X","cat":"kernel","name":"shared_gemm","pid":0,"tid":7,"ts":750,"dur":250,"args":{"device":0,"stream":7}},
+		{"ph":"X","cat":"kernel","name":"shared_gemm","pid":1,"tid":7,"ts":250,"dur":500,"args":{"device":1,"stream":7}}
+	]}`
+	tr, err := parser.ParseReader(strings.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := Analyze(tr, DefaultOptions())
+	if !rep.Steps.HasSteps || len(rep.Steps.Steps) != 1 {
+		t.Fatalf("expected 1 step, got %+v", rep.Steps)
+	}
+	st := rep.Steps.Steps[0]
+	if math.Abs(st.GPUActivePct-50.0) > 0.1 || math.Abs(st.IdlePct-50.0) > 0.1 {
+		t.Fatalf("2-GPU step active=%.2f%% idle=%.2f%%, want 50%%/50%%", st.GPUActivePct, st.IdlePct)
+	}
+	if len(rep.Kernels) != 1 {
+		t.Fatalf("expected 1 kernel, got %d", len(rep.Kernels))
+	}
+	if rep.Kernels[0].ShareOfActivePct > 100.01 {
+		t.Fatalf("2-GPU ShareOfActivePct = %.2f%%, must not exceed 100%%", rep.Kernels[0].ShareOfActivePct)
+	}
+	if math.Abs(rep.Kernels[0].ShareOfActivePct-100.0) > 0.1 {
+		t.Fatalf("2-GPU ShareOfActivePct = %.2f%%, want 100.0%%", rep.Kernels[0].ShareOfActivePct)
+	}
+}
+
+func TestDeepCallTreeRollupBeyondDepth14(t *testing.T) {
+	// P1-2 Repro #13: 18 nested python_function frames above aten::mm -> 400us GEMM.
+	// Root CallTree.GPUUs MUST roll up the full 400us!
+	var sb strings.Builder
+	sb.WriteString(`{"traceEvents":[`)
+	for d := 0; d < 18; d++ {
+		if d > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(`{"ph":"X","cat":"python_function","name":"frame_`)
+		sb.WriteString(strings.Repeat("x", d+1))
+		sb.WriteString(`","pid":1,"tid":1,"ts":100,"dur":`)
+		sb.WriteString(strconvItoa(1000 - d*10))
+		sb.WriteByte('}')
+	}
+	sb.WriteString(`,{"ph":"X","cat":"cpu_op","name":"aten::mm","pid":1,"tid":1,"ts":100,"dur":200}`)
+	sb.WriteString(`,{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":110,"dur":10,"args":{"correlation":1}}`)
+	sb.WriteString(`,{"ph":"X","cat":"kernel","name":"deep_gemm","pid":0,"tid":7,"ts":120,"dur":400,"args":{"correlation":1,"device":0,"stream":7}}`)
+	sb.WriteString(`]}`)
+
+	tr, err := parser.ParseReader(strings.NewReader(sb.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := Analyze(tr, DefaultOptions())
+	if rep.CallTree == nil {
+		t.Fatal("expected non-nil CallTree")
+	}
+	if math.Abs(rep.CallTree.GPUUs-400.0) > 1e-6 {
+		t.Fatalf("CallTree root GPUUs = %v, want 400.0 across 18+ frame stack", rep.CallTree.GPUUs)
+	}
+}
+
+func TestMemoryRunningSumFallbackAndPerDeviceIsolation(t *testing.T) {
+	// P1-3 Repro #8: [memory] events with Bytes only (no Total Allocated) must compute peak via running sum.
+	raw := `{"traceEvents":[
+		{"ph":"X","cat":"cpu_op","name":"aten::empty","pid":1,"tid":1,"ts":90,"dur":50},
+		{"ph":"i","cat":"cpu_instant_event","name":"[memory]","pid":1,"tid":1,"ts":100,"args":{"Device Id":0,"Device Type":1,"Bytes":104857600}},
+		{"ph":"i","cat":"cpu_instant_event","name":"[memory]","pid":1,"tid":1,"ts":110,"args":{"Device Id":0,"Device Type":1,"Bytes":52428800}},
+		{"ph":"i","cat":"cpu_instant_event","name":"[memory]","pid":1,"tid":1,"ts":120,"args":{"Device Id":0,"Device Type":1,"Bytes":-52428800}},
+		{"ph":"i","cat":"cpu_instant_event","name":"[memory]","pid":1,"tid":1,"ts":105,"args":{"Device Id":1,"Device Type":1,"Bytes":10485760}},
+		{"ph":"i","cat":"cpu_instant_event","name":"[memory]","pid":1,"tid":1,"ts":106,"args":{"Bytes":999999999}}
+	]}`
+	tr, err := parser.ParseReader(strings.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := Analyze(tr, DefaultOptions())
+	if !rep.Memory.HasMemoryEvents {
+		t.Fatal("expected HasMemoryEvents=true")
+	}
+	wantPeak := int64(104857600 + 52428800)
+	if rep.Memory.PeakAllocatedBytes != wantPeak {
+		t.Fatalf("PeakAllocatedBytes = %d, want %d", rep.Memory.PeakAllocatedBytes, wantPeak)
+	}
+	if !rep.Memory.UsedRunningSum {
+		t.Fatalf("expected UsedRunningSum=true")
+	}
+	if rep.Memory.PeakDevice != 0 {
+		t.Fatalf("PeakDevice = %d, want 0", rep.Memory.PeakDevice)
+	}
+	if len(rep.Memory.Devices) != 2 {
+		t.Fatalf("expected 2 per-device memory summaries (excluding unknown CPU event), got %d", len(rep.Memory.Devices))
+	}
+}
+
+func TestNegativeClockSkewKernelWaitClassification(t *testing.T) {
+	// P1-5 Repro #10: Negative host/GPU clock skew (rt.ts=1060 > kernel.ts=1010) on a 10us gap
+	// MUST classify as KernelWait (10us), NOT HostWait!
+	raw := `{"traceEvents":[
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":1050,"dur":5,"args":{"correlation":1}},
+		{"ph":"X","cat":"kernel","name":"k1","pid":0,"tid":7,"ts":900,"dur":100,"args":{"correlation":1,"device":0,"stream":7}},
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":1060,"dur":5,"args":{"correlation":2}},
+		{"ph":"X","cat":"kernel","name":"k2","pid":0,"tid":7,"ts":1010,"dur":100,"args":{"correlation":2,"device":0,"stream":7}}
+	]}`
+	tr, err := parser.ParseReader(strings.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := Analyze(tr, DefaultOptions())
+	if math.Abs(rep.Idle.KernelWaitUs-10.0) > 1e-6 || rep.Idle.HostWaitUs != 0 {
+		t.Fatalf("got KernelWaitUs=%v HostWaitUs=%v, want KernelWaitUs=10 HostWaitUs=0", rep.Idle.KernelWaitUs, rep.Idle.HostWaitUs)
+	}
+}
+
+func TestHardwareOccupancyWaveQuantizationBandwidthAndCPUOnly(t *testing.T) {
+	// P2-3: Occupancy, wave quantization, and memcpy bandwidth advisor.
+	raw := `{
+		"deviceProperties":[{
+			"id":0,"name":"Tesla T4","computeMajor":7,"computeMinor":5,"numSms":40,
+			"maxThreadsPerMultiprocessor":1024,"regsPerMultiprocessor":65536,
+			"sharedMemPerMultiprocessor":65536,"warpSize":32
+		}],
+		"traceEvents":[
+			{"ph":"X","cat":"kernel","name":"heavy_reg_small_grid","pid":0,"tid":7,"ts":100,"dur":5000,
+			 "args":{"device":0,"stream":7,"grid":[10,1,1],"block":[128,1,1],"registers per thread":255,"shared memory":0}},
+			{"ph":"X","cat":"gpu_memcpy","name":"Memcpy HtoD (Pageable)","pid":0,"tid":7,"ts":5100,"dur":3000,
+			 "args":{"device":0,"stream":7,"Bytes":3000000}}
+		]
+	}`
+	tr, err := parser.ParseReader(strings.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep := Analyze(tr, DefaultOptions())
+	var gotKern, gotMem bool
+	for _, k := range rep.Kernels {
+		switch k.Name {
+		case "heavy_reg_small_grid":
+			gotKern = true
+			if k.OccupancyLimiter != "registers" {
+				t.Errorf("expected registers limiter, got %q", k.OccupancyLimiter)
+			}
+			if k.TheoreticalOccupancyPct <= 0 || k.TheoreticalOccupancyPct >= 30.0 {
+				t.Errorf("expected low occupancy <30%%, got %.2f%%", k.TheoreticalOccupancyPct)
+			}
+			if k.WaveEfficiencyPct <= 0 || k.WaveEfficiencyPct >= 30.0 {
+				t.Errorf("expected low wave efficiency (10 blocks on 40 SMs), got %.2f%%", k.WaveEfficiencyPct)
+			}
+		case "Memcpy HtoD (Pageable)":
+			gotMem = true
+			// 3,000,000 bytes / (3000 us * 1000) = 1.0 GB/s
+			if math.Abs(k.AchievedBandwidthGBs-1.0) > 1e-6 {
+				t.Errorf("AchievedBandwidthGBs = %v, want 1.0", k.AchievedBandwidthGBs)
+			}
+		}
+	}
+	if !gotKern || !gotMem {
+		t.Fatalf("missing expected kernels: gotKern=%v gotMem=%v", gotKern, gotMem)
+	}
+
+	// Verify FormatBytes negative handling & UTF-8 rune-safe shortName (P1-12).
+	if got := FormatBytes(-536870912); got != "-512.0 MiB" {
+		t.Errorf("FormatBytes(-536870912) = %q, want -512.0 MiB", got)
+	}
+	if got := shortName("αβγδεζηθικ", 6); got != "αβγ..." {
+		t.Errorf("shortName UTF-8 = %q, want αβγ...", got)
+	}
+
+	// Verify CPU-only trace emits friendly INFO finding.
+	cpuOnly := `{"traceEvents":[{"ph":"X","cat":"cpu_op","name":"aten::add","pid":1,"tid":1,"ts":10,"dur":500}]}`
+	cpuTr, err := parser.ParseReader(strings.NewReader(cpuOnly))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cpuRep := Analyze(cpuTr, DefaultOptions())
+	foundCPUInfo := false
+	for _, f := range cpuRep.Findings {
+		if f.ID == "cpu_only_trace" {
+			foundCPUInfo = true
+		}
+	}
+	if !foundCPUInfo {
+		t.Fatalf("expected cpu_only_trace INFO finding, got %+v", cpuRep.Findings)
+	}
+}
+
+func strconvItoa(v int) string {
+	if v == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return string(buf[i:])
 }
 
 func FuzzSweepLine(f *testing.F) {

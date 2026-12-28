@@ -109,3 +109,64 @@ func TestRealT4PyTorchTracesAndHTAParity(t *testing.T) {
 		t.Errorf("expected >2 pp idle jump in baseline->sync_leak diff, got %.2f pp", drSync.Executive.IdlePctDeltaPP)
 	}
 }
+
+func TestRealT4ClipToStepsHTAParity(t *testing.T) {
+	// P2-1: Verify --clip-to-steps aligns GPU temporal breakdown tightly with Meta HTA ground truth
+	// measured on Colab T4 (HTA ground truth: baseline compute=94.96% idle=3.97%; host_starve compute=60.38% idle=38.77%).
+	cases := []struct {
+		file       string
+		htaCompPct float64
+		htaIdlePct float64
+	}{
+		{"real_baseline.pt.trace.json.gz", 94.96, 3.97},
+		{"real_sync_leak.pt.trace.json.gz", 91.40, 7.40},
+		{"real_unfused_ops.pt.trace.json.gz", 95.00, 4.00},
+		{"real_host_starve.pt.trace.json.gz", 60.38, 38.77},
+	}
+
+	for _, tc := range cases {
+		path := filepath.Join("..", "..", "testdata", "real", tc.file)
+		tr, err := parser.ParseFile(path)
+		if err != nil {
+			t.Fatalf("ParseFile(%s): %v", tc.file, err)
+		}
+		fullRep := analyze.Analyze(tr, analyze.DefaultOptions())
+		clipOpts := analyze.DefaultOptions()
+		clipOpts.ClipToSteps = true
+		clipRep := analyze.Analyze(tr, clipOpts)
+
+		if !clipRep.ClippedToSteps {
+			t.Fatalf("%s: expected ClippedToSteps=true", tc.file)
+		}
+		tb := clipRep.Temporal
+		sum := tb.ComputePct + tb.NonOverlappedCommPct + tb.NonOverlappedMemPct + tb.NonOverlappedOtherPct + tb.IdlePct
+		if math.Abs(sum-100.0) > 1e-6 {
+			t.Errorf("%s (--clip-to-steps): exclusive pct sum = %.6f, want 100.0", tc.file, sum)
+		}
+		t.Logf("%s | full: comp=%.2f%% idle=%.2f%% | clip-to-steps: comp=%.2f%% idle=%.2f%% | Meta HTA: comp=%.2f%% idle=%.2f%% | delta_clip: comp=%+.2fpp idle=%+.2fpp",
+			tc.file,
+			fullRep.Temporal.ComputePct, fullRep.Temporal.IdlePct,
+			clipRep.Temporal.ComputePct, clipRep.Temporal.IdlePct,
+			tc.htaCompPct, tc.htaIdlePct,
+			clipRep.Temporal.ComputePct-tc.htaCompPct,
+			clipRep.Temporal.IdlePct-tc.htaIdlePct,
+		)
+		if math.Abs(clipRep.Temporal.IdlePct-tc.htaIdlePct) > 2.5 {
+			t.Errorf("%s (--clip-to-steps): IdlePct=%.2f%% drifted >2.5pp from Meta HTA %.2f%%", tc.file, clipRep.Temporal.IdlePct, tc.htaIdlePct)
+		}
+	}
+
+	// Verify --skip-warmup-steps=1 reduces 3 steps to 2 steps cleanly.
+	path := filepath.Join("..", "..", "testdata", "real", "real_baseline.pt.trace.json.gz")
+	tr, err := parser.ParseFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := analyze.DefaultOptions()
+	opts.ClipToSteps = true
+	opts.SkipWarmupSteps = 1
+	rep := analyze.Analyze(tr, opts)
+	if rep.Steps.StepCount != 2 || rep.SkippedWarmupSteps != 1 {
+		t.Fatalf("expected 2 steps with SkippedWarmupSteps=1, got count=%d skipped=%d", rep.Steps.StepCount, rep.SkippedWarmupSteps)
+	}
+}
