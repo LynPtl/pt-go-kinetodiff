@@ -1,0 +1,11 @@
+{
+  "max_wall_regression_pct": 5.0,
+  "max_bubble_increase_pct": 2.0,
+  "max_sync_increase_ms": 1.0,
+  "max_memory_increase_pct": 5.0,
+  "max_kernel_regression_pct": 10.0,
+  "kernel_min_impact_ms": 0.5,
+  "kernel_min_base_ms": 0.1,
+  "max_added_kernel_ms": 2.0,
+  "min_overlap_pct": 50.0
+}

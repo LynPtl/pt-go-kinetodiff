@@ -1,6 +1,6 @@
 # kinetodiff
 
-**Zero-dependency, high-speed Go streaming analyzer, semantic Before/After `TraceDiff` engine, CI performance regression gate, and air-gapped interactive HTML report generator for PyTorch Kineto / Chrome traces (`*.json`, `*.json.gz`).**
+**Zero-dependency, high-speed Go streaming analyzer, semantic Before/After `TraceDiff` engine, multi-rank distributed DDP/FSDP straggler analyzer (`kinetodiff cluster`), CI performance regression gate, and air-gapped interactive HTML report generator for PyTorch Kineto / Chrome traces (`*.json`, `*.json.gz`).**
 
 Validated head-to-head against **Meta Holistic Trace Analysis (HTA)** on real **NVIDIA Tesla T4 PyTorch 2.14.1+cu130** traces — delivering **23x–69x faster execution**, **17x–61x lower Peak RSS**, **477 MB/s streaming JSON parse throughput**, deterministic CI regression gating, and single-file interactive visualizations.
 
@@ -45,6 +45,10 @@ Measured on **Google Colab NVIDIA Tesla T4** (`PyTorch 2.14.1+cu130`, `HolisticT
 - **Semantic Before/After `TraceDiff` & CI Regression Gate (`internal/diff`, `internal/gate`)**
   - Loads and analyzes Baseline and Candidate traces **in parallel**, normalizes PyTorch/Triton/Inductor JIT kernel hash suffixes & hex addresses (`--normalize-kernels`, opt-out via `--no-normalize-kernels`), and compares Executive KPIs, per-step latency & jitter, temporal categories, per-kernel latency distributions (`P50`/`P95`/`P99`, `added`/`removed`/`regressed`/`improved`), per-CPU-op attributed GPU & sync deltas, and merged differential call trees.
   - Strictly validated CI thresholds (`DisallowUnknownFields()`, range/NaN checks, newly added slow-kernel gating, `kernel_min_base_ms` noise floor) via CLI flags or JSON `--policy` file with deterministic exit codes: `0` (pass), `1` (regression gate failed), `2` (usage/parse/policy error).
+- **Multi-Rank Distributed Straggler & NCCL Barrier Skew Engine (`internal/cluster`, `kinetodiff cluster`)**
+  - Concurrently ingests a directory, glob, or list of per-rank traces (`rank_0..rank_N.pt.trace.json.gz`), resolving Rank IDs from `distributedInfo.rank` with filename regex & sorted index fallbacks.
+  - Classifies **`PERSISTENT_STRAGGLER`** (hardware/thermal throttling or static shard lag, confirmed via inverse NCCL barrier wait signature) vs **`ROTATING_STRAGGLER`** (dynamic sequence length / batch imbalance across steps).
+  - Computes cross-rank compute skew, per-collective NCCL barrier skew & wasted peer GPU-time (`sum(dur_r - min_dur)`), Rank-0 peak VRAM OOM hotspots, and supports distributed CI gates (`--max-compute-skew-pct`, `--max-comm-skew-pct`, `--max-mem-imbalance-pct`, `--min-cluster-active-pct`) plus an interactive **Cluster HTML Dashboard** (Per-Rank stacked breakdown chart + Step × Rank straggler heatmap).
 - **Single-Pass Multi-Format Outputs & Air-Gapped Interactive HTML (`internal/report`)**
   - `text` (aligned terminal tables & progress bars), `json` (versioned schema `1.0`), `markdown` (GitHub PR Comment safe with dynamic code fences & HTML escaping), and single-file `html` (zero external CDNs, dark/light theme, CI gate banner, KPI cards, HTA stacked bars, root-cause findings, interactive Canvas Timeline & GPU Bubble Minimap with zoom/pan/bubble jump, Per-Step Jitter Chart, Memory Timeline with hover tooltips, keyboard-accessible searchable/sortable tables with safe CSV export, and interactive Flamegraph / Differential Call-Tree).
   - Emit multiple report formats in a **single parse pass** via `--out-md`, `--out-html`, `--out-json`, and `--out-text`, plus stdin (`-`) streaming and `--max-trace-bytes` DoS safety cap.
@@ -60,8 +64,10 @@ flowchart LR
     C --> D["internal/correlate<br/>Sweep-Line CPU Tree +<br/>CUPTI / ac2g / External ID"]
     D --> E["internal/analyze<br/>Exact Sweep-Line Union +<br/>Idle Taxonomy + ProfilerSteps"]
     E --> F["internal/diff<br/>Semantic Before/After Diff +<br/>Differential Call-Tree"]
+    E --> I["internal/cluster<br/>Multi-Rank Straggler +<br/>NCCL Barrier Skew"]
     F --> G["internal/gate<br/>CI Regression Policy Engine"]
     E --> H["internal/report<br/>text | json | markdown | html"]
+    I --> H
     G --> H
 ```
 
@@ -69,12 +75,18 @@ flowchart LR
 
 ## Installation & Build
 
+### Pre-Built Static Binaries (GitHub Releases)
+
+Download the pre-built zero-dependency static binary (`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`) and verify against `SHA256SUMS.txt` from [GitHub Releases](https://github.com/LynPtl/pt-go-kinetodiff/releases).
+
+### Build From Source
+
 Requires Go 1.24+ (zero third-party dependencies — builds cleanly offline):
 
 ```bash
 git clone https://github.com/LynPtl/pt-go-kinetodiff.git
 cd pt-go-kinetodiff
-go build -o kinetodiff ./cmd/kinetodiff
+CGO_ENABLED=0 go build -trimpath -o kinetodiff ./cmd/kinetodiff
 ```
 
 ---
@@ -130,9 +142,35 @@ kinetodiff diff \
 | Mean Step Time | 46.77 ms | 43.36 ms | -3.41 ms (-7.3%) | IMPROVED |
 ```
 
-### 3. GitHub Actions CI Regression Gate Snippet
+### 3. Multi-Rank Distributed Straggler & NCCL Barrier Skew (`kinetodiff cluster`)
 
-Single-pass multi-output (`--out-md` + `--out-html`) parses both traces once in parallel, always uploads the interactive HTML report even when the gate fails, and captures the exit code safely under `bash -eo pipefail`:
+```bash
+# Generate a realistic 4-rank DDP/FSDP cluster demo (Rank 3 persistent straggler + Rank 0 VRAM spike)
+kinetodiff gen-demo --out-dir ./demo-cluster --scenario cluster-straggler --ranks 4
+
+# Analyze all ranks concurrently and emit an interactive Cluster HTML Dashboard + Markdown + JSON in one pass
+kinetodiff cluster ./demo-cluster \
+  --max-compute-skew-pct 15.0 \
+  --max-mem-imbalance-pct 20.0 \
+  --out-html cluster_dashboard.html \
+  --out-md cluster_summary.md \
+  --out-json cluster_report.json
+```
+
+```text
+  Rank    Active%  Comp(ms) Comm(ms)    Idle%    Ovlp% Step(ms)   PeakVRAM       Flag
+  R0        99.1%     71.81    25.39     0.9%    15.7%    18.79   8.50 GiB   VRAM-MAX
+  R1        99.1%     71.88    25.87     0.9%    15.4%    18.90   6.00 GiB
+  R2        99.1%     71.87    25.62     0.9%    15.5%    18.85   6.00 GiB
+  R3        99.1%     91.90     5.95     0.9%    66.9%    18.92   6.00 GiB  STRAGGLER
+
+  [CRITICAL] Persistent Straggler Detected on Rank 3 (+28.0% compute skew, 59.02 ms wasted barrier wait)
+  [CRITICAL] Rank 0 Peak VRAM Hotspot (Classic Rank-0 OOM Risk) (+41.7% VRAM spread, 2.50 GiB on Rank 0)
+```
+
+### 4. GitHub Actions CI Regression Gate
+
+See ready-to-use templates in [`examples/policy.json`](examples/policy.json) and [`examples/github-actions-kinetodiff.yml`](examples/github-actions-kinetodiff.yml). Single-pass multi-output (`--out-md` + `--out-html`) parses both traces once in parallel, always uploads the interactive HTML report even when the gate fails, and captures the exit code safely under `bash -eo pipefail`:
 
 ```yaml
 name: GPU Performance Regression Gate

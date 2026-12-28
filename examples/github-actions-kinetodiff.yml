@@ -1,0 +1,58 @@
+name: GPU Performance Regression Gate
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  kinetodiff-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+
+      - name: Build static kinetodiff binary
+        env:
+          CGO_ENABLED: "0"
+        run: go build -trimpath -o kinetodiff ./cmd/kinetodiff
+
+      - name: Run Single-Pass TraceDiff CI Gate (Markdown + HTML + JSON)
+        id: gate
+        run: |
+          rc=0
+          ./kinetodiff diff \
+            artifacts/baseline.pt.trace.json.gz \
+            artifacts/candidate.pt.trace.json.gz \
+            --policy examples/policy.json \
+            --clip-to-steps \
+            --out-md diff_summary.md \
+            --out-html diff_report.html \
+            --out-json diff_report.json || rc=$?
+          echo "exit_code=${rc}" >> "$GITHUB_OUTPUT"
+          if [ -f diff_summary.md ]; then
+            cat diff_summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Interactive HTML & JSON Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kinetodiff-diff-reports
+          path: |
+            diff_report.html
+            diff_report.json
+            diff_summary.md
+
+      - name: Enforce CI Regression Gate
+        if: steps.gate.outputs.exit_code != '0'
+        run: |
+          echo "kinetodiff regression gate exited with code ${{ steps.gate.outputs.exit_code }}"
+          exit "${{ steps.gate.outputs.exit_code }}"
