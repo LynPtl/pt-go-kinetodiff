@@ -1,0 +1,987 @@
+package cluster
+
+import (
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/LynPtl/pt-go-kinetodiff/internal/analyze"
+	"github.com/LynPtl/pt-go-kinetodiff/internal/diff"
+	"github.com/LynPtl/pt-go-kinetodiff/internal/parser"
+	"github.com/LynPtl/pt-go-kinetodiff/internal/trace"
+)
+
+var reRankInFilename = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])rank[_-]?(\d+)(?:$|[^0-9])`)
+
+// DiscoverTraces resolves directories, glob patterns, and explicit trace paths into
+// a deterministic, deduplicated, sorted slice of .json / .json.gz trace file paths.
+func DiscoverTraces(inputs []string) ([]string, error) {
+	if len(inputs) == 0 {
+		return nil, fmt.Errorf("no trace paths or directories supplied")
+	}
+	seen := make(map[string]struct{}, 16)
+	var out []string
+	addFile := func(p string) {
+		clean := filepath.Clean(p)
+		if _, ok := seen[clean]; ok {
+			return
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+
+	isTraceFile := func(name string) bool {
+		l := strings.ToLower(name)
+		return strings.HasSuffix(l, ".json") || strings.HasSuffix(l, ".json.gz")
+	}
+
+	for _, inp := range inputs {
+		if strings.ContainsAny(inp, "*?[") {
+			matches, err := filepath.Glob(inp)
+			if err != nil {
+				return nil, fmt.Errorf("invalid glob pattern %q: %w", inp, err)
+			}
+			sort.Strings(matches)
+			for _, m := range matches {
+				fi, serr := os.Stat(m)
+				if serr == nil && !fi.IsDir() && isTraceFile(m) {
+					addFile(m)
+				}
+			}
+			continue
+		}
+		fi, err := os.Stat(inp)
+		if err != nil {
+			return nil, fmt.Errorf("stat %q: %w", inp, err)
+		}
+		if fi.IsDir() {
+			entries, err := os.ReadDir(inp)
+			if err != nil {
+				return nil, fmt.Errorf("read directory %q: %w", inp, err)
+			}
+			for _, e := range entries {
+				if e.IsDir() {
+					continue
+				}
+				if isTraceFile(e.Name()) {
+					addFile(filepath.Join(inp, e.Name()))
+				}
+			}
+		} else {
+			addFile(inp)
+		}
+	}
+
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no .json or .json.gz trace files found in %v", inputs)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// LoadAndAnalyze parses and analyzes all rank traces concurrently using a bounded worker pool,
+// assigns deterministic Rank IDs, and computes the full distributed ClusterReport.
+func LoadAndAnalyze(inputs []string, opts Options) (*ClusterReport, error) {
+	paths, err := DiscoverTraces(inputs)
+	if err != nil {
+		return nil, err
+	}
+
+	workers := opts.MaxWorkers
+	if workers <= 0 {
+		workers = runtime.NumCPU()
+	}
+	if workers > len(paths) {
+		workers = len(paths)
+	}
+	if workers < 1 {
+		workers = 1
+	}
+
+	type parsedItem struct {
+		path   string
+		tr     *trace.Trace
+		rep    *analyze.Report
+		err    error
+		srcIdx int
+	}
+
+	results := make([]parsedItem, len(paths))
+	jobs := make(chan int, len(paths))
+	for i := range paths {
+		jobs <- i
+	}
+	close(jobs)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				p := paths[idx]
+				tr, perr := parser.ParseFileWithOptions(p, opts.ParseOptions)
+				if perr != nil {
+					results[idx] = parsedItem{path: p, err: perr, srcIdx: idx}
+					continue
+				}
+				rep := analyze.Analyze(tr, opts.AnalyzeOptions)
+				results[idx] = parsedItem{path: p, tr: tr, rep: rep, srcIdx: idx}
+			}
+		}()
+	}
+	wg.Wait()
+
+	for _, r := range results {
+		if r.err != nil {
+			return nil, r.err
+		}
+	}
+
+	// Assign Rank IDs cleanly:
+	// 1. Prefer trace distributedInfo.rank when present & non-negative.
+	// 2. Fall back to filename regex rank[_-]?(\d+).
+	// 3. Fall back to deterministic sorted index.
+	// If duplicate rank IDs occur (e.g. multiple traces with rank=0), fall back to filename/index with a warning.
+	assigned := make([]int, len(results))
+	hasRank := make([]bool, len(results))
+	rankSeen := make(map[int]int, len(results))
+	var warnings []string
+
+	for i, r := range results {
+		if r.rep.DistributedInfo.HasInfo && r.rep.DistributedInfo.Rank >= 0 {
+			assigned[i] = r.rep.DistributedInfo.Rank
+			hasRank[i] = true
+			rankSeen[assigned[i]]++
+		}
+	}
+
+	// Check if distributedInfo ranks collided (common when users run non-DDP traces or fake rank=0).
+	metaCollision := false
+	for _, cnt := range rankSeen {
+		if cnt > 1 {
+			metaCollision = true
+			break
+		}
+	}
+	if metaCollision {
+		warnings = append(warnings, "duplicate distributedInfo.rank detected across traces; falling back to filename/sorted rank assignment")
+		for i := range hasRank {
+			hasRank[i] = false
+		}
+		rankSeen = make(map[int]int, len(results))
+	}
+
+	for i, r := range results {
+		if hasRank[i] {
+			continue
+		}
+		if rk, ok := extractRankFromFilename(filepath.Base(r.path)); ok && rankSeen[rk] == 0 {
+			assigned[i] = rk
+			hasRank[i] = true
+			rankSeen[rk]++
+		}
+	}
+	nextRank := 0
+	for i := range results {
+		if hasRank[i] {
+			continue
+		}
+		for rankSeen[nextRank] > 0 {
+			nextRank++
+		}
+		assigned[i] = nextRank
+		hasRank[i] = true
+		rankSeen[nextRank]++
+	}
+
+	rankInputs := make([]RankInput, len(results))
+	for i, r := range results {
+		rankInputs[i] = RankInput{
+			Rank:     assigned[i],
+			FilePath: r.path,
+			Report:   r.rep,
+		}
+	}
+
+	clusterName := filepath.Dir(paths[0])
+	if len(inputs) == 1 {
+		clusterName = inputs[0]
+	}
+
+	rep := AnalyzeReports(clusterName, rankInputs)
+	rep.Warnings = append(rep.Warnings, warnings...)
+	return rep, nil
+}
+
+func extractRankFromFilename(base string) (int, bool) {
+	m := reRankInFilename.FindStringSubmatch(base)
+	if len(m) != 2 {
+		return 0, false
+	}
+	v, err := strconv.Atoi(m[1])
+	if err != nil || v < 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+// AnalyzeReports aggregates already-analyzed single-rank Reports into a deterministic ClusterReport.
+func AnalyzeReports(clusterName string, inputs []RankInput) *ClusterReport {
+	sorted := make([]RankInput, len(inputs))
+	copy(sorted, inputs)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Rank != sorted[j].Rank {
+			return sorted[i].Rank < sorted[j].Rank
+		}
+		return sorted[i].FilePath < sorted[j].FilePath
+	})
+
+	cr := &ClusterReport{
+		SchemaVersion: SchemaVersion,
+		ClusterName:   clusterName,
+		WorldSize:     len(sorted),
+		Ranks:         make([]RankSummary, 0, len(sorted)),
+		Straggler:     StragglerAnalysis{Type: StragglerNone, PrimaryStragglerRank: -1},
+	}
+	if len(sorted) == 0 {
+		return cr
+	}
+
+	for _, inp := range sorted {
+		r := inp.Report
+		if r == nil {
+			continue
+		}
+		if cr.Backend == "" && r.DistributedInfo.Backend != "" {
+			cr.Backend = r.DistributedInfo.Backend
+		}
+		if r.ClippedToSteps {
+			cr.ClippedToSteps = true
+			cr.SkippedWarmupSteps = r.SkippedWarmupSteps
+		}
+		rs := RankSummary{
+			Rank:                 inp.Rank,
+			TraceName:            r.TraceName,
+			FilePath:             inp.FilePath,
+			Backend:              r.DistributedInfo.Backend,
+			WorldSizeMeta:        r.DistributedInfo.WorldSize,
+			WallTimeUs:           sanitizeFloat(r.WallTimeUs),
+			GPUWindowUs:          sanitizeFloat(r.GPUWindowUs),
+			ActiveGPUUs:          sanitizeFloat(r.Temporal.ActiveGPUUs),
+			ActiveGPUPct:         sanitizeFloat(r.Temporal.ActiveGPUPct),
+			ComputeUs:            sanitizeFloat(r.Temporal.ComputeUs),
+			ComputePct:           sanitizeFloat(r.Temporal.ComputePct),
+			CommUs:               sanitizeFloat(r.Temporal.CommUs),
+			CommPct:              sanitizeFloat(r.Temporal.CommPct),
+			NonOverlappedCommUs:  sanitizeFloat(r.Temporal.NonOverlappedCommUs),
+			NonOverlappedCommPct: sanitizeFloat(r.Temporal.NonOverlappedCommPct),
+			MemoryUs:             sanitizeFloat(r.Temporal.MemoryUs),
+			MemoryPct:            sanitizeFloat(r.Temporal.MemoryPct),
+			NonOverlappedMemPct:  sanitizeFloat(r.Temporal.NonOverlappedMemPct),
+			IdleUs:               sanitizeFloat(r.Temporal.IdleUs),
+			IdlePct:              sanitizeFloat(r.Temporal.IdlePct),
+			HostWaitPct:          sanitizeFloat(r.Idle.HostWaitPct),
+			SyncStallUs:          sanitizeFloat(r.Idle.SyncStallUs),
+			SyncStallPct:         sanitizeFloat(r.Idle.SyncStallPct),
+			KernelWaitPct:        sanitizeFloat(r.Idle.KernelWaitPct),
+			CommOverlapPct:       sanitizeFloat(r.Temporal.CommComputeOverlapPct),
+			HasComm:              r.Temporal.HasComm,
+			PeakVRAMBytes:        r.Memory.PeakAllocatedBytes,
+			PeakReservedBytes:    r.Memory.PeakReservedBytes,
+			PeakMemoryOp:         r.Memory.PeakOp,
+			MeanStepUs:           sanitizeFloat(r.Steps.MeanStepUs),
+			StepJitterCVPct:      sanitizeFloat(r.Steps.JitterCVPct),
+			StepCount:            r.Steps.StepCount,
+			KernelCount:          r.SmallKernels.TotalKernels,
+		}
+		cr.Ranks = append(cr.Ranks, rs)
+	}
+
+	cr.WorldSize = len(cr.Ranks)
+	if cr.WorldSize == 0 {
+		return cr
+	}
+
+	// 1. NCCL / RCCL Collective Barrier Skew Analysis.
+	cr.Collectives = buildCollectiveSkew(sorted)
+
+	// 2. Cluster-wide imbalance statistics.
+	cr.Imbalance = buildImbalanceMetrics(cr.Ranks, cr.Collectives)
+
+	// 3. Per-step cross-rank straggler detection (Persistent vs Rotating).
+	cr.Straggler = buildStragglerAnalysis(sorted, cr.Ranks, cr.Imbalance)
+	if cr.Straggler.PrimaryStragglerRank >= 0 {
+		for i := range cr.Ranks {
+			if cr.Ranks[i].Rank == cr.Straggler.PrimaryStragglerRank {
+				cr.Ranks[i].IsPrimaryStraggler = true
+			}
+		}
+	}
+
+	// 4. Automated Distributed Root-Cause Diagnosis.
+	cr.Findings = diagnoseCluster(cr)
+
+	return cr
+}
+
+func buildCollectiveSkew(inputs []RankInput) []CollectiveSkewStat {
+	type acc struct {
+		name      string
+		family    string
+		calls     int
+		perRankUs map[int]float64
+	}
+	m := make(map[string]*acc, 8)
+
+	for _, inp := range inputs {
+		if inp.Report == nil {
+			continue
+		}
+		for _, k := range inp.Report.Kernels {
+			if k.Class != "communication" {
+				continue
+			}
+			norm := diff.NormalizeKernelName(k.Name)
+			a, ok := m[norm]
+			if !ok {
+				a = &acc{
+					name:      norm,
+					family:    classifyCollectiveFamily(norm),
+					perRankUs: make(map[int]float64, len(inputs)),
+				}
+				m[norm] = a
+			}
+			a.calls += k.Calls
+			a.perRankUs[inp.Rank] += k.TotalUs
+		}
+	}
+
+	if len(m) == 0 {
+		return nil
+	}
+
+	out := make([]CollectiveSkewStat, 0, len(m))
+	for _, a := range m {
+		vals := make([]float64, 0, len(a.perRankUs))
+		minV := math.Inf(1)
+		maxV := math.Inf(-1)
+		minR := -1
+		maxR := -1
+		// Deterministic iteration by sorted rank
+		rks := make([]int, 0, len(a.perRankUs))
+		for rk := range a.perRankUs {
+			rks = append(rks, rk)
+		}
+		sort.Ints(rks)
+		for _, rk := range rks {
+			v := a.perRankUs[rk]
+			vals = append(vals, v)
+			if v < minV {
+				minV = v
+				minR = rk
+			}
+			if v > maxV {
+				maxV = v
+				maxR = rk
+			}
+		}
+		sort.Float64s(vals)
+		med := medianSorted(vals)
+		spread := sanitizeFloat(maxV - minV)
+		skewPct := skewPercent(minV, maxV)
+
+		// Estimated wasted GPU-time across ranks waiting on the slowest peer at the barrier:
+		// sum_r(dur_r - min_dur)
+		var wasted float64
+		for _, v := range vals {
+			if d := v - minV; d > 0 {
+				wasted += d
+			}
+		}
+
+		out = append(out, CollectiveSkewStat{
+			Name:          a.name,
+			Family:        a.family,
+			RanksPresent:  len(a.perRankUs),
+			TotalCalls:    a.calls,
+			MinTotalUs:    sanitizeFloat(minV),
+			MedianTotalUs: sanitizeFloat(med),
+			MaxTotalUs:    sanitizeFloat(maxV),
+			SpreadUs:      spread,
+			SkewPct:       skewPct,
+			WastedWaitUs:  sanitizeFloat(wasted),
+			MinRank:       minR,
+			MaxRank:       maxR,
+			PerRankUs:     a.perRankUs,
+		})
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].WastedWaitUs != out[j].WastedWaitUs {
+			return out[i].WastedWaitUs > out[j].WastedWaitUs
+		}
+		if out[i].MaxTotalUs != out[j].MaxTotalUs {
+			return out[i].MaxTotalUs > out[j].MaxTotalUs
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+func classifyCollectiveFamily(name string) string {
+	ln := strings.ToLower(name)
+	switch {
+	case strings.Contains(ln, "allreduce") || strings.Contains(ln, "all_reduce"):
+		return "AllReduce"
+	case strings.Contains(ln, "allgather") || strings.Contains(ln, "all_gather"):
+		return "AllGather"
+	case strings.Contains(ln, "reducescatter") || strings.Contains(ln, "reduce_scatter"):
+		return "ReduceScatter"
+	case strings.Contains(ln, "alltoall") || strings.Contains(ln, "all_to_all"):
+		return "AllToAll"
+	case strings.Contains(ln, "broadcast"):
+		return "Broadcast"
+	case strings.Contains(ln, "send") || strings.Contains(ln, "recv"):
+		return "SendRecv"
+	default:
+		return "Collective"
+	}
+}
+
+func buildImbalanceMetrics(ranks []RankSummary, collectives []CollectiveSkewStat) ImbalanceMetrics {
+	var im ImbalanceMetrics
+	n := len(ranks)
+	if n == 0 {
+		return im
+	}
+
+	im.ComputeMinRank = -1
+	im.ComputeMaxRank = -1
+	im.CommMinRank = -1
+	im.CommMaxRank = -1
+	im.PeakVRAMMinRank = -1
+	im.PeakVRAMMaxRank = -1
+
+	var activeSum, compPctSum, ovSum float64
+	var ovCnt int
+	minAct, maxAct := math.Inf(1), math.Inf(-1)
+
+	compVals := make([]float64, 0, n)
+	compMin, compMax := math.Inf(1), math.Inf(-1)
+
+	commVals := make([]float64, 0, n)
+	commMin, commMax := math.Inf(1), math.Inf(-1)
+
+	stepMin, stepMax := math.Inf(1), math.Inf(-1)
+	hasSteps := false
+
+	var memMin int64 = math.MaxInt64
+	var memMax int64 = -1
+
+	for _, r := range ranks {
+		activeSum += r.ActiveGPUPct
+		compPctSum += r.ComputePct
+		if r.ActiveGPUPct < minAct {
+			minAct = r.ActiveGPUPct
+		}
+		if r.ActiveGPUPct > maxAct {
+			maxAct = r.ActiveGPUPct
+		}
+
+		compVals = append(compVals, r.ComputeUs)
+		if r.ComputeUs < compMin {
+			compMin = r.ComputeUs
+			im.ComputeMinRank = r.Rank
+		}
+		if r.ComputeUs > compMax {
+			compMax = r.ComputeUs
+			im.ComputeMaxRank = r.Rank
+		}
+
+		if r.HasComm {
+			im.HasComm = true
+			ovSum += r.CommOverlapPct
+			ovCnt++
+			commVals = append(commVals, r.CommUs)
+			if r.CommUs < commMin {
+				commMin = r.CommUs
+				im.CommMinRank = r.Rank
+			}
+			if r.CommUs > commMax {
+				commMax = r.CommUs
+				im.CommMaxRank = r.Rank
+			}
+		}
+
+		if r.StepCount > 0 && r.MeanStepUs > 0 {
+			hasSteps = true
+			if r.MeanStepUs < stepMin {
+				stepMin = r.MeanStepUs
+			}
+			if r.MeanStepUs > stepMax {
+				stepMax = r.MeanStepUs
+			}
+		}
+
+		if r.PeakVRAMBytes > 0 {
+			im.HasMemory = true
+			if r.PeakVRAMBytes < memMin {
+				memMin = r.PeakVRAMBytes
+				im.PeakVRAMMinRank = r.Rank
+			}
+			if r.PeakVRAMBytes > memMax {
+				memMax = r.PeakVRAMBytes
+				im.PeakVRAMMaxRank = r.Rank
+			}
+		}
+	}
+
+	nf := float64(n)
+	im.ClusterActiveGPUPct = sanitizeFloat(activeSum / nf)
+	im.ClusterComputePct = sanitizeFloat(compPctSum / nf)
+	if ovCnt > 0 {
+		im.ClusterCommOverlapPct = sanitizeFloat(ovSum / float64(ovCnt))
+	}
+	im.ActiveGPUMinPct = sanitizeFloat(minAct)
+	im.ActiveGPUMaxPct = sanitizeFloat(maxAct)
+	im.ActiveGPUSpreadPP = sanitizeFloat(maxAct - minAct)
+
+	sortComp := append([]float64(nil), compVals...)
+	sort.Float64s(sortComp)
+	im.ComputeMinUs = sanitizeFloat(compMin)
+	im.ComputeMedianUs = sanitizeFloat(medianSorted(sortComp))
+	im.ComputeMaxUs = sanitizeFloat(compMax)
+	im.ComputeSpreadUs = sanitizeFloat(compMax - compMin)
+	im.ComputeMaxMinRatio = safeRatio(compMax, compMin)
+	im.ComputeSkewPct = skewPercent(compMin, compMax)
+	im.ComputeCVPct = cvPercent(compVals)
+
+	if len(commVals) > 0 {
+		im.CommMinUs = sanitizeFloat(commMin)
+		im.CommMaxUs = sanitizeFloat(commMax)
+		im.CommSpreadUs = sanitizeFloat(commMax - commMin)
+		im.CommMaxMinRatio = safeRatio(commMax, commMin)
+		im.CommSkewPct = skewPercent(commMin, commMax)
+		im.CommCVPct = cvPercent(commVals)
+	}
+
+	if hasSteps {
+		im.StepTimeMinUs = sanitizeFloat(stepMin)
+		im.StepTimeMaxUs = sanitizeFloat(stepMax)
+		im.StepTimeSpreadUs = sanitizeFloat(stepMax - stepMin)
+		im.StepTimeSkewPct = skewPercent(stepMin, stepMax)
+	}
+
+	if im.HasMemory && memMax >= memMin {
+		im.PeakVRAMMinBytes = memMin
+		im.PeakVRAMMaxBytes = memMax
+		im.PeakVRAMSpreadBytes = memMax - memMin
+		im.PeakVRAMMaxMinRatio = safeRatio(float64(memMax), float64(memMin))
+		im.PeakVRAMImbalancePct = skewPercent(float64(memMin), float64(memMax))
+	}
+
+	for _, c := range collectives {
+		im.TotalWastedBarrierWaitUs += c.WastedWaitUs
+	}
+	im.TotalWastedBarrierWaitUs = sanitizeFloat(im.TotalWastedBarrierWaitUs)
+
+	return im
+}
+
+func buildStragglerAnalysis(inputs []RankInput, ranks []RankSummary, im ImbalanceMetrics) StragglerAnalysis {
+	sa := StragglerAnalysis{
+		Type:                 StragglerNone,
+		PrimaryStragglerRank: -1,
+		PeerBarrierWaitUs:    im.TotalWastedBarrierWaitUs,
+	}
+	if len(ranks) < 2 {
+		return sa
+	}
+
+	// Collect matched ProfilerStep#* step numbers across ranks.
+	type rankStep struct {
+		rank int
+		stat analyze.StepStat
+	}
+	byStepNum := make(map[int][]rankStep, 16)
+	stepNames := make(map[int]string, 16)
+
+	for _, inp := range inputs {
+		if inp.Report == nil || !inp.Report.Steps.HasSteps {
+			continue
+		}
+		for _, st := range inp.Report.Steps.Steps {
+			byStepNum[st.StepNumber] = append(byStepNum[st.StepNumber], rankStep{rank: inp.Rank, stat: st})
+			if _, ok := stepNames[st.StepNumber]; !ok {
+				stepNames[st.StepNumber] = st.Name
+			}
+		}
+	}
+
+	stepNums := make([]int, 0, len(byStepNum))
+	for num, list := range byStepNum {
+		if len(list) >= 2 {
+			stepNums = append(stepNums, num)
+		}
+	}
+	sort.Ints(stepNums)
+
+	slowCount := make(map[int]int, len(ranks))
+	var stepSkewSum float64
+	var significantSkewSteps int
+
+	for _, num := range stepNums {
+		list := byStepNum[num]
+		sort.Slice(list, func(i, j int) bool { return list[i].rank < list[j].rank })
+
+		// Prefer ComputeUs for straggler detection (since NCCL barriers equalize total step duration
+		// across ranks while the straggler runs slower compute and peers wait in NCCL!).
+		useCompute := false
+		for _, rs := range list {
+			if rs.stat.ComputeUs > 0 {
+				useCompute = true
+				break
+			}
+		}
+		metricName := "effective_us"
+		valOf := func(st analyze.StepStat) float64 { return st.EffectiveUs }
+		if useCompute {
+			metricName = "compute_us"
+			valOf = func(st analyze.StepStat) float64 { return st.ComputeUs }
+		}
+
+		minV, maxV := math.Inf(1), math.Inf(-1)
+		fastR, slowR := -1, -1
+		for _, rs := range list {
+			v := valOf(rs.stat)
+			if v < minV {
+				minV = v
+				fastR = rs.rank
+			}
+			if v > maxV {
+				maxV = v
+				slowR = rs.rank
+			}
+		}
+		spread := sanitizeFloat(maxV - minV)
+		skew := skewPercent(minV, maxV)
+		stepSkewSum += skew
+		if skew >= 8.0 {
+			significantSkewSteps++
+		}
+		if slowR >= 0 {
+			slowCount[slowR]++
+		}
+
+		cells := make([]StepRankCell, 0, len(list))
+		for _, rs := range list {
+			v := valOf(rs.stat)
+			deltaUs := sanitizeFloat(v - minV)
+			deltaPct := skewPercent(minV, v)
+			cells = append(cells, StepRankCell{
+				Rank:           rs.rank,
+				ComputeUs:      sanitizeFloat(rs.stat.ComputeUs),
+				EffectiveUs:    sanitizeFloat(rs.stat.EffectiveUs),
+				ActivePct:      sanitizeFloat(rs.stat.GPUActivePct),
+				DeltaFromMinUs: deltaUs,
+				DeltaFromMinPc: deltaPct,
+				IsSlowest:      rs.rank == slowR && skew >= 5.0,
+			})
+		}
+
+		sa.StepMatrix = append(sa.StepMatrix, StepStragglerRow{
+			StepNumber:   num,
+			StepName:     stepNames[num],
+			FastestRank:  fastR,
+			SlowestRank:  slowR,
+			MinComputeUs: sanitizeFloat(minV),
+			MaxComputeUs: sanitizeFloat(maxV),
+			SpreadUs:     spread,
+			SkewPct:      skew,
+			Metric:       metricName,
+			Cells:        cells,
+		})
+	}
+
+	sa.StepsAnalyzed = len(sa.StepMatrix)
+
+	// Confirm classic DDP inverse-comm signature: slowest compute rank has shortest collective wait
+	// while peer ranks have inflated collective durations.
+	if im.HasComm && im.ComputeMaxRank >= 0 && im.CommMinRank == im.ComputeMaxRank && im.CommSkewPct >= 10.0 {
+		sa.InverseCommConfirmed = true
+	}
+
+	if sa.StepsAnalyzed > 0 {
+		meanStepSkew := stepSkewSum / float64(sa.StepsAnalyzed)
+		bestRank := -1
+		bestCnt := 0
+		for rk, cnt := range slowCount {
+			if cnt > bestCnt || (cnt == bestCnt && (bestRank < 0 || rk < bestRank)) {
+				bestCnt = cnt
+				bestRank = rk
+			}
+		}
+		sharePct := float64(bestCnt) / float64(sa.StepsAnalyzed) * 100.0
+		sa.SlowestStepSharePct = sanitizeFloat(sharePct)
+
+		hasMeaningfulSkew := meanStepSkew >= 8.0 || im.ComputeSkewPct >= 8.0 || significantSkewSteps > 0
+		if hasMeaningfulSkew {
+			if sharePct >= 60.0 {
+				sa.Type = StragglerPersistent
+				sa.PrimaryStragglerRank = bestRank
+				if bestRank >= 0 {
+					for _, r := range ranks {
+						if r.Rank == bestRank {
+							sa.ExtraComputeUs = sanitizeFloat(math.Max(0, r.ComputeUs-im.ComputeMedianUs))
+							break
+						}
+					}
+				}
+			} else {
+				sa.Type = StragglerRotating
+				sa.PrimaryStragglerRank = -1
+				sa.ExtraComputeUs = sanitizeFloat(math.Max(0, im.ComputeMaxUs-im.ComputeMedianUs))
+			}
+		}
+		return sa
+	}
+
+	// Fallback when traces have no ProfilerStep#* annotations: use whole-trace compute skew.
+	if im.ComputeSkewPct >= 10.0 && im.ComputeMaxRank >= 0 {
+		sa.Type = StragglerPersistent
+		sa.PrimaryStragglerRank = im.ComputeMaxRank
+		sa.SlowestStepSharePct = 100.0
+		sa.ExtraComputeUs = sanitizeFloat(math.Max(0, im.ComputeMaxUs-im.ComputeMedianUs))
+	}
+
+	return sa
+}
+
+func diagnoseCluster(cr *ClusterReport) []analyze.Finding {
+	var findings []analyze.Finding
+	im := cr.Imbalance
+	sa := cr.Straggler
+
+	// 1. Persistent Hardware / Static-Shard Straggler
+	if sa.Type == StragglerPersistent && sa.PrimaryStragglerRank >= 0 {
+		sev := analyze.SeverityWarn
+		if im.ComputeSkewPct >= 20.0 || (sa.InverseCommConfirmed && im.ComputeSkewPct >= 15.0) {
+			sev = analyze.SeverityCritical
+		}
+		ev := []string{
+			fmt.Sprintf("Rank %d was slowest compute rank on %.0f%% of steps (%d steps analyzed)",
+				sa.PrimaryStragglerRank, sa.SlowestStepSharePct, sa.StepsAnalyzed),
+			fmt.Sprintf("Compute time spread across %d ranks: min %.2f ms (Rank %d) vs max %.2f ms (Rank %d) (+%.1f%% skew, %.2fx)",
+				cr.WorldSize, im.ComputeMinUs/1000.0, im.ComputeMinRank, im.ComputeMaxUs/1000.0, im.ComputeMaxRank,
+				im.ComputeSkewPct, im.ComputeMaxMinRatio),
+		}
+		if sa.InverseCommConfirmed {
+			ev = append(ev, fmt.Sprintf("Inverse NCCL barrier signature confirmed: Rank %d has shortest comm (%.2f ms) while peers wait up to %.2f ms (+%.1f%% comm skew, %.2f ms total peer GPU-time wasted)",
+				im.CommMinRank, im.CommMinUs/1000.0, im.CommMaxUs/1000.0, im.CommSkewPct, im.TotalWastedBarrierWaitUs/1000.0))
+		} else if im.TotalWastedBarrierWaitUs > 0 {
+			ev = append(ev, fmt.Sprintf("Estimated peer GPU-time wasted waiting at collective barriers: %.2f ms", im.TotalWastedBarrierWaitUs/1000.0))
+		}
+		findings = append(findings, analyze.Finding{
+			ID:       "cluster_persistent_straggler",
+			Severity: sev,
+			Category: "Distributed Straggler",
+			Title:    fmt.Sprintf("Persistent Straggler Detected on Rank %d", sa.PrimaryStragglerRank),
+			Metric:   fmt.Sprintf("+%.1f%% compute skew (%.2f ms wasted barrier wait)", im.ComputeSkewPct, im.TotalWastedBarrierWaitUs/1000.0),
+			Summary: fmt.Sprintf("Rank %d consistently lags peer ranks in GPU compute (+%.2f ms above cluster median), forcing all other %d ranks to block at NCCL synchronization barriers.",
+				sa.PrimaryStragglerRank, sa.ExtraComputeUs/1000.0, max(1, cr.WorldSize-1)),
+			Evidence:       ev,
+			Recommendation: "Check GPU thermal/power throttling (nvidia-smi -q -d PERFORMANCE,TEMPERATURE), PCIe/NVLink link degradation, NUMA/CPU pinning contention on that rank, or uneven pipeline/tensor-parallel layer placement.",
+		})
+	}
+
+	// 2. Rotating Data / Dynamic-Shape Straggler
+	if sa.Type == StragglerRotating {
+		sev := analyze.SeverityWarn
+		if im.StepTimeSkewPct >= 20.0 || im.ComputeSkewPct >= 20.0 {
+			sev = analyze.SeverityCritical
+		}
+		var ev []string
+		for i := 0; i < len(sa.StepMatrix) && i < 4; i++ {
+			row := sa.StepMatrix[i]
+			ev = append(ev, fmt.Sprintf("%s: slowest Rank %d (%.2f ms) vs fastest Rank %d (%.2f ms, +%.1f%%)",
+				row.StepName, row.SlowestRank, row.MaxComputeUs/1000.0, row.FastestRank, row.MinComputeUs/1000.0, row.SkewPct))
+		}
+		if im.TotalWastedBarrierWaitUs > 0 {
+			ev = append(ev, fmt.Sprintf("Estimated peer GPU-time wasted waiting at collective barriers: %.2f ms", im.TotalWastedBarrierWaitUs/1000.0))
+		}
+		findings = append(findings, analyze.Finding{
+			ID:             "cluster_rotating_straggler",
+			Severity:       sev,
+			Category:       "Data / Load Imbalance",
+			Title:          "Rotating Cross-Rank Straggler (Dynamic Sequence / Batch Imbalance)",
+			Metric:         fmt.Sprintf("Slowest rank rotates across %d steps (max %.0f%% share)", sa.StepsAnalyzed, sa.SlowestStepSharePct),
+			Summary:        "Different ranks become the bottleneck on different iterations, indicating per-step workload imbalance rather than a single degraded GPU.",
+			Evidence:       ev,
+			Recommendation: "Use length-grouped / sequence-packed batching (e.g. token-budget samplers), balance MoE expert capacity/load-balancing loss, or pad/bucket variable sequence lengths uniformly across distributed ranks.",
+		})
+	}
+
+	// 3. Peak VRAM Memory Imbalance (Rank-0 OOM Risk)
+	if im.HasMemory && cr.WorldSize >= 2 && im.PeakVRAMImbalancePct >= 10.0 && im.PeakVRAMSpreadBytes >= 64*1024*1024 {
+		sev := analyze.SeverityWarn
+		if im.PeakVRAMImbalancePct >= 25.0 {
+			sev = analyze.SeverityCritical
+		}
+		title := fmt.Sprintf("Cross-Rank VRAM Memory Imbalance (Rank %d Hotspot)", im.PeakVRAMMaxRank)
+		rec := "Audit per-rank activation/parameter sharding and ensure optimizer states and temporary buffers are evenly distributed."
+		if im.PeakVRAMMaxRank == 0 {
+			title = "Rank 0 Peak VRAM Hotspot (Classic Rank-0 OOM Risk)"
+			rec = "Avoid gathering full tensors, metrics, or unsharded checkpoints onto Rank 0; use distributed checkpointing (torch.distributed.checkpoint) and reduce_scatter instead of all_gather-to-rank-0."
+		}
+		var peakOp string
+		for _, r := range cr.Ranks {
+			if r.Rank == im.PeakVRAMMaxRank {
+				peakOp = r.PeakMemoryOp
+				break
+			}
+		}
+		ev := []string{
+			fmt.Sprintf("Max Peak VRAM: %s on Rank %d vs Min %s on Rank %d (+%.1f%% / %.2fx)",
+				analyze.FormatBytes(im.PeakVRAMMaxBytes), im.PeakVRAMMaxRank,
+				analyze.FormatBytes(im.PeakVRAMMinBytes), im.PeakVRAMMinRank,
+				im.PeakVRAMImbalancePct, im.PeakVRAMMaxMinRatio),
+		}
+		if peakOp != "" {
+			ev = append(ev, fmt.Sprintf("Peak operator on Rank %d: %s", im.PeakVRAMMaxRank, peakOp))
+		}
+		findings = append(findings, analyze.Finding{
+			ID:             "cluster_memory_imbalance",
+			Severity:       sev,
+			Category:       "Distributed Memory",
+			Title:          title,
+			Metric:         fmt.Sprintf("+%.1f%% VRAM spread (%s on Rank %d)", im.PeakVRAMImbalancePct, analyze.FormatBytes(im.PeakVRAMSpreadBytes), im.PeakVRAMMaxRank),
+			Summary:        fmt.Sprintf("Rank %d consumes %s more peak VRAM than Rank %d, constraining cluster-wide maximum batch size.", im.PeakVRAMMaxRank, analyze.FormatBytes(im.PeakVRAMSpreadBytes), im.PeakVRAMMinRank),
+			Evidence:       ev,
+			Recommendation: rec,
+		})
+	}
+
+	// 4. Low Cluster-Wide Comm-Compute Overlap
+	if im.HasComm && im.ClusterCommOverlapPct < 60.0 {
+		var maxCommPct float64
+		for _, r := range cr.Ranks {
+			if r.CommPct > maxCommPct {
+				maxCommPct = r.CommPct
+			}
+		}
+		if maxCommPct >= 5.0 {
+			sev := analyze.SeverityWarn
+			if im.ClusterCommOverlapPct < 25.0 {
+				sev = analyze.SeverityCritical
+			}
+			var ev []string
+			for i := 0; i < len(cr.Collectives) && i < 3; i++ {
+				c := cr.Collectives[i]
+				ev = append(ev, fmt.Sprintf("%s (%s): min %.2f ms (Rank %d) .. max %.2f ms (Rank %d), wasted wait %.2f ms",
+					c.Name, c.Family, c.MinTotalUs/1000.0, c.MinRank, c.MaxTotalUs/1000.0, c.MaxRank, c.WastedWaitUs/1000.0))
+			}
+			findings = append(findings, analyze.Finding{
+				ID:             "cluster_low_comm_overlap",
+				Severity:       sev,
+				Category:       "Collective Overlap",
+				Title:          "Low Cluster-Wide Comm-Compute Overlap",
+				Metric:         fmt.Sprintf("%.1f%% mean overlap across %d ranks", im.ClusterCommOverlapPct, cr.WorldSize),
+				Summary:        "NCCL/RCCL collective kernels are largely exposed rather than hidden behind backward/forward compute.",
+				Evidence:       ev,
+				Recommendation: "Tune DDP bucket_cap_mb or FSDP backward_prefetch=BACKWARD_PRE, launch collectives asynchronously on dedicated NCCL streams, and remove unnecessary barriers between compute and communication.",
+			})
+		}
+	}
+
+	// 5. Healthy balanced cluster callout if no CRITICAL/WARN findings fired.
+	hasProblem := false
+	for _, f := range findings {
+		if f.Severity == analyze.SeverityCritical || f.Severity == analyze.SeverityWarn {
+			hasProblem = true
+			break
+		}
+	}
+	if !hasProblem {
+		findings = append(findings, analyze.Finding{
+			ID:             "cluster_balanced",
+			Severity:       analyze.SeverityInfo,
+			Category:       "Cluster Health",
+			Title:          "Well-Balanced Multi-Rank Distributed Execution",
+			Metric:         fmt.Sprintf("%d ranks, %.1f%% mean GPU active, %.1f%% compute skew", cr.WorldSize, im.ClusterActiveGPUPct, im.ComputeSkewPct),
+			Summary:        "No persistent straggler ranks, rotating step imbalances, or Rank-0 memory hotspots detected across the cluster.",
+			Recommendation: "Focus next optimizations on per-rank single-GPU efficiency (Tensor Core occupancy, kernel fusion, FP8/BF16 mixed precision).",
+		})
+	}
+
+	sevRank := map[analyze.Severity]int{analyze.SeverityCritical: 0, analyze.SeverityWarn: 1, analyze.SeverityInfo: 2}
+	sort.SliceStable(findings, func(i, j int) bool {
+		return sevRank[findings[i].Severity] < sevRank[findings[j].Severity]
+	})
+	return findings
+}
+
+func sanitizeFloat(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
+}
+
+func safeRatio(num, denom float64) float64 {
+	if denom <= 0 || math.IsNaN(num) || math.IsInf(num, 0) || math.IsNaN(denom) || math.IsInf(denom, 0) {
+		if num > 0 {
+			return 1.0
+		}
+		return 0
+	}
+	return sanitizeFloat(num / denom)
+}
+
+func skewPercent(minV, maxV float64) float64 {
+	if maxV <= minV || math.IsNaN(minV) || math.IsNaN(maxV) || math.IsInf(minV, 0) || math.IsInf(maxV, 0) {
+		return 0
+	}
+	if minV <= 0 {
+		return 100.0
+	}
+	return sanitizeFloat(((maxV - minV) / minV) * 100.0)
+}
+
+func medianSorted(sorted []float64) float64 {
+	n := len(sorted)
+	if n == 0 {
+		return 0
+	}
+	if n%2 == 1 {
+		return sorted[n/2]
+	}
+	return (sorted[n/2-1] + sorted[n/2]) / 2.0
+}
+
+func cvPercent(vals []float64) float64 {
+	if len(vals) < 2 {
+		return 0
+	}
+	var sum float64
+	for _, v := range vals {
+		sum += v
+	}
+	mean := sum / float64(len(vals))
+	if mean <= 0 {
+		return 0
+	}
+	var varSum float64
+	for _, v := range vals {
+		d := v - mean
+		varSum += d * d
+	}
+	return sanitizeFloat(math.Sqrt(varSum/float64(len(vals))) / mean * 100.0)
+}
