@@ -1542,6 +1542,7 @@ tbody tr:hover { background: var(--bg-hover); }
     }
     ctx.stroke();
 
+    const placedLabels = [];
     // Draw FP32 ceiling dashed
     if (fp32Peak > 0 && fp32Peak < fp16Peak) {
       const ridge32 = (fp32Peak * 1000) / bw;
@@ -1551,7 +1552,10 @@ tbody tr:hover { background: var(--bg-hover); }
       ctx.lineTo(w - padR, yOfRaw(fp32Peak));
       ctx.stroke();
       ctx.fillStyle = textCol;
-      ctx.fillText('FP32 ' + fp32Peak.toFixed(1) + ' TF', w - padR - 88, yOfRaw(fp32Peak) - 5);
+      const fp32Txt = 'FP32 ' + fp32Peak.toFixed(1) + ' TF';
+      const fp32X = w - padR - 88, fp32Y = yOfRaw(fp32Peak) - 5;
+      ctx.fillText(fp32Txt, fp32X, fp32Y);
+      placedLabels.push({ x: fp32X - 2, y: fp32Y - 12, w: ctx.measureText(fp32Txt).width + 4, h: 16 });
     }
 
     // Vertical ridge line
@@ -1560,7 +1564,10 @@ tbody tr:hover { background: var(--bg-hover); }
       ctx.strokeStyle = 'rgba(16, 185, 129, 0.45)'; ctx.lineWidth = 1.2; ctx.setLineDash([3, 3]);
       ctx.beginPath(); ctx.moveTo(rx, yOfRaw(fp16Peak)); ctx.lineTo(rx, h - padB); ctx.stroke();
       ctx.fillStyle = '#10b981';
-      ctx.fillText('FP16 Peak ' + fp16Peak.toFixed(0) + ' TF (Ridge ' + ridge16.toFixed(0) + ' F/B)', Math.min(w - padR - 220, rx + 6), Math.max(padT + 14, yOfRaw(fp16Peak) - 6));
+      const fp16Txt = 'FP16 Peak ' + fp16Peak.toFixed(0) + ' TF (Ridge ' + ridge16.toFixed(0) + ' F/B)';
+      const fp16X = Math.min(w - padR - 220, rx + 6), fp16Y = Math.max(padT + 14, yOfRaw(fp16Peak) - 6);
+      ctx.fillText(fp16Txt, fp16X, fp16Y);
+      placedLabels.push({ x: fp16X - 2, y: fp16Y - 12, w: ctx.measureText(fp16Txt).width + 4, h: 16 });
     }
 
     // Two-pass rendering (P1-8): Pass 1 draws ALL bubbles; Pass 2 draws collision-free pill labels on top!
@@ -1584,8 +1591,9 @@ tbody tr:hover { background: var(--bg-hover); }
       rlHits.push({ cx, cy, r: rad + 3, p });
     }
 
-    // Pass 2: place up to 5 non-overlapping pill labels avoiding both placed labels and all bubble circles.
-    const placedLabels = [];
+    // Pass 2: place up to 5 distinct non-overlapping pill labels avoiding ceiling labels, placed labels, and all bubbles.
+    const seenLabelOps = new Set();
+    let placedBubbleLabels = 0;
     const pillBg = isLight ? 'rgba(255,255,255,0.88)' : 'rgba(11,16,27,0.86)';
     const pillFg = isLight ? '#0f172a' : '#f8fafc';
     const boxHitsBubble = (bx, by, bw, bh, selfIdx) => {
@@ -1601,16 +1609,17 @@ tbody tr:hover { background: var(--bg-hover); }
     const boxHitsLabel = (bx, by, bw, bh) =>
       placedLabels.some(lb => bx < lb.x + lb.w + 4 && bx + bw + 4 > lb.x && by < lb.y + lb.h + 2 && by + bh + 2 > lb.y);
 
-    for (let i = 0; i < bubbles.length && placedLabels.length < 5; i++) {
+    for (let i = 0; i < bubbles.length && placedBubbleLabels < 5; i++) {
       const b = bubbles[i];
       const shortOp = (b.p.owner_op || b.p.kernel_name).replace('aten::', '').slice(0, 22);
+      if (seenLabelOps.has(shortOp)) continue;
       const tw = ctx.measureText(shortOp).width;
       const bw = tw + 10, bh = 16;
       const candidates = [
         { x: b.cx + b.rad + 6, y: b.cy - bh / 2 },
         { x: b.cx - b.rad - 6 - bw, y: b.cy - bh / 2 },
-        { x: b.cx - bw / 2, y: b.cy - b.rad - bh - 5 },
-        { x: b.cx - bw / 2, y: b.cy + b.rad + 5 }
+        { x: b.cx - bw / 2, y: b.cy + b.rad + 5 },
+        { x: b.cx - bw / 2, y: b.cy - b.rad - bh - 5 }
       ];
       for (const cand of candidates) {
         const bx = Math.max(padL + 2, Math.min(w - padR - bw - 2, cand.x));
@@ -1621,6 +1630,8 @@ tbody tr:hover { background: var(--bg-hover); }
           ctx.fillStyle = pillFg;
           ctx.fillText(shortOp, bx + 5, by + 12);
           placedLabels.push({ x: bx, y: by, w: bw, h: bh });
+          seenLabelOps.add(shortOp);
+          placedBubbleLabels++;
           break;
         }
       }

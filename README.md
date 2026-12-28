@@ -262,15 +262,16 @@ python scripts/compare_hta.py \
 
 ---
 
-## Go Micro-Benchmarks (`pprof` Pass #2)
+## Go Micro-Benchmarks (`pprof` Pass #3)
 
 Measured on **12th Gen Intel Core i7-12650H** (Windows amd64, Go 1.27.5) on a **59.87 MiB** uncompressed (**4.34 MiB** gzipped) multi-step Kineto trace (`synth.ScaleLarge`, 600 steps × 28 layers):
 
-| Benchmark | Wave 1 | Wave 2 (`pprof` Pass #2) | Improvement |
-|---|---:|---:|---:|
-| `BenchmarkParseLargeTrace` (JSON streaming) | 366.7 MB/s (`171.2 ms`, 183.6 MiB alloc) | **477.0 MB/s** (**131.6 ms**, **41.7 MiB** alloc, 722 allocs) | **+30.1% faster, -77.3% alloc** |
-| `BenchmarkParseGzipLargeTrace` (`.json.gz`) | 273.8 MB/s (`229.3 ms`, 184.0 MiB alloc) | **328.9 MB/s** (**190.9 ms**, **42.7 MiB** alloc, 8,257 allocs) | **+20.1% faster, -76.8% alloc** |
-| `BenchmarkEndToEndLargeTrace` (Full pipeline + Per-Step) | 208.0 MB/s (`301.8 ms`, 242.6 MiB alloc) | **227.8 MB/s** (**275.6 ms**, **107.8 MiB** alloc, 35,885 allocs) | **+9.5% faster, -55.6% alloc** |
+| Benchmark | Wave 1 | Wave 2 (`pprof` #2) | Wave 6 (`pprof` #3 + Full Roofline) | Total Improvement |
+|---|---:|---:|---:|---:|
+| `BenchmarkParseLargeTrace` (JSON streaming) | 366.7 MB/s (`171.2 ms`, 183.6 MiB) | 477.0 MB/s (`131.6 ms`, 41.7 MiB) | **452.0–466.8 MB/s** (**134.5 ms**, **41.7 MiB**, 723 allocs) | **+27.3% faster, -77.3% alloc** |
+| `BenchmarkParseGzipLargeTrace` (`.json.gz`) | 273.8 MB/s (`229.3 ms`, 184.0 MiB) | 328.9 MB/s (`190.9 ms`, 42.7 MiB) | **326.8 MB/s** (**192.1 ms**, **42.7 MiB**, 8,258 allocs) | **+19.4% faster, -76.8% alloc** |
+| `BenchmarkEndToEndLargeTrace` (Full pipeline + Steps + Roofline) | 208.0 MB/s (`301.8 ms`, 242.6 MiB) | 227.8 MB/s (`275.6 ms`, 107.8 MiB) | **272.8 MB/s** (**230.1 ms**, **111.6 MiB**, **25,615 allocs**) | **+31.2% faster (+62.6% vs Wave 5A), -95.6% allocs** |
+| `BenchmarkCluster4Ranks` (4-Rank Concurrent Cluster) | — | — | **3.89 ms/op** (**4.36 MiB**, 2,777 allocs) | Sub-4ms 4-rank straggler detection |
 
 ### Verification & Fuzzing
 
@@ -284,6 +285,8 @@ go test -fuzz=FuzzCluster -fuzztime=10s ./internal/cluster
 
 ---
 
-## License
+## Documentation & License
 
-MIT
+- [CHANGELOG.md](CHANGELOG.md) — Release history & `v1.0.0` highlights
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Engineering standards, testing, fuzzing, and PR guidelines
+- [LICENSE](LICENSE) — MIT License (`Copyright (c) 2026 LynPtl`)
