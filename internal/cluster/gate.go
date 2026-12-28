@@ -75,43 +75,69 @@ func EvaluateGate(cr *ClusterReport, p GatePolicy) *diff.GateSummary {
 
 	if p.MaxComputeSkewPct != nil {
 		limit := *p.MaxComputeSkewPct
-		actual := im.ComputeSkewPct
-		passed := actual <= limit
-		culprit := ""
-		if !passed && im.ComputeMaxRank >= 0 {
-			culprit = fmt.Sprintf("rank_%d", im.ComputeMaxRank)
-		}
-		addRule(diff.GateRuleResult{
-			Rule:        "max_compute_skew_pct",
-			Passed:      passed,
-			Actual:      fmt.Sprintf("%.2f%%", actual),
-			Threshold:   fmt.Sprintf("<= %.2f%%", limit),
-			ActualValue: actual,
-			LimitValue:  limit,
-			Culprit:     culprit,
-			Message:     fmt.Sprintf("Cross-rank compute skew is %.2f%% (Rank %d slowest vs Rank %d fastest, limit <= %.2f%%)", actual, im.ComputeMaxRank, im.ComputeMinRank, limit),
-		})
-	}
-
-	if p.MaxCommSkewPct != nil {
-		limit := *p.MaxCommSkewPct
-		if im.HasComm {
-			actual := im.CommSkewPct
+		if im.ComputeMinZero && im.ComputeMaxUs > 0 {
+			addRule(diff.GateRuleResult{
+				Rule:        "max_compute_skew_pct",
+				Passed:      false,
+				Actual:      "UNBOUNDED (min=0)",
+				Threshold:   fmt.Sprintf("<= %.2f%%", limit),
+				ActualValue: im.ComputeSkewPct,
+				LimitValue:  limit,
+				Culprit:     fmt.Sprintf("rank_%d", im.ComputeMinRank),
+				Message:     fmt.Sprintf("Rank %d recorded 0.00 ms GPU compute while Rank %d ran %.2f ms (unbounded compute skew, limit <= %.2f%%)", im.ComputeMinRank, im.ComputeMaxRank, im.ComputeMaxUs/1000.0, limit),
+			})
+		} else {
+			actual := im.ComputeSkewPct
 			passed := actual <= limit
 			culprit := ""
-			if !passed && im.CommMaxRank >= 0 {
-				culprit = fmt.Sprintf("rank_%d", im.CommMaxRank)
+			if !passed && im.ComputeMaxRank >= 0 {
+				culprit = fmt.Sprintf("rank_%d", im.ComputeMaxRank)
 			}
 			addRule(diff.GateRuleResult{
-				Rule:        "max_comm_skew_pct",
+				Rule:        "max_compute_skew_pct",
 				Passed:      passed,
 				Actual:      fmt.Sprintf("%.2f%%", actual),
 				Threshold:   fmt.Sprintf("<= %.2f%%", limit),
 				ActualValue: actual,
 				LimitValue:  limit,
 				Culprit:     culprit,
-				Message:     fmt.Sprintf("Cross-rank comm skew is %.2f%% (limit <= %.2f%%)", actual, limit),
+				Message:     fmt.Sprintf("Cross-rank compute skew is %.2f%% (Rank %d slowest vs Rank %d fastest, limit <= %.2f%%)", actual, im.ComputeMaxRank, im.ComputeMinRank, limit),
 			})
+		}
+	}
+
+	if p.MaxCommSkewPct != nil {
+		limit := *p.MaxCommSkewPct
+		if im.HasComm {
+			if im.CommMinZero && im.CommMaxUs > 0 {
+				addRule(diff.GateRuleResult{
+					Rule:        "max_comm_skew_pct",
+					Passed:      false,
+					Actual:      "UNBOUNDED (min=0)",
+					Threshold:   fmt.Sprintf("<= %.2f%%", limit),
+					ActualValue: im.CommSkewPct,
+					LimitValue:  limit,
+					Culprit:     fmt.Sprintf("rank_%d", im.CommMinRank),
+					Message:     fmt.Sprintf("Rank %d recorded 0.00 ms collective comm while Rank %d ran %.2f ms (unbounded comm skew, limit <= %.2f%%)", im.CommMinRank, im.CommMaxRank, im.CommMaxUs/1000.0, limit),
+				})
+			} else {
+				actual := im.CommSkewPct
+				passed := actual <= limit
+				culprit := ""
+				if !passed && im.CommMaxRank >= 0 {
+					culprit = fmt.Sprintf("rank_%d", im.CommMaxRank)
+				}
+				addRule(diff.GateRuleResult{
+					Rule:        "max_comm_skew_pct",
+					Passed:      passed,
+					Actual:      fmt.Sprintf("%.2f%%", actual),
+					Threshold:   fmt.Sprintf("<= %.2f%%", limit),
+					ActualValue: actual,
+					LimitValue:  limit,
+					Culprit:     culprit,
+					Message:     fmt.Sprintf("Cross-rank comm skew is %.2f%% (limit <= %.2f%%)", actual, limit),
+				})
+			}
 		} else {
 			addRule(diff.GateRuleResult{
 				Rule:       "max_comm_skew_pct",

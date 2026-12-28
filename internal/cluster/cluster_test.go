@@ -227,6 +227,109 @@ func TestEdgeCasesSingleRankMismatchedStepsZeroNCCLAndFilenameRankFallback(t *te
 	}
 }
 
+func TestWave4BClusterRegressions(t *testing.T) {
+	// P0-3a: Mismatched step counts (10 vs 5) where every matched step has 0% skew must NOT
+	// fabricate a PERSISTENT_STRAGGLER; instead it emits a step-count mismatch warning.
+	r0 := makeRankReport(0, 2, []float64{10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000}, 2000, 0, 90.0)
+	r1 := makeRankReport(1, 2, []float64{10000, 10000, 10000, 10000, 10000}, 2000, 0, 90.0)
+	crMismatch := AnalyzeReports("step-mismatch", []RankInput{
+		{Rank: 0, Report: r0},
+		{Rank: 1, Report: r1},
+	})
+	if crMismatch.Straggler.Type != StragglerNone {
+		t.Fatalf("P0-3a: expected StragglerNone on 0%%-skew matched steps, got %+v", crMismatch.Straggler)
+	}
+	if len(crMismatch.Warnings) == 0 {
+		t.Fatalf("P0-3a: expected step-count mismatch warning, got none")
+	}
+
+	// P0-3b: 9 exact-tie steps + 1 spike on Rank 2 must NOT blame Rank 0 as persistent straggler.
+	tied0 := []float64{10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000}
+	tied1 := []float64{10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000}
+	tied2 := []float64{10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 25000}
+	crTie := AnalyzeReports("tie-steps", []RankInput{
+		{Rank: 0, Report: makeRankReport(0, 3, tied0, 4000, 0, 90.0)},
+		{Rank: 1, Report: makeRankReport(1, 3, tied1, 4000, 0, 90.0)},
+		{Rank: 2, Report: makeRankReport(2, 3, tied2, 4000, 0, 90.0)},
+	})
+	if crTie.Straggler.PrimaryStragglerRank == 0 {
+		t.Fatalf("P0-3b: Rank 0 falsely blamed on exact-tie steps: %+v", crTie.Straggler)
+	}
+
+	// P1-3: Dead 0-GPU rank must report ComputeMinZero=true, ratio 0 (not 1.0), and FAIL gate.
+	deadRep := makeRankReport(1, 2, []float64{0, 0}, 0, 0, 0)
+	deadRep.Temporal.ComputeUs = 0
+	deadRep.Temporal.CommUs = 0
+	liveRep := makeRankReport(0, 2, []float64{10000, 10000}, 5000, 0, 90.0)
+	crDead := AnalyzeReports("dead-rank", []RankInput{
+		{Rank: 0, Report: liveRep},
+		{Rank: 1, Report: deadRep},
+	})
+	if !crDead.Imbalance.ComputeMinZero || crDead.Imbalance.ComputeMaxMinRatio != 0 {
+		t.Fatalf("P1-3: expected ComputeMinZero=true and ratio=0, got %+v", crDead.Imbalance)
+	}
+	if !crDead.Imbalance.CommMinZero || crDead.Imbalance.CommMaxMinRatio != 0 {
+		t.Fatalf("P1-3: expected CommMinZero=true and ratio=0, got %+v", crDead.Imbalance)
+	}
+	gDead := EvaluateGate(crDead, GatePolicy{
+		MaxComputeSkewPct: Float64Ptr(150.0),
+		MaxCommSkewPct:    Float64Ptr(150.0),
+	})
+	if gDead == nil || gDead.Passed || gDead.FailedCount != 2 {
+		t.Fatalf("P1-3: expected both skew gates to FAIL on dead 0-GPU rank, got %+v", gDead)
+	}
+
+	// P1-8: Divergent collective call counts (10x1ms vs 5x1ms) must emit warning and report 0% aligned skew.
+	repC0 := makeRankReport(0, 2, []float64{10000}, 0, 0, 90.0)
+	repC0.Kernels = []analyze.KernelStat{{Name: "ncclDevKernel_AllReduce_Sum_f16", Class: "communication", Calls: 10, TotalUs: 10000}}
+	repC1 := makeRankReport(1, 2, []float64{10000}, 0, 0, 90.0)
+	repC1.Kernels = []analyze.KernelStat{{Name: "ncclDevKernel_AllReduce_Sum_f16", Class: "communication", Calls: 5, TotalUs: 5000}}
+	crColl := AnalyzeReports("coll-mismatch", []RankInput{
+		{Rank: 0, Report: repC0},
+		{Rank: 1, Report: repC1},
+	})
+	if len(crColl.Collectives) != 1 {
+		t.Fatalf("P1-8: expected 1 collective entry, got %d", len(crColl.Collectives))
+	}
+	if !crColl.Collectives[0].CallCountMismatch {
+		t.Fatalf("P1-8: expected CallCountMismatch=true, got %+v", crColl.Collectives[0])
+	}
+	if crColl.Collectives[0].SkewPct > 0.1 || crColl.Collectives[0].WastedWaitUs > 0.1 {
+		t.Fatalf("P1-8: expected ~0%% aligned skew & ~0 wasted wait on identical 1ms/call, got %+v", crColl.Collectives[0])
+	}
+
+	// P1-2 + P1-6: Directory with non-trace JSON (policy.json) + omitted/null distributedInfo.rank + duplicate path args.
+	dir := t.TempDir()
+	traceNullRank := `{"distributedInfo":{"backend":"nccl","rank":null,"world_size":2},"traceEvents":[{"ph":"X","cat":"kernel","name":"gemm","pid":0,"tid":7,"ts":100,"dur":1000,"args":{"device":0,"stream":7}}]}`
+	traceOmitRank := `{"distributedInfo":{"backend":"nccl","world_size":2},"traceEvents":[{"ph":"X","cat":"kernel","name":"gemm","pid":0,"tid":7,"ts":100,"dur":1000,"args":{"device":0,"stream":7}}]}`
+	policyJSON := `{"max_step_regression_pct": 10.0}`
+	p7 := filepath.Join(dir, "rank_7.json")
+	p8 := filepath.Join(dir, "rank_8.json")
+	_ = os.WriteFile(p7, []byte(traceNullRank), 0o644)
+	_ = os.WriteFile(p8, []byte(traceOmitRank), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "policy.json"), []byte(policyJSON), 0o644)
+
+	crDir, err := LoadAndAnalyze([]string{dir}, DefaultOptions())
+	if err != nil {
+		t.Fatalf("P1-6: LoadAndAnalyze dir with sibling policy.json failed: %v", err)
+	}
+	if crDir.WorldSize != 2 || crDir.Ranks[0].Rank != 7 || crDir.Ranks[1].Rank != 8 {
+		t.Fatalf("P1-2: expected filename fallback ranks [7,8] when distributedInfo.rank is null/omitted, got %+v", crDir.Ranks)
+	}
+	if len(crDir.Warnings) == 0 {
+		t.Fatalf("P1-6: expected warning for skipped sibling policy.json")
+	}
+
+	// Duplicate path arguments (same file passed twice via different forms) must deduplicate to WorldSize=1.
+	crDedup, err := LoadAndAnalyze([]string{p7, filepath.Join(dir, ".", "rank_7.json")}, DefaultOptions())
+	if err != nil {
+		t.Fatalf("P1-6 dedup: %v", err)
+	}
+	if crDedup.WorldSize != 1 {
+		t.Fatalf("P1-6 dedup: expected WorldSize=1 for duplicate paths, got %d", crDedup.WorldSize)
+	}
+}
+
 func FuzzCluster(f *testing.F) {
 	f.Add([]byte{4, 3, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100})
 	f.Add([]byte{1, 0, 5, 5})

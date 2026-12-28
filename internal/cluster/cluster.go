@@ -11,30 +11,61 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/LynPtl/pt-go-kinetodiff/internal/analyze"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/diff"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/parser"
-	"github.com/LynPtl/pt-go-kinetodiff/internal/trace"
 )
 
 var reRankInFilename = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])rank[_-]?(\d+)(?:$|[^0-9])`)
 
+type discoveredTrace struct {
+	path        string
+	fromDirScan bool
+}
+
+func canonicalPathKey(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		abs = filepath.Clean(p)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = resolved
+	}
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(abs)
+	}
+	return abs
+}
+
 // DiscoverTraces resolves directories, glob patterns, and explicit trace paths into
 // a deterministic, deduplicated, sorted slice of .json / .json.gz trace file paths.
 func DiscoverTraces(inputs []string) ([]string, error) {
+	items, err := discoverTraceItems(inputs)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(items))
+	for i, it := range items {
+		out[i] = it.path
+	}
+	return out, nil
+}
+
+func discoverTraceItems(inputs []string) ([]discoveredTrace, error) {
 	if len(inputs) == 0 {
 		return nil, fmt.Errorf("no trace paths or directories supplied")
 	}
 	seen := make(map[string]struct{}, 16)
-	var out []string
-	addFile := func(p string) {
-		clean := filepath.Clean(p)
-		if _, ok := seen[clean]; ok {
+	var out []discoveredTrace
+	addFile := func(p string, fromDir bool) {
+		key := canonicalPathKey(p)
+		if _, ok := seen[key]; ok {
 			return
 		}
-		seen[clean] = struct{}{}
-		out = append(out, clean)
+		seen[key] = struct{}{}
+		out = append(out, discoveredTrace{path: filepath.Clean(p), fromDirScan: fromDir})
 	}
 
 	isTraceFile := func(name string) bool {
@@ -52,7 +83,7 @@ func DiscoverTraces(inputs []string) ([]string, error) {
 			for _, m := range matches {
 				fi, serr := os.Stat(m)
 				if serr == nil && !fi.IsDir() && isTraceFile(m) {
-					addFile(m)
+					addFile(m, true)
 				}
 			}
 			continue
@@ -67,29 +98,32 @@ func DiscoverTraces(inputs []string) ([]string, error) {
 				return nil, fmt.Errorf("read directory %q: %w", inp, err)
 			}
 			for _, e := range entries {
-				if e.IsDir() {
+				fullPath := filepath.Join(inp, e.Name())
+				// Use os.Stat (not e.IsDir) so symlinks pointing to directories are skipped properly.
+				sfi, serr := os.Stat(fullPath)
+				if serr != nil || sfi.IsDir() {
 					continue
 				}
 				if isTraceFile(e.Name()) {
-					addFile(filepath.Join(inp, e.Name()))
+					addFile(fullPath, true)
 				}
 			}
 		} else {
-			addFile(inp)
+			addFile(inp, false)
 		}
 	}
 
 	if len(out) == 0 {
 		return nil, fmt.Errorf("no .json or .json.gz trace files found in %v", inputs)
 	}
-	sort.Strings(out)
+	sort.Slice(out, func(i, j int) bool { return out[i].path < out[j].path })
 	return out, nil
 }
 
 // LoadAndAnalyze parses and analyzes all rank traces concurrently using a bounded worker pool,
 // assigns deterministic Rank IDs, and computes the full distributed ClusterReport.
 func LoadAndAnalyze(inputs []string, opts Options) (*ClusterReport, error) {
-	paths, err := DiscoverTraces(inputs)
+	items, err := discoverTraceItems(inputs)
 	if err != nil {
 		return nil, err
 	}
@@ -98,72 +132,98 @@ func LoadAndAnalyze(inputs []string, opts Options) (*ClusterReport, error) {
 	if workers <= 0 {
 		workers = runtime.NumCPU()
 	}
-	if workers > len(paths) {
-		workers = len(paths)
+	if workers > len(items) {
+		workers = len(items)
 	}
 	if workers < 1 {
 		workers = 1
 	}
 
+	// Do NOT retain raw *trace.Trace in parsedItem so GC can reclaim each rank's raw trace
+	// immediately after analyze.Analyze completes (P1-5).
 	type parsedItem struct {
-		path   string
-		tr     *trace.Trace
-		rep    *analyze.Report
-		err    error
-		srcIdx int
+		path    string
+		rep     *analyze.Report
+		err     error
+		skipped bool
+		skipMsg string
 	}
 
-	results := make([]parsedItem, len(paths))
-	jobs := make(chan int, len(paths))
-	for i := range paths {
+	results := make([]parsedItem, len(items))
+	jobs := make(chan int, len(items))
+	for i := range items {
 		jobs <- i
 	}
 	close(jobs)
 
+	var fatalErr atomic.Bool
 	var wg sync.WaitGroup
 	wg.Add(workers)
 	for w := 0; w < workers; w++ {
 		go func() {
 			defer wg.Done()
 			for idx := range jobs {
-				p := paths[idx]
-				tr, perr := parser.ParseFileWithOptions(p, opts.ParseOptions)
+				if fatalErr.Load() {
+					return
+				}
+				it := items[idx]
+				tr, perr := parser.ParseFileWithOptions(it.path, opts.ParseOptions)
 				if perr != nil {
-					results[idx] = parsedItem{path: p, err: perr, srcIdx: idx}
-					continue
+					// When scanning a directory/glob, skip sibling non-trace JSON files (e.g. policy.json,
+					// cluster_report.json) with a warning instead of aborting the whole cluster run (P1-6).
+					if it.fromDirScan && strings.Contains(perr.Error(), `missing required "traceEvents"`) {
+						results[idx] = parsedItem{
+							path:    it.path,
+							skipped: true,
+							skipMsg: fmt.Sprintf("skipped non-trace JSON file %q during directory scan", filepath.Base(it.path)),
+						}
+						continue
+					}
+					results[idx] = parsedItem{path: it.path, err: perr}
+					fatalErr.Store(true)
+					return
 				}
 				rep := analyze.Analyze(tr, opts.AnalyzeOptions)
-				results[idx] = parsedItem{path: p, tr: tr, rep: rep, srcIdx: idx}
+				results[idx] = parsedItem{path: it.path, rep: rep}
 			}
 		}()
 	}
 	wg.Wait()
 
+	var warnings []string
+	valid := make([]parsedItem, 0, len(results))
 	for _, r := range results {
 		if r.err != nil {
 			return nil, r.err
 		}
+		if r.skipped {
+			warnings = append(warnings, r.skipMsg)
+			continue
+		}
+		if r.rep != nil {
+			valid = append(valid, r)
+		}
+	}
+	if len(valid) == 0 {
+		return nil, fmt.Errorf("no valid Kineto trace files found in %v", inputs)
 	}
 
 	// Assign Rank IDs cleanly:
-	// 1. Prefer trace distributedInfo.rank when present & non-negative.
+	// 1. Prefer trace distributedInfo.rank ONLY when HasInfo && HasRank && Rank >= 0 (P1-2).
 	// 2. Fall back to filename regex rank[_-]?(\d+).
 	// 3. Fall back to deterministic sorted index.
-	// If duplicate rank IDs occur (e.g. multiple traces with rank=0), fall back to filename/index with a warning.
-	assigned := make([]int, len(results))
-	hasRank := make([]bool, len(results))
-	rankSeen := make(map[int]int, len(results))
-	var warnings []string
+	assigned := make([]int, len(valid))
+	hasRank := make([]bool, len(valid))
+	rankSeen := make(map[int]int, len(valid))
 
-	for i, r := range results {
-		if r.rep.DistributedInfo.HasInfo && r.rep.DistributedInfo.Rank >= 0 {
+	for i, r := range valid {
+		if r.rep.DistributedInfo.HasInfo && r.rep.DistributedInfo.HasRank && r.rep.DistributedInfo.Rank >= 0 {
 			assigned[i] = r.rep.DistributedInfo.Rank
 			hasRank[i] = true
 			rankSeen[assigned[i]]++
 		}
 	}
 
-	// Check if distributedInfo ranks collided (common when users run non-DDP traces or fake rank=0).
 	metaCollision := false
 	for _, cnt := range rankSeen {
 		if cnt > 1 {
@@ -176,10 +236,10 @@ func LoadAndAnalyze(inputs []string, opts Options) (*ClusterReport, error) {
 		for i := range hasRank {
 			hasRank[i] = false
 		}
-		rankSeen = make(map[int]int, len(results))
+		rankSeen = make(map[int]int, len(valid))
 	}
 
-	for i, r := range results {
+	for i, r := range valid {
 		if hasRank[i] {
 			continue
 		}
@@ -190,7 +250,7 @@ func LoadAndAnalyze(inputs []string, opts Options) (*ClusterReport, error) {
 		}
 	}
 	nextRank := 0
-	for i := range results {
+	for i := range valid {
 		if hasRank[i] {
 			continue
 		}
@@ -202,8 +262,8 @@ func LoadAndAnalyze(inputs []string, opts Options) (*ClusterReport, error) {
 		rankSeen[nextRank]++
 	}
 
-	rankInputs := make([]RankInput, len(results))
-	for i, r := range results {
+	rankInputs := make([]RankInput, len(valid))
+	for i, r := range valid {
 		rankInputs[i] = RankInput{
 			Rank:     assigned[i],
 			FilePath: r.path,
@@ -211,13 +271,13 @@ func LoadAndAnalyze(inputs []string, opts Options) (*ClusterReport, error) {
 		}
 	}
 
-	clusterName := filepath.Dir(paths[0])
+	clusterName := filepath.Dir(valid[0].path)
 	if len(inputs) == 1 {
 		clusterName = inputs[0]
 	}
 
 	rep := AnalyzeReports(clusterName, rankInputs)
-	rep.Warnings = append(rep.Warnings, warnings...)
+	rep.Warnings = append(warnings, rep.Warnings...)
 	return rep, nil
 }
 
@@ -310,13 +370,34 @@ func AnalyzeReports(clusterName string, inputs []RankInput) *ClusterReport {
 		return cr
 	}
 
-	// 1. NCCL / RCCL Collective Barrier Skew Analysis.
-	cr.Collectives = buildCollectiveSkew(sorted)
+	// Detect step-count mismatch across ranks early so users know capture windows diverged.
+	if cr.WorldSize >= 2 {
+		minSteps, maxSteps := math.MaxInt, 0
+		for _, r := range cr.Ranks {
+			if r.StepCount > 0 {
+				if r.StepCount < minSteps {
+					minSteps = r.StepCount
+				}
+				if r.StepCount > maxSteps {
+					maxSteps = r.StepCount
+				}
+			}
+		}
+		if minSteps < math.MaxInt && maxSteps > minSteps {
+			cr.Warnings = append(cr.Warnings,
+				fmt.Sprintf("mismatched ProfilerStep counts across ranks (%d..%d steps); use --clip-to-steps or align profiler windows for exact whole-trace comparisons", minSteps, maxSteps))
+		}
+	}
+
+	// 1. NCCL / RCCL Collective Barrier Skew Analysis (call-count aware, P1-8).
+	var collWarnings []string
+	cr.Collectives, collWarnings = buildCollectiveSkew(sorted)
+	cr.Warnings = append(cr.Warnings, collWarnings...)
 
 	// 2. Cluster-wide imbalance statistics.
 	cr.Imbalance = buildImbalanceMetrics(cr.Ranks, cr.Collectives)
 
-	// 3. Per-step cross-rank straggler detection (Persistent vs Rotating).
+	// 3. Per-step cross-rank straggler detection (tie-safe, P0-3).
 	cr.Straggler = buildStragglerAnalysis(sorted, cr.Ranks, cr.Imbalance)
 	if cr.Straggler.PrimaryStragglerRank >= 0 {
 		for i := range cr.Ranks {
@@ -332,12 +413,13 @@ func AnalyzeReports(clusterName string, inputs []RankInput) *ClusterReport {
 	return cr
 }
 
-func buildCollectiveSkew(inputs []RankInput) []CollectiveSkewStat {
+func buildCollectiveSkew(inputs []RankInput) ([]CollectiveSkewStat, []string) {
 	type acc struct {
-		name      string
-		family    string
-		calls     int
-		perRankUs map[int]float64
+		name         string
+		family       string
+		calls        int
+		perRankUs    map[int]float64
+		perRankCalls map[int]int
 	}
 	m := make(map[string]*acc, 8)
 
@@ -353,36 +435,60 @@ func buildCollectiveSkew(inputs []RankInput) []CollectiveSkewStat {
 			a, ok := m[norm]
 			if !ok {
 				a = &acc{
-					name:      norm,
-					family:    classifyCollectiveFamily(norm),
-					perRankUs: make(map[int]float64, len(inputs)),
+					name:         norm,
+					family:       classifyCollectiveFamily(norm),
+					perRankUs:    make(map[int]float64, len(inputs)),
+					perRankCalls: make(map[int]int, len(inputs)),
 				}
 				m[norm] = a
 			}
 			a.calls += k.Calls
 			a.perRankUs[inp.Rank] += k.TotalUs
+			a.perRankCalls[inp.Rank] += k.Calls
 		}
 	}
 
 	if len(m) == 0 {
-		return nil
+		return nil, nil
 	}
 
+	var warnings []string
 	out := make([]CollectiveSkewStat, 0, len(m))
 	for _, a := range m {
-		vals := make([]float64, 0, len(a.perRankUs))
-		minV := math.Inf(1)
-		maxV := math.Inf(-1)
-		minR := -1
-		maxR := -1
-		// Deterministic iteration by sorted rank
 		rks := make([]int, 0, len(a.perRankUs))
 		for rk := range a.perRankUs {
 			rks = append(rks, rk)
 		}
 		sort.Ints(rks)
+
+		minCalls, maxCalls := math.MaxInt, 0
+		for _, rk := range rks {
+			c := a.perRankCalls[rk]
+			if c < minCalls {
+				minCalls = c
+			}
+			if c > maxCalls {
+				maxCalls = c
+			}
+		}
+		callMismatch := len(rks) >= 2 && minCalls > 0 && maxCalls > minCalls
+		if callMismatch {
+			warnings = append(warnings,
+				fmt.Sprintf("collective %q had unequal call counts across ranks (%d..%d calls); normalizing barrier skew to %d aligned calls", a.name, minCalls, maxCalls, minCalls))
+		}
+
+		vals := make([]float64, 0, len(rks))
+		minV := math.Inf(1)
+		maxV := math.Inf(-1)
+		minR := -1
+		maxR := -1
 		for _, rk := range rks {
 			v := a.perRankUs[rk]
+			// P1-8: When per-rank call counts diverge due to capture window misalignment,
+			// scale each rank to the shared minCalls via its per-call mean duration!
+			if callMismatch && a.perRankCalls[rk] > 0 {
+				v = (v / float64(a.perRankCalls[rk])) * float64(minCalls)
+			}
 			vals = append(vals, v)
 			if v < minV {
 				minV = v
@@ -398,8 +504,6 @@ func buildCollectiveSkew(inputs []RankInput) []CollectiveSkewStat {
 		spread := sanitizeFloat(maxV - minV)
 		skewPct := skewPercent(minV, maxV)
 
-		// Estimated wasted GPU-time across ranks waiting on the slowest peer at the barrier:
-		// sum_r(dur_r - min_dur)
 		var wasted float64
 		for _, v := range vals {
 			if d := v - minV; d > 0 {
@@ -408,19 +512,21 @@ func buildCollectiveSkew(inputs []RankInput) []CollectiveSkewStat {
 		}
 
 		out = append(out, CollectiveSkewStat{
-			Name:          a.name,
-			Family:        a.family,
-			RanksPresent:  len(a.perRankUs),
-			TotalCalls:    a.calls,
-			MinTotalUs:    sanitizeFloat(minV),
-			MedianTotalUs: sanitizeFloat(med),
-			MaxTotalUs:    sanitizeFloat(maxV),
-			SpreadUs:      spread,
-			SkewPct:       skewPct,
-			WastedWaitUs:  sanitizeFloat(wasted),
-			MinRank:       minR,
-			MaxRank:       maxR,
-			PerRankUs:     a.perRankUs,
+			Name:              a.name,
+			Family:            a.family,
+			RanksPresent:      len(a.perRankUs),
+			TotalCalls:        a.calls,
+			MinTotalUs:        sanitizeFloat(minV),
+			MedianTotalUs:     sanitizeFloat(med),
+			MaxTotalUs:        sanitizeFloat(maxV),
+			SpreadUs:          spread,
+			SkewPct:           skewPct,
+			WastedWaitUs:      sanitizeFloat(wasted),
+			MinRank:           minR,
+			MaxRank:           maxR,
+			CallCountMismatch: callMismatch,
+			PerRankUs:         a.perRankUs,
+			PerRankCalls:      a.perRankCalls,
 		})
 	}
 
@@ -433,7 +539,8 @@ func buildCollectiveSkew(inputs []RankInput) []CollectiveSkewStat {
 		}
 		return out[i].Name < out[j].Name
 	})
-	return out
+	sort.Strings(warnings)
+	return out, warnings
 }
 
 func classifyCollectiveFamily(name string) string {
@@ -486,6 +593,14 @@ func buildImbalanceMetrics(ranks []RankSummary, collectives []CollectiveSkewStat
 	var memMin int64 = math.MaxInt64
 	var memMax int64 = -1
 
+	anyHasComm := false
+	for _, r := range ranks {
+		if r.HasComm {
+			anyHasComm = true
+			break
+		}
+	}
+
 	for _, r := range ranks {
 		activeSum += r.ActiveGPUPct
 		compPctSum += r.ComputePct
@@ -506,10 +621,12 @@ func buildImbalanceMetrics(ranks []RankSummary, collectives []CollectiveSkewStat
 			im.ComputeMaxRank = r.Rank
 		}
 
-		if r.HasComm {
+		if anyHasComm {
 			im.HasComm = true
-			ovSum += r.CommOverlapPct
-			ovCnt++
+			if r.HasComm {
+				ovSum += r.CommOverlapPct
+				ovCnt++
+			}
 			commVals = append(commVals, r.CommUs)
 			if r.CommUs < commMin {
 				commMin = r.CommUs
@@ -560,6 +677,7 @@ func buildImbalanceMetrics(ranks []RankSummary, collectives []CollectiveSkewStat
 	im.ComputeMedianUs = sanitizeFloat(medianSorted(sortComp))
 	im.ComputeMaxUs = sanitizeFloat(compMax)
 	im.ComputeSpreadUs = sanitizeFloat(compMax - compMin)
+	im.ComputeMinZero = compMin <= 0 && compMax > 0
 	im.ComputeMaxMinRatio = safeRatio(compMax, compMin)
 	im.ComputeSkewPct = skewPercent(compMin, compMax)
 	im.ComputeCVPct = cvPercent(compVals)
@@ -568,6 +686,7 @@ func buildImbalanceMetrics(ranks []RankSummary, collectives []CollectiveSkewStat
 		im.CommMinUs = sanitizeFloat(commMin)
 		im.CommMaxUs = sanitizeFloat(commMax)
 		im.CommSpreadUs = sanitizeFloat(commMax - commMin)
+		im.CommMinZero = commMin <= 0 && commMax > 0
 		im.CommMaxMinRatio = safeRatio(commMax, commMin)
 		im.CommSkewPct = skewPercent(commMin, commMax)
 		im.CommCVPct = cvPercent(commVals)
@@ -606,7 +725,6 @@ func buildStragglerAnalysis(inputs []RankInput, ranks []RankSummary, im Imbalanc
 		return sa
 	}
 
-	// Collect matched ProfilerStep#* step numbers across ranks.
 	type rankStep struct {
 		rank int
 		stat analyze.StepStat
@@ -642,8 +760,6 @@ func buildStragglerAnalysis(inputs []RankInput, ranks []RankSummary, im Imbalanc
 		list := byStepNum[num]
 		sort.Slice(list, func(i, j int) bool { return list[i].rank < list[j].rank })
 
-		// Prefer ComputeUs for straggler detection (since NCCL barriers equalize total step duration
-		// across ranks while the straggler runs slower compute and peers wait in NCCL!).
 		useCompute := false
 		for _, rs := range list {
 			if rs.stat.ComputeUs > 0 {
@@ -660,15 +776,19 @@ func buildStragglerAnalysis(inputs []RankInput, ranks []RankSummary, im Imbalanc
 
 		minV, maxV := math.Inf(1), math.Inf(-1)
 		fastR, slowR := -1, -1
+		maxTieCount := 0
 		for _, rs := range list {
 			v := valOf(rs.stat)
 			if v < minV {
 				minV = v
 				fastR = rs.rank
 			}
-			if v > maxV {
+			if v > maxV+1e-6 {
 				maxV = v
 				slowR = rs.rank
+				maxTieCount = 1
+			} else if math.Abs(v-maxV) <= 1e-6 {
+				maxTieCount++
 			}
 		}
 		spread := sanitizeFloat(maxV - minV)
@@ -677,8 +797,14 @@ func buildStragglerAnalysis(inputs []RankInput, ranks []RankSummary, im Imbalanc
 		if skew >= 8.0 {
 			significantSkewSteps++
 		}
-		if slowR >= 0 {
+
+		// P0-3: Only vote slowR on steps with meaningful skew (>= 5%) and a clear non-tied slowest rank!
+		// Never vote Rank 0 on exact-tie steps (skew == 0%).
+		clearSlowest := slowR >= 0 && skew >= 5.0 && maxTieCount == 1
+		if clearSlowest {
 			slowCount[slowR]++
+		} else {
+			slowR = -1
 		}
 
 		cells := make([]StepRankCell, 0, len(list))
@@ -693,7 +819,7 @@ func buildStragglerAnalysis(inputs []RankInput, ranks []RankSummary, im Imbalanc
 				ActivePct:      sanitizeFloat(rs.stat.GPUActivePct),
 				DeltaFromMinUs: deltaUs,
 				DeltaFromMinPc: deltaPct,
-				IsSlowest:      rs.rank == slowR && skew >= 5.0,
+				IsSlowest:      clearSlowest && rs.rank == slowR,
 			})
 		}
 
@@ -713,8 +839,6 @@ func buildStragglerAnalysis(inputs []RankInput, ranks []RankSummary, im Imbalanc
 
 	sa.StepsAnalyzed = len(sa.StepMatrix)
 
-	// Confirm classic DDP inverse-comm signature: slowest compute rank has shortest collective wait
-	// while peer ranks have inflated collective durations.
 	if im.HasComm && im.ComputeMaxRank >= 0 && im.CommMinRank == im.ComputeMaxRank && im.CommSkewPct >= 10.0 {
 		sa.InverseCommConfirmed = true
 	}
@@ -732,8 +856,9 @@ func buildStragglerAnalysis(inputs []RankInput, ranks []RankSummary, im Imbalanc
 		sharePct := float64(bestCnt) / float64(sa.StepsAnalyzed) * 100.0
 		sa.SlowestStepSharePct = sanitizeFloat(sharePct)
 
-		hasMeaningfulSkew := meanStepSkew >= 8.0 || im.ComputeSkewPct >= 8.0 || significantSkewSteps > 0
-		if hasMeaningfulSkew {
+		// P0-3: When matched steps exist, rely strictly on matched-step skew (NOT mismatched whole-trace totals!).
+		hasMeaningfulStepSkew := meanStepSkew >= 8.0 || significantSkewSteps > 0
+		if hasMeaningfulStepSkew && bestCnt > 0 {
 			if sharePct >= 60.0 {
 				sa.Type = StragglerPersistent
 				sa.PrimaryStragglerRank = bestRank
@@ -755,7 +880,7 @@ func buildStragglerAnalysis(inputs []RankInput, ranks []RankSummary, im Imbalanc
 	}
 
 	// Fallback when traces have no ProfilerStep#* annotations: use whole-trace compute skew.
-	if im.ComputeSkewPct >= 10.0 && im.ComputeMaxRank >= 0 {
+	if (im.ComputeSkewPct >= 10.0 || im.ComputeMinZero) && im.ComputeMaxRank >= 0 {
 		sa.Type = StragglerPersistent
 		sa.PrimaryStragglerRank = im.ComputeMaxRank
 		sa.SlowestStepSharePct = 100.0
@@ -809,10 +934,12 @@ func diagnoseCluster(cr *ClusterReport) []analyze.Finding {
 			sev = analyze.SeverityCritical
 		}
 		var ev []string
-		for i := 0; i < len(sa.StepMatrix) && i < 4; i++ {
+		for i := 0; i < len(sa.StepMatrix) && len(ev) < 4; i++ {
 			row := sa.StepMatrix[i]
-			ev = append(ev, fmt.Sprintf("%s: slowest Rank %d (%.2f ms) vs fastest Rank %d (%.2f ms, +%.1f%%)",
-				row.StepName, row.SlowestRank, row.MaxComputeUs/1000.0, row.FastestRank, row.MinComputeUs/1000.0, row.SkewPct))
+			if row.SlowestRank >= 0 {
+				ev = append(ev, fmt.Sprintf("%s: slowest Rank %d (%.2f ms) vs fastest Rank %d (%.2f ms, +%.1f%%)",
+					row.StepName, row.SlowestRank, row.MaxComputeUs/1000.0, row.FastestRank, row.MinComputeUs/1000.0, row.SkewPct))
+			}
 		}
 		if im.TotalWastedBarrierWaitUs > 0 {
 			ev = append(ev, fmt.Sprintf("Estimated peer GPU-time wasted waiting at collective barriers: %.2f ms", im.TotalWastedBarrierWaitUs/1000.0))
@@ -937,9 +1064,7 @@ func sanitizeFloat(v float64) float64 {
 
 func safeRatio(num, denom float64) float64 {
 	if denom <= 0 || math.IsNaN(num) || math.IsInf(num, 0) || math.IsNaN(denom) || math.IsInf(denom, 0) {
-		if num > 0 {
-			return 1.0
-		}
+		// P1-3: Never return misleading 1.0 (1.00x) when denominator is 0!
 		return 0
 	}
 	return sanitizeFloat(num / denom)

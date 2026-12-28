@@ -96,6 +96,7 @@ type ImbalanceMetrics struct {
 	ComputeSpreadUs          float64 `json:"compute_spread_us"`
 	ComputeMaxMinRatio       float64 `json:"compute_max_min_ratio"`
 	ComputeSkewPct           float64 `json:"compute_skew_pct"` // (max - min) / min * 100
+	ComputeMinZero           bool    `json:"compute_min_zero,omitempty"`
 	ComputeCVPct             float64 `json:"compute_cv_pct"`
 	ComputeMinRank           int     `json:"compute_min_rank"`
 	ComputeMaxRank           int     `json:"compute_max_rank"`
@@ -104,6 +105,7 @@ type ImbalanceMetrics struct {
 	CommSpreadUs             float64 `json:"comm_spread_us"`
 	CommMaxMinRatio          float64 `json:"comm_max_min_ratio"`
 	CommSkewPct              float64 `json:"comm_skew_pct"` // (max - min) / min * 100
+	CommMinZero              bool    `json:"comm_min_zero,omitempty"`
 	CommCVPct                float64 `json:"comm_cv_pct"`
 	CommMinRank              int     `json:"comm_min_rank"`
 	CommMaxRank              int     `json:"comm_max_rank"`
@@ -161,19 +163,21 @@ type StragglerAnalysis struct {
 
 // CollectiveSkewStat captures cross-rank barrier skew for one NCCL/RCCL collective kernel.
 type CollectiveSkewStat struct {
-	Name          string          `json:"name"`
-	Family        string          `json:"family"`
-	RanksPresent  int             `json:"ranks_present"`
-	TotalCalls    int             `json:"total_calls"`
-	MinTotalUs    float64         `json:"min_total_us"`
-	MedianTotalUs float64         `json:"median_total_us"`
-	MaxTotalUs    float64         `json:"max_total_us"`
-	SpreadUs      float64         `json:"spread_us"`
-	SkewPct       float64         `json:"skew_pct"`
-	WastedWaitUs  float64         `json:"wasted_wait_us"` // sum_r(dur_r - min_dur)
-	MinRank       int             `json:"min_rank"`
-	MaxRank       int             `json:"max_rank"`
-	PerRankUs     map[int]float64 `json:"per_rank_us,omitempty"`
+	Name              string          `json:"name"`
+	Family            string          `json:"family"`
+	RanksPresent      int             `json:"ranks_present"`
+	TotalCalls        int             `json:"total_calls"`
+	MinTotalUs        float64         `json:"min_total_us"`
+	MedianTotalUs     float64         `json:"median_total_us"`
+	MaxTotalUs        float64         `json:"max_total_us"`
+	SpreadUs          float64         `json:"spread_us"`
+	SkewPct           float64         `json:"skew_pct"`
+	WastedWaitUs      float64         `json:"wasted_wait_us"` // sum_r(dur_r - min_dur)
+	MinRank           int             `json:"min_rank"`
+	MaxRank           int             `json:"max_rank"`
+	CallCountMismatch bool            `json:"call_count_mismatch,omitempty"`
+	PerRankUs         map[int]float64 `json:"per_rank_us,omitempty"`
+	PerRankCalls      map[int]int     `json:"per_rank_calls,omitempty"`
 }
 
 // ClusterReport is the complete multi-rank distributed analysis output.
