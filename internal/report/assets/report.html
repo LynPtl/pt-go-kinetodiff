@@ -269,8 +269,8 @@ tbody tr:hover { background: var(--bg-hover); }
         </div>
       </div>
       <div class="canvas-box">
-        <canvas id="minimapCanvas" height="44" style="height:44px;margin-bottom:8px;cursor:pointer"></canvas>
-        <canvas id="timelineCanvas" height="240" style="height:240px;cursor:grab"></canvas>
+        <canvas id="minimapCanvas" height="44" style="height:44px;margin-bottom:8px;cursor:pointer" aria-label="GPU timeline minimap overview"></canvas>
+        <canvas id="timelineCanvas" height="240" style="height:240px;cursor:grab" aria-label="Interactive GPU execution timeline and bubbles"></canvas>
       </div>
       <div id="bubbleChips" class="bubble-chips"></div>
     </div>
@@ -282,7 +282,7 @@ tbody tr:hover { background: var(--bg-hover); }
       <span id="stepsSummaryMeta" style="font-family:var(--mono);font-size:12px;color:var(--text-muted)"></span>
     </div>
     <div class="card">
-      <canvas id="stepsCanvas" height="160" style="height:160px;margin-bottom:12px"></canvas>
+      <canvas id="stepsCanvas" height="160" style="height:160px;margin-bottom:12px" aria-label="Per-step execution duration and GPU active breakdown chart"></canvas>
       <div class="table-wrap">
         <table>
           <thead><tr><th>Step</th><th class="num">Duration (ms)</th><th class="num">GPU Active %</th><th class="num">Compute %</th><th class="num">Idle / Bubble %</th><th class="num">Sync Stall (ms)</th><th class="num">Kernels</th></tr></thead>
@@ -298,7 +298,8 @@ tbody tr:hover { background: var(--bg-hover); }
       <span id="memoryPeakMeta" style="font-family:var(--mono);font-size:12px;color:var(--text-muted)"></span>
     </div>
     <div class="card">
-      <canvas id="memoryCanvas" height="170" style="height:170px"></canvas>
+      <div id="memoryLegend" class="legend" style="margin-bottom:10px"></div>
+      <canvas id="memoryCanvas" height="180" style="height:180px" aria-label="GPU memory allocated and reserved over time"></canvas>
     </div>
   </section>
 
@@ -310,10 +311,13 @@ tbody tr:hover { background: var(--bg-hover); }
     <div class="card">
       <div class="controls-row">
         <div class="toolbar-group">
-          <input id="tableSearch" class="search-input" type="text" placeholder="Filter by kernel or operator name...">
+          <input id="tableSearch" class="search-input" type="text" placeholder="Filter by kernel or operator name..." aria-label="Filter kernels or CPU operators by name">
           <div id="statusFilters" class="toolbar-group"></div>
         </div>
-        <button id="exportCsvBtn" class="btn" type="button">Export CSV</button>
+        <div class="toolbar-group">
+          <button id="sortAbsToggle" class="btn" type="button" style="display:none" title="Sort numeric columns by absolute impact |Δ|">Sort by |&Delta;|</button>
+          <button id="exportCsvBtn" class="btn" type="button">Export CSV</button>
+        </div>
       </div>
       <div class="table-wrap">
         <table id="dataTable">
@@ -328,7 +332,7 @@ tbody tr:hover { background: var(--bg-hover); }
     <div class="section-header">
       <h2 class="section-title" id="flameTitle">Interactive Call-Tree Flamegraph</h2>
       <div class="toolbar-group">
-        <input id="flameSearch" class="search-input" style="min-width:190px" type="text" placeholder="Highlight frame...">
+        <input id="flameSearch" class="search-input" style="min-width:190px" type="text" placeholder="Highlight frame..." aria-label="Highlight call-tree frame by name">
         <button class="btn active" id="flameMetricGPU" type="button">GPU Time</button>
         <button class="btn" id="flameMetricCPU" type="button">CPU Time</button>
         <button class="btn" id="flameReset" type="button">Reset Root</button>
@@ -336,7 +340,7 @@ tbody tr:hover { background: var(--bg-hover); }
     </div>
     <div class="card">
       <div id="flameLegend" class="legend" style="margin-bottom:10px"></div>
-      <canvas id="flameCanvas" height="300" style="height:300px;cursor:pointer"></canvas>
+      <canvas id="flameCanvas" height="300" style="height:300px;cursor:pointer" aria-label="Interactive CPU and GPU call-tree flamegraph"></canvas>
     </div>
   </section>
 
@@ -359,6 +363,25 @@ tbody tr:hover { background: var(--bg-hover); }
   }
   function fmtMs(us) { return (us / 1000).toFixed(2) + ' ms'; }
   function fmtUs(us) { return us >= 1000 ? (us / 1000).toFixed(2) + ' ms' : us.toFixed(1) + ' us'; }
+  function fmtDeltaPct(v, na, candPos) {
+    if (na) return candPos ? 'new' : 'N/A';
+    return (v >= 0 ? '+' : '') + Number(v || 0).toFixed(1) + '%';
+  }
+  function maxOf(arr, fn, minVal) {
+    let m = minVal;
+    for (let i = 0; i < arr.length; i++) {
+      const v = fn(arr[i]);
+      if (v > m) m = v;
+    }
+    return m;
+  }
+  function csvSafeCell(val) {
+    let s = String(val == null ? '' : val);
+    if (s.length > 0 && '=+-\t\r@'.indexOf(s[0]) !== -1) {
+      s = "'" + s;
+    }
+    return '"' + s.replace(/"/g, '""') + '"';
+  }
   function fmtBytes(b) {
     if (!b) return '0 B';
     const g = 1073741824, m = 1048576, k = 1024;
@@ -436,7 +459,7 @@ tbody tr:hover { background: var(--bg-hover); }
       html += '<div class="kpi-card"><div class="kpi-label">' + esc(k.name) + '</div>' +
         '<div class="kpi-value-row"><div class="kpi-value">' + k.cand.toFixed(1) + '<span style="font-size:13px;font-weight:600"> ' + esc(k.unit) + '</span></div>' +
         '<span class="pill ' + cls + '">' + sign + k.delta.toFixed(1) + esc(k.unit) + '</span></div>' +
-        '<div class="kpi-sub">Base: ' + k.base.toFixed(2) + ' ' + esc(k.unit) + ' (' + (k.delta_pct >= 0 ? '+' : '') + k.delta_pct.toFixed(1) + '%)</div></div>';
+        '<div class="kpi-sub">Base: ' + k.base.toFixed(2) + ' ' + esc(k.unit) + ' (' + fmtDeltaPct(k.delta_pct, k.delta_pct_na, k.cand > 0) + ')</div></div>';
     }
     kpiGrid.innerHTML = html;
   } else {
@@ -624,18 +647,7 @@ tbody tr:hover { background: var(--bg-hover); }
     mm.ctx.lineWidth = 1.5;
     mm.ctx.strokeRect(vx1 + 0.5, 0.5, Math.max(2, vx2 - vx1) - 1, mm.h - 1);
 
-    // Main timeline
-    const tl = setupHiDPI(tlCanvas, 240);
-    const ctx = tl.ctx, w = tl.w, h = tl.h;
-    ctx.clearRect(0, 0, w, h);
-    tlHitBoxes = [];
-
-    const padL = 78, padR = 12, padT = 26, padB = 22;
-    const plotW = w - padL - padR;
-    const spanUs = Math.max(1e-6, tlViewEnd - tlViewStart);
-    const xOf = us => padL + ((us - tlViewStart) / spanUs) * plotW;
-
-    // Collect distinct (device, stream) lanes
+    // Collect distinct (device, stream) lanes before sizing canvas dynamically
     const laneKeys = [];
     const laneSet = new Set();
     for (const s of td.spans || []) {
@@ -643,6 +655,20 @@ tbody tr:hover { background: var(--bg-hover); }
       if (!laneSet.has(key)) { laneSet.add(key); laneKeys.push(key); }
     }
     if (!laneKeys.length) laneKeys.push('G0:S0');
+    const padL = 78, padR = 12, padT = 26, padB = 22;
+    const dynH = Math.min(720, Math.max(180, padT + padB + laneKeys.length * 28));
+    tlCanvas.style.height = dynH + 'px';
+
+    // Main timeline
+    const tl = setupHiDPI(tlCanvas, dynH);
+    const ctx = tl.ctx, w = tl.w, h = tl.h;
+    ctx.clearRect(0, 0, w, h);
+    tlHitBoxes = [];
+
+    const plotW = w - padL - padR;
+    const spanUs = Math.max(1e-6, tlViewEnd - tlViewStart);
+    const xOf = us => padL + ((us - tlViewStart) / spanUs) * plotW;
+
     const laneH = Math.min(34, Math.max(18, (h - padT - padB) / Math.max(1, laneKeys.length)));
 
     // Time gridlines
@@ -810,7 +836,10 @@ tbody tr:hover { background: var(--bg-hover); }
     }
     document.getElementById('stepsSummaryMeta').textContent = meta;
 
-    document.getElementById('stepsTableBody').innerHTML = st.steps.map(s =>
+    // Cap rendered step table rows so 600-step traces never flood the DOM.
+    const maxStepRows = 100;
+    const shownSteps = st.steps.slice(0, maxStepRows);
+    let stepRowsHtml = shownSteps.map(s =>
       '<tr><td class="name-cell">' + esc(s.name) + '</td>' +
       '<td class="num">' + (s.effective_us / 1000).toFixed(2) + '</td>' +
       '<td class="num">' + s.gpu_active_pct.toFixed(1) + '%</td>' +
@@ -819,17 +848,38 @@ tbody tr:hover { background: var(--bg-hover); }
       '<td class="num">' + (s.sync_stall_us / 1000).toFixed(2) + '</td>' +
       '<td class="num">' + s.kernel_count + '</td></tr>'
     ).join('');
+    if (st.steps.length > maxStepRows) {
+      stepRowsHtml += '<tr><td colspan="7" class="empty-note">Showing first ' + maxStepRows + ' of ' + st.steps.length + ' steps.</td></tr>';
+    }
+    document.getElementById('stepsTableBody').innerHTML = stepRowsHtml;
+
+    // Align baseline steps by step_number rather than array index.
+    const baseByNum = new Map();
+    if (baseSt && baseSt.steps) {
+      for (const bs of baseSt.steps) baseByNum.set(bs.step_number, bs);
+    }
 
     const c = document.getElementById('stepsCanvas');
     const { ctx, w, h } = setupHiDPI(c, 160);
     ctx.clearRect(0, 0, w, h);
     const padL = 62, padR = 16, padT = 16, padB = 26;
     const plotW = w - padL - padR, plotH = h - padT - padB;
-    const steps = st.steps;
-    let maxUs = Math.max(1, ...steps.map(s => s.effective_us));
+    const allSteps = st.steps;
+    let maxUs = maxOf(allSteps, s => s.effective_us, 1);
     if (baseSt && baseSt.steps) {
-      maxUs = Math.max(maxUs, ...baseSt.steps.map(s => s.effective_us));
+      maxUs = Math.max(maxUs, maxOf(baseSt.steps, s => s.effective_us, 1));
     }
+
+    // Downsample bars cleanly when > 80 steps so bars never overlap.
+    let chartSteps = allSteps;
+    if (allSteps.length > 80) {
+      chartSteps = [];
+      const stride = allSteps.length / 80;
+      for (let i = 0; i < 80; i++) {
+        chartSteps.push(allSteps[Math.min(allSteps.length - 1, Math.floor(i * stride))]);
+      }
+    }
+
     const isLight = document.documentElement.getAttribute('data-theme') === 'light';
     const textCol = isLight ? '#475569' : '#94a3b8';
     const gridCol = isLight ? '#e2e8f0' : '#1e293b';
@@ -842,34 +892,39 @@ tbody tr:hover { background: var(--bg-hover); }
       ctx.fillStyle = textCol; ctx.fillText((v / 1000).toFixed(1) + 'ms', 6, y + 4);
     }
 
-    const slotW = plotW / Math.max(1, steps.length);
-    const barW = Math.min(48, Math.max(10, slotW * 0.56));
-    steps.forEach((s, idx) => {
+    const slotW = plotW / Math.max(1, chartSteps.length);
+    const barW = Math.min(48, Math.max(2, slotW * 0.65));
+    const labelEvery = Math.max(1, Math.ceil(46 / Math.max(1, slotW)));
+
+    chartSteps.forEach((s, idx) => {
       const cx = padL + idx * slotW + slotW / 2;
       const x = cx - barW / 2;
       const totalH = (s.effective_us / maxUs) * plotH;
       const activeH = (s.gpu_active_us / maxUs) * plotH;
       const idleH = Math.max(0, totalH - activeH);
       const yTop = h - padB - totalH;
-      // Idle portion (rose/amber) on top, Active GPU (sky) on bottom
       ctx.fillStyle = '#38bdf8';
       ctx.fillRect(x, h - padB - activeH, barW, activeH);
       if (idleH > 0.5) {
         ctx.fillStyle = s.sync_stall_us > s.idle_us * 0.3 ? '#f43f5e' : '#fb923c';
         ctx.fillRect(x, yTop, barW, idleH);
       }
-      if (baseSt && baseSt.steps && baseSt.steps[idx]) {
-        const by = h - padB - (baseSt.steps[idx].effective_us / maxUs) * plotH;
+      const bs = baseByNum.get(s.step_number);
+      if (bs) {
+        const by = h - padB - (bs.effective_us / maxUs) * plotH;
         ctx.strokeStyle = '#10b981'; ctx.lineWidth = 2;
-        ctx.beginPath(); ctx.moveTo(x - 3, by); ctx.lineTo(x + barW + 3, by); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(x - 2, by); ctx.lineTo(x + barW + 2, by); ctx.stroke();
       }
-      ctx.fillStyle = textCol;
-      const shortLbl = s.name.replace('ProfilerStep', 'S');
-      ctx.fillText(shortLbl, Math.max(padL, cx - shortLbl.length * 3.2), h - 8);
+      if (idx % labelEvery === 0) {
+        ctx.fillStyle = textCol;
+        const shortLbl = s.name.replace('ProfilerStep', 'S');
+        ctx.fillText(shortLbl, Math.max(padL, cx - shortLbl.length * 3.2), h - 8);
+      }
     });
   }
 
-  // Memory Chart
+  // Memory Chart (normalized [minT, maxT], single-point dot, legend, hover tooltip)
+  let memHitState = null;
   function drawMemoryChart() {
     const mem = ANALYZE.memory;
     const baseMem = IS_DIFF ? DIFF.baseline.memory : null;
@@ -877,35 +932,74 @@ tbody tr:hover { background: var(--bg-hover); }
     document.getElementById('memorySection').style.display = 'block';
     document.getElementById('memoryPeakMeta').textContent =
       'Peak Allocated: ' + fmtBytes(mem.peak_allocated_bytes) + ' • Reserved: ' + fmtBytes(mem.peak_reserved_bytes) +
-      (mem.peak_op ? ' • Peak Op: ' + mem.peak_op : '');
+      (mem.peak_op ? ' • Peak Op: ' + mem.peak_op : '') +
+      (mem.used_running_sum ? ' (running sum)' : '');
+
+    let legHtml = '<span class="legend-item"><span class="swatch" style="background:#38bdf8"></span>Allocated</span>' +
+      '<span class="legend-item"><span class="swatch" style="background:#f59e0b"></span>Reserved</span>';
+    if (baseMem && baseMem.timeline && baseMem.timeline.length) {
+      legHtml += '<span class="legend-item"><span class="swatch" style="background:#10b981"></span>Baseline Allocated</span>';
+    }
+    document.getElementById('memoryLegend').innerHTML = legHtml;
 
     const c = document.getElementById('memoryCanvas');
-    const { ctx, w, h } = setupHiDPI(c, 170);
+    const { ctx, w, h } = setupHiDPI(c, 180);
     ctx.clearRect(0, 0, w, h);
-    const padL = 72, padR = 16, padT = 16, padB = 24;
+    const padL = 74, padR = 18, padT = 16, padB = 26;
     const pts = mem.timeline;
-    let maxT = 1, maxB = 1;
-    for (const p of pts) { maxT = Math.max(maxT, p.rel_ts_us); maxB = Math.max(maxB, p.reserved_bytes, p.allocated_bytes); }
-    if (baseMem && baseMem.timeline) {
-      for (const p of baseMem.timeline) { maxT = Math.max(maxT, p.rel_ts_us); maxB = Math.max(maxB, p.allocated_bytes); }
+
+    let minT = Infinity, maxT = -Infinity, maxB = 1;
+    for (const p of pts) {
+      if (p.rel_ts_us < minT) minT = p.rel_ts_us;
+      if (p.rel_ts_us > maxT) maxT = p.rel_ts_us;
+      if (p.reserved_bytes > maxB) maxB = p.reserved_bytes;
+      if (p.allocated_bytes > maxB) maxB = p.allocated_bytes;
     }
-    const xOf = t => padL + (t / maxT) * (w - padL - padR);
+    if (baseMem && baseMem.timeline) {
+      for (const p of baseMem.timeline) {
+        if (p.rel_ts_us < minT) minT = p.rel_ts_us;
+        if (p.rel_ts_us > maxT) maxT = p.rel_ts_us;
+        if (p.allocated_bytes > maxB) maxB = p.allocated_bytes;
+      }
+    }
+    if (!isFinite(minT)) { minT = 0; maxT = 1; }
+    const spanT = Math.max(1e-6, maxT - minT);
+    const plotW = w - padL - padR;
+    const xOf = t => pts.length === 1 && (!baseMem || !(baseMem.timeline && baseMem.timeline.length > 1))
+      ? padL + plotW / 2
+      : padL + ((t - minT) / spanT) * plotW;
     const yOf = b => h - padB - (b / maxB) * (h - padT - padB);
 
     const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+    const textCol = isLight ? '#475569' : '#94a3b8';
+    const gridCol = isLight ? '#e2e8f0' : '#1e293b';
     ctx.font = '11px ui-monospace, monospace';
-    ctx.fillStyle = isLight ? '#475569' : '#94a3b8';
-    ctx.strokeStyle = isLight ? '#e2e8f0' : '#1e293b';
     for (let i = 0; i <= 3; i++) {
       const bv = (maxB * i) / 3;
       const y = yOf(bv);
+      ctx.strokeStyle = gridCol;
       ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+      ctx.fillStyle = textCol;
       ctx.fillText(fmtBytes(bv), 6, y + 4);
+    }
+    // X-axis time ticks
+    for (let i = 0; i <= 4; i++) {
+      const tv = minT + (spanT * i) / 4;
+      const gx = padL + (plotW * i) / 4;
+      ctx.fillStyle = textCol;
+      const lbl = (tv >= 0 ? '+' : '') + fmtMs(tv);
+      ctx.fillText(lbl, Math.min(w - padR - 48, Math.max(padL, gx - 18)), h - 6);
     }
 
     function drawLine(arr, key, color, dash) {
-      ctx.save(); ctx.strokeStyle = color; ctx.lineWidth = 2;
+      ctx.save(); ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 2;
       if (dash) ctx.setLineDash(dash);
+      if (arr.length === 1) {
+        const x = xOf(arr[0].rel_ts_us), y = yOf(arr[0][key]);
+        ctx.beginPath(); ctx.arc(x, y, 4.5, 0, Math.PI * 2); ctx.fill();
+        ctx.restore();
+        return;
+      }
       ctx.beginPath();
       arr.forEach((p, idx) => {
         const x = xOf(p.rel_ts_us), y = yOf(p[key]);
@@ -918,14 +1012,45 @@ tbody tr:hover { background: var(--bg-hover); }
     if (baseMem && baseMem.timeline && baseMem.timeline.length) {
       drawLine(baseMem.timeline, 'allocated_bytes', '#10b981', [3, 3]);
     }
+    memHitState = { pts, xOf, padL, padR, w };
   }
 
-  // Searchable, Sortable Table
+  const memCanvas = document.getElementById('memoryCanvas');
+  memCanvas.addEventListener('mousemove', e => {
+    if (!memHitState || !memHitState.pts.length) { hideTip(); return; }
+    const rect = memCanvas.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    if (mx < memHitState.padL || mx > memHitState.w - memHitState.padR) { hideTip(); return; }
+    let best = memHitState.pts[0], bestDist = Infinity;
+    for (const p of memHitState.pts) {
+      const d = Math.abs(memHitState.xOf(p.rel_ts_us) - mx);
+      if (d < bestDist) { bestDist = d; best = p; }
+    }
+    const frag = best.allocated_bytes > 0 ? (best.reserved_bytes / best.allocated_bytes).toFixed(2) + 'x' : 'N/A';
+    showTip(e.clientX, e.clientY,
+      '<div class="tt-title">Memory @ ' + (best.rel_ts_us >= 0 ? '+' : '') + fmtMs(best.rel_ts_us) + '</div>' +
+      '<div class="tt-row">Allocated: ' + fmtBytes(best.allocated_bytes) + '</div>' +
+      '<div class="tt-row">Reserved: ' + fmtBytes(best.reserved_bytes) + ' (' + frag + ')</div>');
+  });
+  memCanvas.addEventListener('mouseleave', hideTip);
+
+  // Searchable, Sortable Table (signed numeric sort + optional |Δ| toggle + keyboard accessible)
   let activeTab = 'kernels';
   let statusFilter = 'ALL';
   let sortCol = IS_DIFF ? 'delta_total_us' : 'total_us';
   let sortAsc = false;
+  let sortByAbs = false;
   let searchQuery = '';
+
+  const sortAbsBtn = document.getElementById('sortAbsToggle');
+  if (IS_DIFF) {
+    sortAbsBtn.style.display = 'inline-flex';
+    sortAbsBtn.addEventListener('click', () => {
+      sortByAbs = !sortByAbs;
+      sortAbsBtn.classList.toggle('active', sortByAbs);
+      renderTable();
+    });
+  }
 
   const tabsEl = document.getElementById('tableTabs');
   const tabDefs = IS_DIFF
@@ -969,7 +1094,7 @@ tbody tr:hover { background: var(--bg-hover); }
           { key: 'base_total_us', label: 'Base (ms)', num: true, fmt: v => (v/1000).toFixed(2) },
           { key: 'cand_total_us', label: 'Cand (ms)', num: true, fmt: v => (v/1000).toFixed(2) },
           { key: 'delta_total_us', label: 'Delta (ms)', num: true, bar: true },
-          { key: 'delta_total_pct', label: 'Delta %', num: true, fmt: v => (v>=0?'+':'') + v.toFixed(1) + '%' },
+          { key: 'delta_total_pct', label: 'Delta %', num: true, fmt: (v, r) => fmtDeltaPct(v, r.delta_pct_na, r.cand_total_us > 0) },
           { key: 'cand_calls', label: 'Calls', num: true, fmt: (v, r) => r.base_calls + '->' + r.cand_calls },
           { key: 'cand_p50_us', label: 'P50 (us)', num: true, fmt: v => v.toFixed(1) },
           { key: 'cand_p95_us', label: 'P95 (us)', num: true, fmt: v => v.toFixed(1) },
@@ -993,20 +1118,35 @@ tbody tr:hover { background: var(--bg-hover); }
       };
     }
     if (activeTab === 'kernels') {
-      return {
-        rows: ANALYZE.kernels || [],
-        cols: [
-          { key: 'name', label: 'Kernel' },
-          { key: 'class', label: 'Class' },
-          { key: 'calls', label: 'Calls', num: true },
-          { key: 'total_us', label: 'Total (ms)', num: true, fmt: v => (v/1000).toFixed(2) },
-          { key: 'share_of_active_pct', label: 'Share', num: true, fmt: v => v.toFixed(1) + '%' },
-          { key: 'mean_us', label: 'Mean (us)', num: true, fmt: v => v.toFixed(1) },
-          { key: 'p50_us', label: 'P50 (us)', num: true, fmt: v => v.toFixed(1) },
-          { key: 'p95_us', label: 'P95 (us)', num: true, fmt: v => v.toFixed(1) },
-          { key: 'p99_us', label: 'P99 (us)', num: true, fmt: v => v.toFixed(1) }
-        ]
-      };
+      const kRows = ANALYZE.kernels || [];
+      const hasHW = kRows.some(k => (k.theoretical_occupancy_pct || 0) > 0 || (k.achieved_bandwidth_gbs || 0) > 0);
+      const cols = [
+        { key: 'name', label: 'Kernel' },
+        { key: 'class', label: 'Class' },
+        { key: 'calls', label: 'Calls', num: true },
+        { key: 'total_us', label: 'Total (ms)', num: true, fmt: v => (v/1000).toFixed(2) },
+        { key: 'share_of_active_pct', label: 'Share', num: true, fmt: v => v.toFixed(1) + '%' },
+        { key: 'mean_us', label: 'Mean (us)', num: true, fmt: v => v.toFixed(1) },
+        { key: 'p50_us', label: 'P50 (us)', num: true, fmt: v => v.toFixed(1) },
+        { key: 'p95_us', label: 'P95 (us)', num: true, fmt: v => v.toFixed(1) },
+        { key: 'p99_us', label: 'P99 (us)', num: true, fmt: v => v.toFixed(1) }
+      ];
+      if (hasHW) {
+        cols.push({
+          key: 'theoretical_occupancy_pct',
+          label: 'Occ / BW',
+          num: true,
+          fmt: (v, r) => {
+            if (r.achieved_bandwidth_gbs > 0) return r.achieved_bandwidth_gbs.toFixed(1) + ' GB/s';
+            if (r.theoretical_occupancy_pct > 0) {
+              const w = r.wave_efficiency_pct > 0 ? ' / w' + r.wave_efficiency_pct.toFixed(0) + '%' : '';
+              return r.theoretical_occupancy_pct.toFixed(0) + '%' + w;
+            }
+            return '-';
+          }
+        });
+      }
+      return { rows: kRows, cols };
     }
     if (activeTab === 'cpu_ops') {
       return {
@@ -1053,22 +1193,33 @@ tbody tr:hover { background: var(--bg-hover); }
     rows.sort((a, b) => {
       const av = a[sortCol], bv = b[sortCol];
       if (typeof av === 'number' && typeof bv === 'number') {
-        return sortAsc ? av - bv : Math.abs(bv) - Math.abs(av);
+        if (sortByAbs && IS_DIFF) {
+          return sortAsc ? Math.abs(av) - Math.abs(bv) : Math.abs(bv) - Math.abs(av);
+        }
+        return sortAsc ? av - bv : bv - av;
       }
       return sortAsc ? String(av||'').localeCompare(String(bv||'')) : String(bv||'').localeCompare(String(av||''));
     });
     lastFilteredRows = rows;
 
-    const maxDelta = Math.max(1, ...rows.map(r => Math.abs(r.delta_total_us || r.delta_gpu_us || 0)));
+    const maxDelta = maxOf(rows, r => Math.abs(r.delta_total_us || r.delta_gpu_us || 0), 1);
 
-    document.getElementById('tableHead').innerHTML = '<tr>' + spec.cols.map(c =>
-      '<th class="' + (c.num ? 'num' : '') + '" data-col="' + c.key + '">' + esc(c.label) + (sortCol === c.key ? (sortAsc ? ' ▲' : ' ▼') : '') + '</th>'
-    ).join('') + '</tr>';
-    document.querySelectorAll('#tableHead th').forEach(th => th.addEventListener('click', () => {
-      const col = th.dataset.col;
-      if (sortCol === col) sortAsc = !sortAsc; else { sortCol = col; sortAsc = false; }
-      renderTable();
-    }));
+    document.getElementById('tableHead').innerHTML = '<tr>' + spec.cols.map(c => {
+      const ariaSort = sortCol === c.key ? (sortAsc ? 'ascending' : 'descending') : 'none';
+      return '<th class="' + (c.num ? 'num' : '') + '" data-col="' + c.key + '" tabindex="0" role="button" aria-sort="' + ariaSort + '">' +
+        esc(c.label) + (sortCol === c.key ? (sortAsc ? ' ▲' : ' ▼') : '') + '</th>';
+    }).join('') + '</tr>';
+    document.querySelectorAll('#tableHead th').forEach(th => {
+      const toggleSort = () => {
+        const col = th.dataset.col;
+        if (sortCol === col) sortAsc = !sortAsc; else { sortCol = col; sortAsc = false; }
+        renderTable();
+      };
+      th.addEventListener('click', toggleSort);
+      th.addEventListener('keydown', e => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggleSort(); }
+      });
+    });
 
     const shown = rows.slice(0, 120);
     if (!shown.length) {
@@ -1095,24 +1246,39 @@ tbody tr:hover { background: var(--bg-hover); }
     }).join('') + '</tr>').join('');
   }
 
-  document.getElementById('tableSearch').addEventListener('input', e => { searchQuery = e.target.value; renderTable(); });
+  let searchTimer = null;
+  document.getElementById('tableSearch').addEventListener('input', e => {
+    const val = e.target.value;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { searchQuery = val; renderTable(); }, 120);
+  });
   document.getElementById('exportCsvBtn').addEventListener('click', () => {
     const spec = getTableSpec();
-    const lines = [spec.cols.map(c => '"' + c.label + '"').join(',')];
+    const lines = [spec.cols.map(c => csvSafeCell(c.label)).join(',')];
     for (const r of lastFilteredRows) {
-      lines.push(spec.cols.map(c => '"' + String(r[c.key] == null ? '' : r[c.key]).replace(/"/g, '""') + '"').join(','));
+      lines.push(spec.cols.map(c => csvSafeCell(r[c.key])).join(','));
     }
-    const blob = new Blob([lines.join('\n')], { type: 'text/csv' });
+    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = 'kinetodiff-' + activeTab + '.csv';
     a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
 
   // Interactive Flamegraph / Differential Call-Tree
   const rootTree = IS_DIFF ? DIFF.diff_call_tree : ANALYZE.call_tree;
   let flameRoot = rootTree;
-  let flameMetric = 'gpu';
+  // Auto-switch default flamegraph metric to CPU Time on CPU-only traces!
+  const hasGPUFlame = rootTree && (IS_DIFF
+    ? ((rootTree.base_gpu_us || 0) > 0 || (rootTree.cand_gpu_us || 0) > 0)
+    : ((rootTree.gpu_us || 0) > 0));
+  let flameMetric = hasGPUFlame ? 'gpu' : 'cpu';
+  if (!hasGPUFlame) {
+    document.getElementById('flameMetricGPU').classList.remove('active');
+    document.getElementById('flameMetricCPU').classList.add('active');
+  }
   let flameQuery = '';
   let flameRects = [];
   const flameCanvas = document.getElementById('flameCanvas');

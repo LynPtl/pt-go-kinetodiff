@@ -92,3 +92,114 @@ func TestAllReportFormats(t *testing.T) {
 		t.Fatalf("WriteDiffHTML failed: %v", err)
 	}
 }
+
+func TestHTMLPlaceholderInjectionAndMarkdownSecurityAndUTF8Trunc(t *testing.T) {
+	// P0-3 Repro #2: TraceName containing literal "__DATA_JSON__" must NOT corrupt HTML payload!
+	rep := &analyze.Report{
+		TraceName:   "bad__DATA_JSON__name.json",
+		GPUWindowUs: 1000,
+		WallTimeUs:  1000,
+		Kernels: []analyze.KernelStat{
+			{Name: "evil`kernel`<img src=x onerror=alert(1)>\r\n|pipe", Class: "compute", Calls: 1, TotalUs: 500},
+		},
+		Findings: []analyze.Finding{
+			{
+				ID:             "test",
+				Severity:       analyze.SeverityWarn,
+				Title:          "Bad <script>title</script>",
+				Metric:         "100`ms`",
+				Summary:        "Summary with </details> & `code`",
+				Evidence:       []string{"<img src=x>"},
+				Recommendation: "Fix it",
+			},
+		},
+	}
+
+	var htmlBuf bytes.Buffer
+	if err := WriteAnalyzeHTML(&htmlBuf, rep); err != nil {
+		t.Fatalf("WriteAnalyzeHTML failed: %v", err)
+	}
+	htmlStr := htmlBuf.String()
+	// Verify script block does NOT still contain literal unreplaced __DATA_JSON__.
+	if strings.Contains(htmlStr, `<script id="kinetodiff-data" type="application/json">__DATA_JSON__</script>`) {
+		t.Fatalf("P0-3: HTML script data placeholder left unreplaced when TraceName contains __DATA_JSON__")
+	}
+	// Extract embedded JSON from <script id="kinetodiff-data"> and verify valid JSON!
+	marker := `<script id="kinetodiff-data" type="application/json">`
+	sIdx := strings.Index(htmlStr, marker)
+	if sIdx < 0 {
+		t.Fatal("missing kinetodiff-data script tag")
+	}
+	rest := htmlStr[sIdx+len(marker):]
+	eIdx := strings.Index(rest, `</script>`)
+	if eIdx < 0 {
+		t.Fatal("missing closing script tag")
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(strings.ReplaceAll(rest[:eIdx], `\/`, `/`)), &payload); err != nil {
+		t.Fatalf("embedded HTML JSON failed to parse: %v", err)
+	}
+
+	// P0-12: Markdown escaping must neutralize raw HTML, backticks, CR/LF, and pipes.
+	var mdBuf bytes.Buffer
+	if err := WriteAnalyzeMarkdown(&mdBuf, rep, 10); err != nil {
+		t.Fatalf("WriteAnalyzeMarkdown failed: %v", err)
+	}
+	mdStr := mdBuf.String()
+	if strings.Contains(mdStr, "<script>") || strings.Contains(mdStr, "</details>") || strings.Contains(mdStr, "\r") {
+		t.Fatalf("P0-12: Markdown output contains unescaped HTML or CR:\n%s", mdStr)
+	}
+	if !strings.Contains(mdStr, "``evil`kernel`") {
+		t.Fatalf("P0-12: expected dynamic double-backtick fence for kernel containing backtick:\n%s", mdStr)
+	}
+
+	// P1-12: UTF-8 rune-safe truncation must not split multi-byte runes.
+	if got := trunc("αβγδεζηθ", 6); got != "αβγ..." {
+		t.Fatalf("trunc UTF-8 = %q, want αβγ...", got)
+	}
+}
+
+func TestDiffHTMLDeduplicatesAndCapsPayload(t *testing.T) {
+	// P1-8: Diff HTML strips redundant baseline/candidate kernel lists and honors maxRows cap.
+	base := &analyze.Report{TraceName: "base"}
+	cand := &analyze.Report{TraceName: "cand"}
+	for i := 0; i < 30; i++ {
+		k := analyze.KernelStat{Name: "k_" + string(rune('a'+i%26)) + "_" + string(rune('0'+i/10)), Class: "compute", Calls: 1, TotalUs: float64(1000 + i)}
+		base.Kernels = append(base.Kernels, k)
+		cand.Kernels = append(cand.Kernels, k)
+	}
+	dr := diff.Compare(base, cand, diff.DefaultOptions())
+	var buf bytes.Buffer
+	if err := WriteDiffHTMLWithLimit(&buf, dr, 10); err != nil {
+		t.Fatalf("WriteDiffHTMLWithLimit: %v", err)
+	}
+	htmlStr := buf.String()
+	marker := `<script id="kinetodiff-data" type="application/json">`
+	sIdx := strings.Index(htmlStr, marker)
+	rest := htmlStr[sIdx+len(marker):]
+	eIdx := strings.Index(rest, `</script>`)
+	var payload struct {
+		Diff struct {
+			Kernels  []any `json:"kernels"`
+			Baseline struct {
+				Kernels []any `json:"kernels"`
+			} `json:"baseline"`
+			Candidate struct {
+				Kernels []any `json:"kernels"`
+			} `json:"candidate"`
+		} `json:"diff"`
+	}
+	if err := json.Unmarshal([]byte(strings.ReplaceAll(rest[:eIdx], `\/`, `/`)), &payload); err != nil {
+		t.Fatalf("unmarshal trimmed diff HTML payload: %v", err)
+	}
+	if len(payload.Diff.Kernels) != 10 {
+		t.Fatalf("expected 10 capped kernels in Diff HTML, got %d", len(payload.Diff.Kernels))
+	}
+	if len(payload.Diff.Baseline.Kernels) != 0 || len(payload.Diff.Candidate.Kernels) != 0 {
+		t.Fatalf("expected redundant baseline/candidate kernels stripped from Diff HTML")
+	}
+	// Ensure caller's dr was NOT mutated.
+	if len(dr.Kernels) != 30 || len(dr.Baseline.Kernels) != 30 {
+		t.Fatalf("WriteDiffHTMLWithLimit mutated caller DiffReport")
+	}
+}

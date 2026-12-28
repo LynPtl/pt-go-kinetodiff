@@ -23,6 +23,9 @@ func WriteAnalyzeText(w io.Writer, rep *analyze.Report, topN int) error {
 		rep.WallTimeUs/1000.0, rep.TraceStats.CompleteEvents, rep.TraceStats.MemoryEvents)
 	fmt.Fprintf(&b, "  GPU Execution Window: %10.2f ms   |  GPUs Detected : %d\n",
 		rep.GPUWindowUs/1000.0, len(rep.Devices))
+	if rep.ClippedToSteps {
+		fmt.Fprintf(&b, "  Window Alignment    : Clipped to ProfilerSteps (warmup skipped: %d)\n", rep.SkippedWarmupSteps)
+	}
 	fmt.Fprintf(&b, "  CUPTI Correlation   : %d/%d GPU events linked (%d attributed to CPU ops)\n",
 		rep.CorrelateStats.CorrelatedGPUEvents, rep.CorrelateStats.TotalGPUEvents, rep.CorrelateStats.AttributedGPUEvents)
 	if rep.CorrelateStats.CorrelatedGPUEvents > 0 {
@@ -90,14 +93,32 @@ func WriteAnalyzeText(w io.Writer, rep *analyze.Report, topN int) error {
 
 	// Top Kernels
 	if len(rep.Kernels) > 0 {
+		hasHW := false
+		for i := 0; i < len(rep.Kernels) && i < topN; i++ {
+			if rep.Kernels[i].TheoreticalOccupancyPct > 0 || rep.Kernels[i].AchievedBandwidthGBs > 0 {
+				hasHW = true
+				break
+			}
+		}
 		fmt.Fprintf(&b, "\n--- TOP GPU KERNELS ------------------------------------------------------------\n")
-		fmt.Fprintf(&b, "  %-42s %-7s %6s %9s %6s %8s %8s %8s\n",
-			"Kernel", "Class", "Calls", "Total(ms)", "Share", "Mean(us)", "P95(us)", "P99(us)")
+		if hasHW {
+			fmt.Fprintf(&b, "  %-38s %-7s %6s %9s %6s %8s %8s %11s\n",
+				"Kernel", "Class", "Calls", "Total(ms)", "Share", "Mean(us)", "P95(us)", "Occ/BW")
+		} else {
+			fmt.Fprintf(&b, "  %-42s %-7s %6s %9s %6s %8s %8s %8s\n",
+				"Kernel", "Class", "Calls", "Total(ms)", "Share", "Mean(us)", "P95(us)", "P99(us)")
+		}
 		for i := 0; i < len(rep.Kernels) && i < topN; i++ {
 			k := rep.Kernels[i]
-			fmt.Fprintf(&b, "  %-42s %-7s %6d %9.2f %5.1f%% %8.1f %8.1f %8.1f\n",
-				trunc(k.Name, 42), trunc(k.Class, 7), k.Calls, k.TotalUs/1000.0,
-				k.ShareOfActivePct, k.MeanUs, k.P95Us, k.P99Us)
+			if hasHW {
+				fmt.Fprintf(&b, "  %-38s %-7s %6d %9.2f %5.1f%% %8.1f %8.1f %11s\n",
+					trunc(k.Name, 38), trunc(k.Class, 7), k.Calls, k.TotalUs/1000.0,
+					k.ShareOfActivePct, k.MeanUs, k.P95Us, formatKernelHW(k))
+			} else {
+				fmt.Fprintf(&b, "  %-42s %-7s %6d %9.2f %5.1f%% %8.1f %8.1f %8.1f\n",
+					trunc(k.Name, 42), trunc(k.Class, 7), k.Calls, k.TotalUs/1000.0,
+					k.ShareOfActivePct, k.MeanUs, k.P95Us, k.P99Us)
+			}
 		}
 	}
 
@@ -146,7 +167,7 @@ func WriteDiffText(w io.Writer, dr *diff.DiffReport, topN int) error {
 			if !r.Passed {
 				tag = "FAIL"
 			}
-			fmt.Fprintf(&b, "  [%s] %-26s actual=%-10s limit=%-12s %s\n",
+			fmt.Fprintf(&b, "  [%s] %-26s actual=%-14s limit=%-12s %s\n",
 				tag, r.Rule, r.Actual, r.Threshold, r.Message)
 		}
 	}
@@ -156,8 +177,9 @@ func WriteDiffText(w io.Writer, dr *diff.DiffReport, topN int) error {
 	fmt.Fprintf(&b, "  %-24s %11s %11s %12s %10s %10s\n",
 		"Metric", "Baseline", "Candidate", "Delta", "Delta%", "Status")
 	for _, k := range dr.Executive.KPIs {
-		fmt.Fprintf(&b, "  %-24s %9.2f%-2s %9.2f%-2s %+10.2f%-2s %+9.1f%% %10s\n",
-			k.Name, k.Base, k.Unit, k.Cand, k.Unit, k.Delta, k.Unit, k.DeltaPct, strings.ToUpper(k.Status))
+		pctStr := fmtDeltaPct(k.DeltaPct, k.DeltaPctNA, k.Cand > 0)
+		fmt.Fprintf(&b, "  %-24s %9.2f%-2s %9.2f%-2s %+10.2f%-2s %10s %10s\n",
+			k.Name, k.Base, k.Unit, k.Cand, k.Unit, k.Delta, k.Unit, pctStr, strings.ToUpper(k.Status))
 	}
 
 	// Category Diff
@@ -187,9 +209,10 @@ func WriteDiffText(w io.Writer, dr *diff.DiffReport, topN int) error {
 			"Kernel", "Status", "Base(ms)", "Cand(ms)", "Delta(ms)", "Delta%", "Calls")
 		for i := 0; i < len(dr.Kernels) && i < topN; i++ {
 			k := dr.Kernels[i]
-			fmt.Fprintf(&b, "  %-38s %-9s %9.2f %9.2f %+10.2f %+7.1f%% %4d->%-4d\n",
+			pctStr := fmtDeltaPct(k.DeltaTotalPct, k.DeltaPctNA, k.CandTotalUs > 0)
+			fmt.Fprintf(&b, "  %-38s %-9s %9.2f %9.2f %+10.2f %8s %4d->%-4d\n",
 				trunc(k.Name, 38), string(k.Status), k.BaseTotalUs/1000.0, k.CandTotalUs/1000.0,
-				k.DeltaTotalUs/1000.0, k.DeltaTotalPct, k.BaseCalls, k.CandCalls)
+				k.DeltaTotalUs/1000.0, pctStr, k.BaseCalls, k.CandCalls)
 		}
 	}
 
@@ -223,13 +246,14 @@ func writeBarRow(b *strings.Builder, label string, ms, pctVal float64) {
 }
 
 func trunc(s string, maxLen int) string {
-	if len(s) <= maxLen {
+	runes := []rune(s)
+	if len(runes) <= maxLen {
 		return s
 	}
 	if maxLen <= 3 {
-		return s[:maxLen]
+		return string(runes[:maxLen])
 	}
-	return s[:maxLen-3] + "..."
+	return string(runes[:maxLen-3]) + "..."
 }
 
 func orNone(s string) string {
