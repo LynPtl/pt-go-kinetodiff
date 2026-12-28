@@ -606,7 +606,20 @@ func (s *scanner) readIDValue(strIDs map[string]int64, nextSynth *int64) (int64,
 	if err != nil {
 		return 0, err
 	}
-	return parseFastInt(buf)
+	if v, perr := parseFastInt(buf); perr == nil {
+		return v, nil
+	}
+	// Support unsigned 64-bit numeric pthread/Windows thread IDs > math.MaxInt64.
+	if u, uerr := strconv.ParseUint(string(buf), 10, 64); uerr == nil {
+		return int64(u), nil
+	}
+	if id, ok := strIDs[string(buf)]; ok {
+		return id, nil
+	}
+	*nextSynth--
+	id := *nextSynth
+	strIDs[string(buf)] = id
+	return id, nil
 }
 
 func (s *scanner) readInt32Triple() ([3]int32, bool, error) {
@@ -1018,10 +1031,14 @@ func parseFastInt(b []byte) (int64, error) {
 	}
 	// Try exact 64-bit signed integer parsing FIRST so values near math.MaxInt64 / math.MinInt64
 	// never lose precision or collide via float64 rounding.
+	// When no float characters (., e, E, +) are present, reject out-of-range integers immediately
+	// instead of falling through to float64 (which would silently clamp MinInt64-1 to MinInt64).
 	if !hasFloatChar {
-		if v, err := strconv.ParseInt(string(b), 10, 64); err == nil {
-			return v, nil
+		v, err := strconv.ParseInt(string(b), 10, 64)
+		if err != nil {
+			return 0, errSyntax
 		}
+		return v, nil
 	}
 	f, err := strconv.ParseFloat(string(b), 64)
 	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {

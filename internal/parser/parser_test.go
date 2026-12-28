@@ -414,6 +414,41 @@ func TestMetadataArgsBeforePhaseAndBEHardening(t *testing.T) {
 	}
 }
 
+func TestDistributedInfoNullAndOmittedRankAndUint64TIDAndMinInt64Overflow(t *testing.T) {
+	// P1-2: "distributedInfo": null must NOT set HasInfo=true / Rank=0.
+	trNull, err := ParseReader(strings.NewReader(`{"distributedInfo":null,"traceEvents":[]}`))
+	if err != nil {
+		t.Fatalf("null distributedInfo failed: %v", err)
+	}
+	if trNull.DistributedInfo.HasInfo || trNull.DistributedInfo.HasRank {
+		t.Fatalf("expected HasInfo=false, HasRank=false for null distributedInfo, got %+v", trNull.DistributedInfo)
+	}
+
+	// P1-2: omitted rank inside distributedInfo must set HasRank=false, Rank=-1 (not 0!).
+	trNoRank, err := ParseReader(strings.NewReader(`{"distributedInfo":{"backend":"nccl","world_size":8},"traceEvents":[]}`))
+	if err != nil {
+		t.Fatalf("omitted rank distributedInfo failed: %v", err)
+	}
+	if !trNoRank.DistributedInfo.HasInfo || trNoRank.DistributedInfo.HasRank || trNoRank.DistributedInfo.Rank != -1 {
+		t.Fatalf("expected HasInfo=true, HasRank=false, Rank=-1, got %+v", trNoRank.DistributedInfo)
+	}
+
+	// P2-2: parseFastInt("-9223372036854775809") (MinInt64 - 1) must reject as syntax error (not silently clamp to MinInt64).
+	if _, err := parseFastInt([]byte("-9223372036854775809")); err == nil {
+		t.Fatalf("expected parseFastInt to reject MinInt64-1 overflow")
+	}
+
+	// P2-2: uint64 numeric pid/tid > MaxInt64 (e.g. 18446744073709551615) must parse cleanly.
+	rawU64 := `{"traceEvents":[{"ph":"X","cat":"cpu_op","name":"op","pid":18446744073709551615,"tid":18446744073709551614,"ts":10,"dur":5}]}`
+	trU64, err := ParseReader(strings.NewReader(rawU64))
+	if err != nil {
+		t.Fatalf("uint64 pid/tid failed: %v", err)
+	}
+	if len(trU64.Events) != 1 {
+		t.Fatalf("expected 1 event for uint64 pid/tid, got %d", len(trU64.Events))
+	}
+}
+
 func FuzzParseTrace(f *testing.F) {
 	f.Add([]byte(sampleKinetoJSON))
 	f.Add([]byte(`[{"ph":"X","name":"a","ts":1e5,"dur":2.5,"pid":1,"tid":2}]`))

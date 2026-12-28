@@ -51,6 +51,7 @@ jobs:
         run: |
           go test -run=^$ -fuzz=FuzzParseTrace -fuzztime=5s ./internal/parser
           go test -run=^$ -fuzz=FuzzSweepLine -fuzztime=5s ./internal/analyze
+          go test -run=^$ -fuzz=FuzzCluster -fuzztime=5s ./internal/cluster
 
       - name: Build static binary
         shell: bash

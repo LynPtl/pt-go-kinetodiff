@@ -156,6 +156,27 @@ func TestAddedSlowKernelAndTinyBaseFloorAndTrueSyncCulprit(t *testing.T) {
 		t.Fatalf("expected 1.75%% delta to FAIL strict 1.5%% threshold even when Status==unchanged, got %+v", resStrict)
 	}
 
+	// P0-4 Repro: Kernel in (0, minBaseUs) dead-zone (0.05ms -> 50ms, +49.95ms) MUST fail BOTH rules!
+	drExplode := &diff.DiffReport{
+		Kernels: []diff.KernelDiff{
+			{Name: "exploding_kernel", Status: diff.StatusRegressed, BaseTotalUs: 50, CandTotalUs: 50000, DeltaTotalUs: 49950, DeltaTotalPct: 99900},
+		},
+	}
+	resExplode := Evaluate(drExplode, Policy{
+		MaxKernelRegressionPct: Float64Ptr(10.0),
+		MaxAddedKernelMs:       Float64Ptr(2.0),
+	})
+	if resExplode == nil || resExplode.Passed {
+		t.Fatalf("P0-4: exploding 0.05ms->50ms kernel bypassed gate: %+v", resExplode)
+	}
+	// Also fail when ONLY max_kernel_regression_pct is configured.
+	resExplodePct := Evaluate(drExplode, Policy{
+		MaxKernelRegressionPct: Float64Ptr(10.0),
+	})
+	if resExplodePct == nil || resExplodePct.Passed {
+		t.Fatalf("P0-4: exploding 0.05ms->50ms kernel bypassed max_kernel_regression_pct: %+v", resExplodePct)
+	}
+
 	// P1-10: Sync stall culprit must pick true max DeltaSyncUs, not first op with DeltaSyncUs > 0.
 	drSync := &diff.DiffReport{
 		Executive: diff.ExecutiveDiff{SyncStallDeltaUs: 15000},

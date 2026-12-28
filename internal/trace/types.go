@@ -275,6 +275,7 @@ type DeviceProperty struct {
 type DistributedInfo struct {
 	Backend   string `json:"backend,omitempty"`
 	Rank      int    `json:"rank"`
+	HasRank   bool   `json:"has_rank,omitempty"`
 	WorldSize int    `json:"world_size"`
 	HasInfo   bool   `json:"has_info,omitempty"`
 }

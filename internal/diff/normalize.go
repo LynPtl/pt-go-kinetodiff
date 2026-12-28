@@ -8,12 +8,16 @@ import (
 )
 
 var (
-	reHexPtr            = regexp.MustCompile(`0x[0-9a-fA-F]{4,}`)
-	reTritonSuffix      = regexp.MustCompile(`^(triton_(?:poi|red|per|tem|xwf|unk)_fused_[A-Za-z0-9_]+?)(?:_[0-9]+)+(?:_[0-9a-fA-F]{6,})?$`)
-	reTrailingHexHash   = regexp.MustCompile(`_[0-9a-f]{8,}$`)
+	// Anchor hex pointers to non-alphanumeric boundaries on both sides so tile dimensions
+	// like 1280x1024, 1280x4096, 640x1024, 2560x1024 NEVER match 0x1024 / 0x4096, while
+	// underscore-delimited addresses like kernel_ptr_0x7f8a12340000_deadbeef99 still normalize.
+	reHexPtr            = regexp.MustCompile(`(^|[^0-9A-Za-z])0x[0-9a-fA-F]{4,}($|[^0-9A-Za-z])`)
+	reTritonFusedSuffix = regexp.MustCompile(`^(triton_(?:poi|red|per|tem|xwf|unk)_fused_[A-Za-z0-9_]+?)(?:_[0-9]+)+(?:__[0-9a-zA-Z]+)?(?:_[0-9a-fA-F]{6,})?$`)
+	reTritonGenericNum  = regexp.MustCompile(`^(triton_[A-Za-z0-9_]+?)(?:_[0-9]+)+(?:__[0-9a-zA-Z]+)?$`)
+	reTrailingHexHash   = regexp.MustCompile(`_[0-9a-fA-F]{8,}$`)
 	reAnonLambdaNum     = regexp.MustCompile(`lambda\(\)#\d+`)
 	reUnnamedTypeNum    = regexp.MustCompile(`unnamed_type_\d+`)
-	reInductorKernelNum = regexp.MustCompile(`^(inductor_[A-Za-z0-9_]+?)(?:_[0-9]+)+$`)
+	reInductorKernelNum = regexp.MustCompile(`^(inductor_[A-Za-z0-9_]+?)(?:_[0-9]+)+(?:__[0-9a-zA-Z]+)?$`)
 )
 
 // NormalizeKernelName strips unstable JIT/Inductor/Triton hash suffixes, pointer hex
@@ -23,12 +27,18 @@ func NormalizeKernelName(name string) string {
 	if name == "" {
 		return ""
 	}
-	s := reHexPtr.ReplaceAllString(name, "0xADDR")
+	s := name
+	if strings.Contains(s, "0x") {
+		s = reHexPtr.ReplaceAllString(s, "${1}0xADDR${2}")
+		s = reHexPtr.ReplaceAllString(s, "${1}0xADDR${2}")
+	}
 	s = reAnonLambdaNum.ReplaceAllString(s, "lambda()#N")
 	s = reUnnamedTypeNum.ReplaceAllString(s, "unnamed_type_N")
 
 	if strings.HasPrefix(s, "triton_") {
-		if m := reTritonSuffix.FindStringSubmatch(s); len(m) == 2 {
+		if m := reTritonFusedSuffix.FindStringSubmatch(s); len(m) == 2 {
+			s = m[1]
+		} else if m := reTritonGenericNum.FindStringSubmatch(s); len(m) == 2 {
 			s = m[1]
 		}
 	} else if strings.HasPrefix(s, "inductor_") {
@@ -37,15 +47,14 @@ func NormalizeKernelName(name string) string {
 		}
 	}
 
-	// Strip trailing 8+ char lowercase hex hash suffixes (e.g. JIT cache keys) while preserving
-	// short dimension/version tokens like _v1, _128x64, _nn, _fp16.
+	// Strip trailing 8+ char hex hash suffixes (lowercase or uppercase JIT cache keys) while
+	// preserving short dimension/version tokens like _v1, _128x64, _nn, _fp16.
 	if idx := reTrailingHexHash.FindStringIndex(s); idx != nil {
-		// Ensure suffix contains at least one hex letter a-f so pure decimal tokens aren't stripped blindly
-		// unless length >= 10.
 		suf := s[idx[0]+1 : idx[1]]
 		hasHexLetter := false
 		for i := 0; i < len(suf); i++ {
-			if suf[i] >= 'a' && suf[i] <= 'f' {
+			c := suf[i]
+			if (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
 				hasHexLetter = true
 				break
 			}

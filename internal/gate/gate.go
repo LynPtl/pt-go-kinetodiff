@@ -263,6 +263,25 @@ func Evaluate(dr *diff.DiffReport, p Policy) *diff.GateSummary {
 				continue
 			}
 			if k.BaseTotalUs < minBaseUs {
+				// P0-4: Close the (0, minBaseUs) blind spot! A tiny-baseline kernel that explodes
+				// by >= minImpactUs (e.g. 0.05ms -> 50ms) must NOT silently bypass CI gates:
+				// evaluate it against the conservative minBaseUs floor (and/or added-kernel budget).
+				if p.MaxAddedKernelMs != nil {
+					if k.DeltaTotalUs > worstAddedUs {
+						worstAddedUs = k.DeltaTotalUs
+						worstAddedName = k.Name
+					}
+					continue
+				}
+				if minBaseUs > 0 {
+					// Conservative lower-bound regression % using minBaseUs as denominator.
+					regPct := (k.DeltaTotalUs / minBaseUs) * 100.0
+					if regPct > worstPct {
+						worstPct = regPct
+						worstName = k.Name
+						worstDeltaMs = k.DeltaTotalUs / 1000.0
+					}
+				}
 				continue
 			}
 			regPct := (k.DeltaTotalUs / k.BaseTotalUs) * 100.0
@@ -305,9 +324,13 @@ func Evaluate(dr *diff.DiffReport, p Policy) *diff.GateSummary {
 		}
 	}
 
-	// 6. Max Newly Added Kernel Budget (ms)
+	// 6. Max Newly Added (or Sub-Floor Exploding) Kernel Budget (ms)
 	if p.MaxAddedKernelMs != nil {
 		limitMs := *p.MaxAddedKernelMs
+		minBaseUs := 100.0
+		if p.KernelMinBaseMs != nil && *p.KernelMinBaseMs >= 0 {
+			minBaseUs = *p.KernelMinBaseMs * 1000.0
+		}
 		worstAddedMs := 0.0
 		worstAddedName := ""
 		for _, k := range dr.Kernels {
@@ -315,6 +338,12 @@ func Evaluate(dr *diff.DiffReport, p Policy) *diff.GateSummary {
 				candMs := k.CandTotalUs / 1000.0
 				if candMs > worstAddedMs {
 					worstAddedMs = candMs
+					worstAddedName = k.Name
+				}
+			} else if k.BaseTotalUs < minBaseUs && k.DeltaTotalUs > 0 {
+				deltaMs := k.DeltaTotalUs / 1000.0
+				if deltaMs > worstAddedMs {
+					worstAddedMs = deltaMs
 					worstAddedName = k.Name
 				}
 			}

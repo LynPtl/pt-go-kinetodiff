@@ -151,7 +151,7 @@ func ParseReaderWithOptions(r io.Reader, sizeHint int64, opts ParseOptions) (*tr
 		isGzip = true
 	}
 
-	evCap, detailCap := estimateCapacities(sizeHint, isGzip)
+	evCap, detailCap := estimateCapacities(sizeHint, isGzip, opts.MaxDecompressedBytes)
 	tr := trace.NewTraceWithCapacity(evCap, detailCap)
 
 	if isGzip {
@@ -169,7 +169,7 @@ func ParseReaderWithOptions(r io.Reader, sizeHint int64, opts ParseOptions) (*tr
 	return parseStream(lr, tr, opts)
 }
 
-func estimateCapacities(sizeHint int64, isGzip bool) (int, int) {
+func estimateCapacities(sizeHint int64, isGzip bool, maxDecompressedBytes int64) (int, int) {
 	if sizeHint <= 0 {
 		return 4096, 1024
 	}
@@ -177,6 +177,9 @@ func estimateCapacities(sizeHint int64, isGzip bool) (int, int) {
 	if isGzip {
 		// Real Kineto JSON compresses ~12-16x under gzip.
 		estBytes = sizeHint * 14
+	}
+	if maxDecompressedBytes > 0 && estBytes > maxDecompressedBytes {
+		estBytes = maxDecompressedBytes
 	}
 	// Typical Kineto complete event averages ~200-260 bytes in compact JSON;
 	// sizing by /205 avoids a final slice doubling on large traces.
@@ -301,10 +304,26 @@ func (p *streamParser) parseRootObject() error {
 				return p.handleTopLevelErr(err)
 			}
 			p.sc.shapeBuf = raw
-			var di trace.DistributedInfo
-			if jerr := json.Unmarshal(raw, &di); jerr == nil {
-				di.HasInfo = true
-				p.tr.DistributedInfo = di
+			// Skip JSON null so "distributedInfo": null never masquerades as Rank 0.
+			if string(raw) != "null" {
+				var wire struct {
+					Backend   string `json:"backend"`
+					Rank      *int   `json:"rank"`
+					WorldSize int    `json:"world_size"`
+				}
+				if jerr := json.Unmarshal(raw, &wire); jerr == nil {
+					di := trace.DistributedInfo{
+						Backend:   wire.Backend,
+						Rank:      -1,
+						WorldSize: wire.WorldSize,
+						HasInfo:   true,
+					}
+					if wire.Rank != nil {
+						di.Rank = *wire.Rank
+						di.HasRank = true
+					}
+					p.tr.DistributedInfo = di
+				}
 			}
 		case "schemaVersion":
 			v, ok, err := p.sc.readOptionalInt64()

@@ -58,10 +58,11 @@ jobs:
           CGO_ENABLED: "0"
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
           VERSION="${GITHUB_REF_NAME}"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            VERSION="${{ github.event.inputs.tag }}"
+            VERSION="${INPUT_TAG:-v0.0.0-dev}"
           fi
           COMMIT="${GITHUB_SHA:0:8}"
           DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -108,7 +109,9 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release create "${GITHUB_REF_NAME}" dist/kinetodiff_* dist/SHA256SUMS.txt \
+            --repo "${GITHUB_REPOSITORY}" \
             --title "kinetodiff ${GITHUB_REF_NAME}" \
             --generate-notes

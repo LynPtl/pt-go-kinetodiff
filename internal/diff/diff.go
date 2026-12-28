@@ -728,26 +728,27 @@ func buildDiffFindings(dr *DiffReport) []analyze.Finding {
 
 	// 5. Top individual kernel regressions
 	var regKernels []string
+	totalRegMatches := 0
 	for _, k := range dr.Kernels {
 		if (k.Status == StatusRegressed || k.Status == StatusAdded) && k.DeltaTotalUs >= 500.0 {
-			pctLabel := fmt.Sprintf("%+.1f%%", k.DeltaTotalPct)
-			if k.DeltaPctNA {
-				pctLabel = "new"
-			}
-			regKernels = append(regKernels, fmt.Sprintf("%s [%s]: %+.2f ms (%s), calls %d -> %d",
-				k.Name, k.Status, k.DeltaTotalUs/1000.0, pctLabel, k.BaseCalls, k.CandCalls))
-			if len(regKernels) >= 4 {
-				break
+			totalRegMatches++
+			if len(regKernels) < 4 {
+				pctLabel := fmt.Sprintf("%+.1f%%", k.DeltaTotalPct)
+				if k.DeltaPctNA {
+					pctLabel = "new"
+				}
+				regKernels = append(regKernels, fmt.Sprintf("%s [%s]: %+.2f ms (%s), calls %d -> %d",
+					k.Name, k.Status, k.DeltaTotalUs/1000.0, pctLabel, k.BaseCalls, k.CandCalls))
 			}
 		}
 	}
-	if len(regKernels) > 0 {
+	if totalRegMatches > 0 {
 		findings = append(findings, analyze.Finding{
 			ID:             "diff_kernel_regressions",
 			Severity:       analyze.SeverityWarn,
 			Category:       "Kernel Regressions",
 			Title:          "Top Regressed or Newly Added GPU Kernels",
-			Metric:         fmt.Sprintf("%d significant kernel regressions", len(regKernels)),
+			Metric:         fmt.Sprintf("%d significant kernel regressions", totalRegMatches),
 			Summary:        "One or more individual GPU kernels significantly increased total execution time.",
 			Evidence:       regKernels,
 			Recommendation: "Check if kernel dispatch switched to a slower fallback (e.g. non-TensorCore GEMM, unfused elementwise loop, or higher call count).",

@@ -88,9 +88,29 @@ func TestKernelNameNormalizationAndNoiseFloors(t *testing.T) {
 	if got := NormalizeKernelName("kernel_ptr_0x7f8a12340000_deadbeef99"); got != "kernel_ptr_0xADDR" {
 		t.Fatalf("NormalizeKernelName ptr+hash = %q", got)
 	}
-	// Meaningful GEMM dimensions must NOT be stripped.
+	// Meaningful GEMM dimensions (including tiles ending in 0xNNNN like 1280x1024, 1280x4096, 640x1024!) must NOT be corrupted!
 	if got := NormalizeKernelName("ampere_sgemm_128x64_nn"); got != "ampere_sgemm_128x64_nn" {
 		t.Fatalf("NormalizeKernelName altered GEMM dims: %q", got)
+	}
+	// P0-2 Repro: 1280x1024 and 1280x4096 must NEVER collapse to 1280xADDR!
+	if got := NormalizeKernelName("cutlass_gemm_1280x1024_tn"); got != "cutlass_gemm_1280x1024_tn" {
+		t.Fatalf("P0-2: 1280x1024 corrupted to %q", got)
+	}
+	if got := NormalizeKernelName("cutlass_gemm_1280x4096_tn"); got != "cutlass_gemm_1280x4096_tn" {
+		t.Fatalf("P0-2: 1280x4096 corrupted to %q", got)
+	}
+	if got := NormalizeKernelName("sdpa_640x1024_fp16"); got != "sdpa_640x1024_fp16" {
+		t.Fatalf("P0-2: 640x1024 corrupted to %q", got)
+	}
+	// P2-4: Uppercase hex suffixes, Inductor specialization suffixes, and non-_fused_ Triton templates.
+	if got := NormalizeKernelName("triton_poi_fused_add_0__0d1d"); got != "triton_poi_fused_add" {
+		t.Fatalf("P2-4: Inductor specialization suffix not stripped: %q", got)
+	}
+	if got := NormalizeKernelName("triton_mm_0"); got != "triton_mm" {
+		t.Fatalf("P2-4: non-fused triton suffix not stripped: %q", got)
+	}
+	if got := NormalizeKernelName("custom_kernel_DEADBEEF12"); got != "custom_kernel" {
+		t.Fatalf("P2-4: uppercase hex hash suffix not stripped: %q", got)
 	}
 
 	baseRep := &analyze.Report{
