@@ -77,3 +77,95 @@ func TestLoadPolicyJSON(t *testing.T) {
 		t.Fatalf("unexpected loaded policy: %+v", p)
 	}
 }
+
+func TestStrictPolicyValidationRejectsTyposEmptyAndInvalidRanges(t *testing.T) {
+	dir := t.TempDir()
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{"typo_unknown_field_repro6", `{"max_wall_regression_pcnt": 0.1}`},
+		{"empty_policy", `{}`},
+		{"trailing_garbage", `{"max_wall_regression_pct": 5.0} {"extra": 1}`},
+		{"negative_min_impact", `{"max_kernel_regression_pct": 5.0, "kernel_min_impact_ms": -1}`},
+		{"negative_min_base", `{"max_kernel_regression_pct": 5.0, "kernel_min_base_ms": -0.5}`},
+		{"overlap_over_100", `{"min_overlap_pct": 120.0}`},
+		{"overlap_negative", `{"min_overlap_pct": -5.0}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(dir, tc.name+".json")
+			if err := os.WriteFile(p, []byte(tc.content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadPolicy(p); err == nil {
+				t.Fatalf("expected LoadPolicy to reject %s (%s)", tc.name, tc.content)
+			}
+		})
+	}
+
+	// Validate NaN / Inf rejection directly on Policy.Validate.
+	zero := 0.0
+	if err := (Policy{MaxWallRegressionPct: Float64Ptr(zero / zero)}).Validate(); err == nil {
+		t.Fatalf("expected Validate to reject NaN")
+	}
+	if err := (Policy{MaxWallRegressionPct: Float64Ptr(1.0 / zero)}).Validate(); err == nil {
+		t.Fatalf("expected Validate to reject +Inf")
+	}
+}
+
+func TestAddedSlowKernelAndTinyBaseFloorAndTrueSyncCulprit(t *testing.T) {
+	// P0-2 Repro #11: Brand-new 200ms slow fallback kernel MUST fail max_kernel_regression_pct!
+	drAdded := &diff.DiffReport{
+		Kernels: []diff.KernelDiff{
+			{Name: "slow_fallback_200ms", Status: diff.StatusAdded, BaseTotalUs: 0, CandTotalUs: 200000, DeltaTotalUs: 200000},
+		},
+	}
+	res := Evaluate(drAdded, Policy{MaxKernelRegressionPct: Float64Ptr(5.0)})
+	if res == nil || res.Passed {
+		t.Fatalf("expected brand-new 200ms kernel to FAIL max_kernel_regression_pct, got %+v", res)
+	}
+	if res.Rules[0].Culprit != "slow_fallback_200ms" {
+		t.Fatalf("expected culprit slow_fallback_200ms, got %q", res.Rules[0].Culprit)
+	}
+
+	// P0-2: Tiny baseline (10us -> 520us, +5100%) should NOT trigger false alarm under default 0.1ms base floor,
+	// while explicit max_added_kernel_ms enforces added kernel budget independently.
+	drTinyBase := &diff.DiffReport{
+		Kernels: []diff.KernelDiff{
+			{Name: "tiny_init_k", Status: diff.StatusRegressed, BaseTotalUs: 10, CandTotalUs: 520, DeltaTotalUs: 510, DeltaTotalPct: 5100},
+			{Name: "small_new_k", Status: diff.StatusAdded, BaseTotalUs: 0, CandTotalUs: 2000, DeltaTotalUs: 2000},
+		},
+	}
+	resTiny := Evaluate(drTinyBase, Policy{
+		MaxKernelRegressionPct: Float64Ptr(10.0),
+		MaxAddedKernelMs:       Float64Ptr(5.0),
+	})
+	if resTiny == nil || !resTiny.Passed {
+		t.Fatalf("expected tiny baseline filtered by minBaseUs and 2ms added kernel under 5ms budget to PASS, got %+v", resTiny)
+	}
+
+	// P0-2: Strict user threshold (1.5%) evaluated directly on numeric deltas even if Status is StatusUnchanged.
+	drStrictNum := &diff.DiffReport{
+		Kernels: []diff.KernelDiff{
+			{Name: "steady_gemm", Status: diff.StatusUnchanged, BaseTotalUs: 40000, CandTotalUs: 40700, DeltaTotalUs: 700, DeltaTotalPct: 1.75},
+		},
+	}
+	resStrict := Evaluate(drStrictNum, Policy{MaxKernelRegressionPct: Float64Ptr(1.5)})
+	if resStrict == nil || resStrict.Passed {
+		t.Fatalf("expected 1.75%% delta to FAIL strict 1.5%% threshold even when Status==unchanged, got %+v", resStrict)
+	}
+
+	// P1-10: Sync stall culprit must pick true max DeltaSyncUs, not first op with DeltaSyncUs > 0.
+	drSync := &diff.DiffReport{
+		Executive: diff.ExecutiveDiff{SyncStallDeltaUs: 15000},
+		CPUOps: []diff.CPUOpDiff{
+			{Name: "aten::mm", DeltaGPUUs: 50000, DeltaSyncUs: 1},
+			{Name: "aten::item", DeltaGPUUs: 0, DeltaSyncUs: 14999},
+		},
+	}
+	resSync := Evaluate(drSync, Policy{MaxSyncIncreaseMs: Float64Ptr(5.0)})
+	if resSync == nil || resSync.Passed || resSync.Rules[0].Culprit != "aten::item" {
+		t.Fatalf("expected true max sync culprit aten::item, got %+v", resSync)
+	}
+}

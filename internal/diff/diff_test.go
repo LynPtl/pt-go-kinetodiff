@@ -75,3 +75,65 @@ func TestCompareBaselineVsRegressedCandidate(t *testing.T) {
 		t.Fatal("expected diff findings")
 	}
 }
+
+func TestKernelNameNormalizationAndNoiseFloors(t *testing.T) {
+	// P2-2: Triton/Inductor numeric/hash suffixes and hex pointer addresses should normalize
+	// so semantically identical kernels match across traces instead of false added/removed churn.
+	if got := NormalizeKernelName("triton_poi_fused_add_mul_12"); got != "triton_poi_fused_add_mul" {
+		t.Fatalf("NormalizeKernelName triton = %q", got)
+	}
+	if got := NormalizeKernelName("triton_red_fused_sum_0_1a2b3c4d"); got != "triton_red_fused_sum" {
+		t.Fatalf("NormalizeKernelName triton hash = %q", got)
+	}
+	if got := NormalizeKernelName("kernel_ptr_0x7f8a12340000_deadbeef99"); got != "kernel_ptr_0xADDR" {
+		t.Fatalf("NormalizeKernelName ptr+hash = %q", got)
+	}
+	// Meaningful GEMM dimensions must NOT be stripped.
+	if got := NormalizeKernelName("ampere_sgemm_128x64_nn"); got != "ampere_sgemm_128x64_nn" {
+		t.Fatalf("NormalizeKernelName altered GEMM dims: %q", got)
+	}
+
+	baseRep := &analyze.Report{
+		TraceName:   "base",
+		GPUWindowUs: 10000,
+		Idle:        analyze.IdleBreakdown{SyncStallUs: 1.0}, // 0.001 ms
+		Kernels: []analyze.KernelStat{
+			{Name: "triton_poi_fused_gelu_0", Class: "compute", Calls: 10, TotalUs: 1000, MeanUs: 100},
+		},
+	}
+	candRep := &analyze.Report{
+		TraceName:   "cand",
+		GPUWindowUs: 10500,
+		Idle:        analyze.IdleBreakdown{SyncStallUs: 2.0, HostWaitPct: 2.5}, // 0.002 ms sync (noise), new host wait
+		Kernels: []analyze.KernelStat{
+			{Name: "triton_poi_fused_gelu_42", Class: "compute", Calls: 10, TotalUs: 1500, MeanUs: 150},
+		},
+	}
+
+	dr := Compare(baseRep, candRep, DefaultOptions())
+	if !dr.KernelsNormalized {
+		t.Fatalf("expected KernelsNormalized=true")
+	}
+	if len(dr.Kernels) != 1 || dr.Kernels[0].Name != "triton_poi_fused_gelu" || dr.Kernels[0].Status != StatusRegressed {
+		t.Fatalf("expected normalized matched regressed triton kernel, got %+v", dr.Kernels)
+	}
+
+	// Verify opt-out (--no-normalize-kernels) keeps them distinct.
+	rawOpts := DefaultOptions()
+	rawOpts.NormalizeKernels = false
+	drRaw := Compare(baseRep, candRep, rawOpts)
+	if len(drRaw.Kernels) != 2 {
+		t.Fatalf("expected 2 unnormalized kernels (added+removed), got %d", len(drRaw.Kernels))
+	}
+
+	// P1-10: Sync stall 0.001ms -> 0.002ms must remain "neutral" (absolute noise floor 0.05ms),
+	// and HostWait 0% -> 2.5% must set DeltaPctNA=true instead of fake +100%.
+	for _, k := range dr.Executive.KPIs {
+		if k.ID == "sync_stall" && k.Status != "neutral" {
+			t.Errorf("tiny sync delta 0.001->0.002ms should be neutral, got %q", k.Status)
+		}
+		if k.ID == "host_wait" && !k.DeltaPctNA {
+			t.Errorf("host_wait 0->2.5%% should set DeltaPctNA=true, got %+v", k)
+		}
+	}
+}

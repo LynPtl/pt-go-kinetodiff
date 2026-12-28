@@ -28,6 +28,9 @@ type Options struct {
 	ChangeThresholdPct float64
 	// ChangeThresholdUs is the minimum absolute us delta to avoid noise on tiny items.
 	ChangeThresholdUs float64
+	// NormalizeKernels normalizes Triton/Inductor/CUDA JIT suffixes and pointer addresses
+	// so semantically identical kernels match across traces (default true).
+	NormalizeKernels bool
 }
 
 // DefaultOptions returns sensible noise-resistant diff thresholds.
@@ -35,6 +38,7 @@ func DefaultOptions() Options {
 	return Options{
 		ChangeThresholdPct: 2.0,
 		ChangeThresholdUs:  50.0,
+		NormalizeKernels:   true,
 	}
 }
 
@@ -47,6 +51,7 @@ type KPIDelta struct {
 	Cand           float64 `json:"cand"`
 	Delta          float64 `json:"delta"`
 	DeltaPct       float64 `json:"delta_pct"`
+	DeltaPctNA     bool    `json:"delta_pct_na,omitempty"`
 	HigherIsBetter bool    `json:"higher_is_better"`
 	Status         string  `json:"status"` // "improved", "regressed", "neutral"
 }
@@ -73,14 +78,15 @@ type ExecutiveDiff struct {
 
 // CategoryDiff compares GPU temporal breakdown categories.
 type CategoryDiff struct {
-	Category string  `json:"category"`
-	BaseUs   float64 `json:"base_us"`
-	CandUs   float64 `json:"cand_us"`
-	DeltaUs  float64 `json:"delta_us"`
-	DeltaPct float64 `json:"delta_pct"`
-	BasePct  float64 `json:"base_pct"`
-	CandPct  float64 `json:"cand_pct"`
-	DeltaPP  float64 `json:"delta_pp"`
+	Category   string  `json:"category"`
+	BaseUs     float64 `json:"base_us"`
+	CandUs     float64 `json:"cand_us"`
+	DeltaUs    float64 `json:"delta_us"`
+	DeltaPct   float64 `json:"delta_pct"`
+	DeltaPctNA bool    `json:"delta_pct_na,omitempty"`
+	BasePct    float64 `json:"base_pct"`
+	CandPct    float64 `json:"cand_pct"`
+	DeltaPP    float64 `json:"delta_pp"`
 }
 
 // KernelDiff compares a single GPU kernel across Baseline and Candidate.
@@ -95,6 +101,7 @@ type KernelDiff struct {
 	CandTotalUs   float64      `json:"cand_total_us"`
 	DeltaTotalUs  float64      `json:"delta_total_us"`
 	DeltaTotalPct float64      `json:"delta_total_pct"`
+	DeltaPctNA    bool         `json:"delta_pct_na,omitempty"`
 	BaseMeanUs    float64      `json:"base_mean_us"`
 	CandMeanUs    float64      `json:"cand_mean_us"`
 	DeltaMeanUs   float64      `json:"delta_mean_us"`
@@ -126,6 +133,7 @@ type CPUOpDiff struct {
 	CandGPUUs      float64      `json:"cand_gpu_us"`
 	DeltaGPUUs     float64      `json:"delta_gpu_us"`
 	DeltaGPUPct    float64      `json:"delta_gpu_pct"`
+	DeltaPctNA     bool         `json:"delta_pct_na,omitempty"`
 	BaseSyncUs     float64      `json:"base_sync_us"`
 	CandSyncUs     float64      `json:"cand_sync_us"`
 	DeltaSyncUs    float64      `json:"delta_sync_us"`
@@ -144,6 +152,7 @@ type DiffCallTreeNode struct {
 	CandGPUUs  float64             `json:"cand_gpu_us"`
 	DeltaGPUUs float64             `json:"delta_gpu_us"`
 	DeltaPct   float64             `json:"delta_pct"`
+	DeltaPctNA bool                `json:"delta_pct_na,omitempty"`
 	Children   []*DiffCallTreeNode `json:"children,omitempty"`
 }
 
@@ -187,19 +196,20 @@ type StepDiff struct {
 
 // DiffReport is the full semantic Before/After comparison between two analyzed traces.
 type DiffReport struct {
-	SchemaVersion string            `json:"schema_version"`
-	BaselineName  string            `json:"baseline_name"`
-	CandidateName string            `json:"candidate_name"`
-	Executive     ExecutiveDiff     `json:"executive"`
-	Steps         StepDiff          `json:"steps"`
-	Categories    []CategoryDiff    `json:"categories"`
-	Kernels       []KernelDiff      `json:"kernels"`
-	CPUOps        []CPUOpDiff       `json:"cpu_ops"`
-	DiffCallTree  *DiffCallTreeNode `json:"diff_call_tree,omitempty"`
-	Findings      []analyze.Finding `json:"findings"`
-	Gate          *GateSummary      `json:"gate,omitempty"`
-	Baseline      *analyze.Report   `json:"baseline,omitempty"`
-	Candidate     *analyze.Report   `json:"candidate,omitempty"`
+	SchemaVersion     string            `json:"schema_version"`
+	BaselineName      string            `json:"baseline_name"`
+	CandidateName     string            `json:"candidate_name"`
+	KernelsNormalized bool              `json:"kernels_normalized,omitempty"`
+	Executive         ExecutiveDiff     `json:"executive"`
+	Steps             StepDiff          `json:"steps"`
+	Categories        []CategoryDiff    `json:"categories"`
+	Kernels           []KernelDiff      `json:"kernels"`
+	CPUOps            []CPUOpDiff       `json:"cpu_ops"`
+	DiffCallTree      *DiffCallTreeNode `json:"diff_call_tree,omitempty"`
+	Findings          []analyze.Finding `json:"findings"`
+	Gate              *GateSummary      `json:"gate,omitempty"`
+	Baseline          *analyze.Report   `json:"baseline,omitempty"`
+	Candidate         *analyze.Report   `json:"candidate,omitempty"`
 }
 
 // Compare computes a complete semantic Before/After TraceDiff between base and cand.
@@ -212,11 +222,12 @@ func Compare(base, cand *analyze.Report, opts Options) *DiffReport {
 	}
 
 	dr := &DiffReport{
-		SchemaVersion: SchemaVersion,
-		BaselineName:  base.TraceName,
-		CandidateName: cand.TraceName,
-		Baseline:      base,
-		Candidate:     cand,
+		SchemaVersion:     SchemaVersion,
+		BaselineName:      base.TraceName,
+		CandidateName:     cand.TraceName,
+		KernelsNormalized: opts.NormalizeKernels,
+		Baseline:          base,
+		Candidate:         cand,
 	}
 
 	dr.Executive = buildExecutiveDiff(base, cand)
@@ -231,52 +242,57 @@ func Compare(base, cand *analyze.Report, opts Options) *DiffReport {
 }
 
 func buildExecutiveDiff(base, cand *analyze.Report) ExecutiveDiff {
-	wallDelta := cand.WallTimeUs - base.WallTimeUs
-	wallDeltaPct := pctDelta(base.WallTimeUs, cand.WallTimeUs)
-	gpuDelta := cand.GPUWindowUs - base.GPUWindowUs
-	gpuDeltaPct := pctDelta(base.GPUWindowUs, cand.GPUWindowUs)
+	wallDelta := sanitizeFloat(cand.WallTimeUs - base.WallTimeUs)
+	wallDeltaPct, _ := pctDeltaSafe(base.WallTimeUs, cand.WallTimeUs)
+	gpuDelta := sanitizeFloat(cand.GPUWindowUs - base.GPUWindowUs)
+	gpuDeltaPct, _ := pctDeltaSafe(base.GPUWindowUs, cand.GPUWindowUs)
 
 	speedup := 1.0
 	if base.GPUWindowUs > 0 && cand.GPUWindowUs > 0 {
-		speedup = base.GPUWindowUs / cand.GPUWindowUs
+		speedup = sanitizeFloat(base.GPUWindowUs / cand.GPUWindowUs)
 	} else if base.WallTimeUs > 0 && cand.WallTimeUs > 0 {
-		speedup = base.WallTimeUs / cand.WallTimeUs
+		speedup = sanitizeFloat(base.WallTimeUs / cand.WallTimeUs)
 	}
 
 	memDelta := cand.Memory.PeakAllocatedBytes - base.Memory.PeakAllocatedBytes
-	memDeltaPct := pctDelta(float64(base.Memory.PeakAllocatedBytes), float64(cand.Memory.PeakAllocatedBytes))
+	memDeltaPct, _ := pctDeltaSafe(float64(base.Memory.PeakAllocatedBytes), float64(cand.Memory.PeakAllocatedBytes))
 
 	exec := ExecutiveDiff{
-		BaseWallUs:           base.WallTimeUs,
-		CandWallUs:           cand.WallTimeUs,
+		BaseWallUs:           sanitizeFloat(base.WallTimeUs),
+		CandWallUs:           sanitizeFloat(cand.WallTimeUs),
 		WallDeltaUs:          wallDelta,
 		WallDeltaPct:         wallDeltaPct,
-		BaseGPUWindowUs:      base.GPUWindowUs,
-		CandGPUWindowUs:      cand.GPUWindowUs,
+		BaseGPUWindowUs:      sanitizeFloat(base.GPUWindowUs),
+		CandGPUWindowUs:      sanitizeFloat(cand.GPUWindowUs),
 		GPUWindowDeltaUs:     gpuDelta,
 		GPUWindowDeltaPct:    gpuDeltaPct,
 		SpeedupFactor:        speedup,
-		IdlePctDeltaPP:       cand.Temporal.IdlePct - base.Temporal.IdlePct,
-		HostWaitPctDeltaPP:   cand.Idle.HostWaitPct - base.Idle.HostWaitPct,
-		SyncStallDeltaUs:     cand.Idle.SyncStallUs - base.Idle.SyncStallUs,
+		IdlePctDeltaPP:       sanitizeFloat(cand.Temporal.IdlePct - base.Temporal.IdlePct),
+		HostWaitPctDeltaPP:   sanitizeFloat(cand.Idle.HostWaitPct - base.Idle.HostWaitPct),
+		SyncStallDeltaUs:     sanitizeFloat(cand.Idle.SyncStallUs - base.Idle.SyncStallUs),
 		MemoryPeakDeltaBytes: memDelta,
 		MemoryPeakDeltaPct:   memDeltaPct,
-		CommOverlapDeltaPP:   cand.Temporal.CommComputeOverlapPct - base.Temporal.CommComputeOverlapPct,
+		CommOverlapDeltaPP:   sanitizeFloat(cand.Temporal.CommComputeOverlapPct - base.Temporal.CommComputeOverlapPct),
 	}
 
-	makeKPI := func(id, name, unit string, b, c float64, higherBetter bool, ppMode bool) KPIDelta {
-		d := c - b
-		dp := pctDelta(b, c)
+	makeKPI := func(id, name, unit string, b, c float64, higherBetter bool, ppMode bool, minAbsDelta float64) KPIDelta {
+		b = sanitizeFloat(b)
+		c = sanitizeFloat(c)
+		d := sanitizeFloat(c - b)
+		dp, dpNA := pctDeltaSafe(b, c)
 		status := "neutral"
-		tol := 0.5
-		if !ppMode {
-			tol = 1.0
-		}
-		mag := math.Abs(dp)
+		absD := math.Abs(d)
+
+		significant := false
 		if ppMode {
-			mag = math.Abs(d)
+			significant = absD >= 0.5
+		} else if absD >= minAbsDelta {
+			if dpNA || math.Abs(dp) >= 1.0 {
+				significant = true
+			}
 		}
-		if mag >= tol {
+
+		if significant {
 			if (higherBetter && d > 0) || (!higherBetter && d < 0) {
 				status = "improved"
 			} else if d != 0 {
@@ -291,37 +307,38 @@ func buildExecutiveDiff(base, cand *analyze.Report) ExecutiveDiff {
 			Cand:           c,
 			Delta:          d,
 			DeltaPct:       dp,
+			DeltaPctNA:     dpNA,
 			HigherIsBetter: higherBetter,
 			Status:         status,
 		}
 	}
 
 	exec.KPIs = []KPIDelta{
-		makeKPI("gpu_window", "GPU Window Time", "ms", base.GPUWindowUs/1000.0, cand.GPUWindowUs/1000.0, false, false),
-		makeKPI("wall_time", "Trace Wall Time", "ms", base.WallTimeUs/1000.0, cand.WallTimeUs/1000.0, false, false),
-		makeKPI("gpu_active", "GPU Active", "%", base.Temporal.ActiveGPUPct, cand.Temporal.ActiveGPUPct, true, true),
-		makeKPI("compute_pct", "Compute Share", "%", base.Temporal.ComputePct, cand.Temporal.ComputePct, true, true),
-		makeKPI("idle_pct", "GPU Bubble / Idle", "%", base.Temporal.IdlePct, cand.Temporal.IdlePct, false, true),
-		makeKPI("host_wait", "Host Wait", "%", base.Idle.HostWaitPct, cand.Idle.HostWaitPct, false, true),
-		makeKPI("sync_stall", "Sync Stall", "ms", base.Idle.SyncStallUs/1000.0, cand.Idle.SyncStallUs/1000.0, false, false),
-		makeKPI("small_kernels", "Kernels <20us", "%", base.SmallKernels.Under20UsPct, cand.SmallKernels.Under20UsPct, false, true),
+		makeKPI("gpu_window", "GPU Window Time", "ms", base.GPUWindowUs/1000.0, cand.GPUWindowUs/1000.0, false, false, 0.05),
+		makeKPI("wall_time", "Trace Wall Time", "ms", base.WallTimeUs/1000.0, cand.WallTimeUs/1000.0, false, false, 0.05),
+		makeKPI("gpu_active", "GPU Active", "%", base.Temporal.ActiveGPUPct, cand.Temporal.ActiveGPUPct, true, true, 0.5),
+		makeKPI("compute_pct", "Compute Share", "%", base.Temporal.ComputePct, cand.Temporal.ComputePct, true, true, 0.5),
+		makeKPI("idle_pct", "GPU Bubble / Idle", "%", base.Temporal.IdlePct, cand.Temporal.IdlePct, false, true, 0.5),
+		makeKPI("host_wait", "Host Wait", "%", base.Idle.HostWaitPct, cand.Idle.HostWaitPct, false, true, 0.5),
+		makeKPI("sync_stall", "Sync Stall", "ms", base.Idle.SyncStallUs/1000.0, cand.Idle.SyncStallUs/1000.0, false, false, 0.05),
+		makeKPI("small_kernels", "Kernels <20us", "%", base.SmallKernels.Under20UsPct, cand.SmallKernels.Under20UsPct, false, true, 0.5),
 	}
 
 	if base.Temporal.HasComm || cand.Temporal.HasComm {
 		exec.KPIs = append(exec.KPIs,
-			makeKPI("comm_overlap", "Comm-Compute Overlap", "%", base.Temporal.CommComputeOverlapPct, cand.Temporal.CommComputeOverlapPct, true, true),
+			makeKPI("comm_overlap", "Comm-Compute Overlap", "%", base.Temporal.CommComputeOverlapPct, cand.Temporal.CommComputeOverlapPct, true, true, 0.5),
 		)
 	}
 	if base.Memory.HasMemoryEvents || cand.Memory.HasMemoryEvents {
 		const mib = 1024.0 * 1024.0
 		exec.KPIs = append(exec.KPIs,
-			makeKPI("peak_vram", "Peak Allocated VRAM", "MiB", float64(base.Memory.PeakAllocatedBytes)/mib, float64(cand.Memory.PeakAllocatedBytes)/mib, false, false),
+			makeKPI("peak_vram", "Peak Allocated VRAM", "MiB", float64(base.Memory.PeakAllocatedBytes)/mib, float64(cand.Memory.PeakAllocatedBytes)/mib, false, false, 0.1),
 		)
 	}
 
 	if base.Steps.HasSteps && cand.Steps.HasSteps {
 		exec.KPIs = append(exec.KPIs,
-			makeKPI("mean_step", "Mean Step Time", "ms", base.Steps.MeanStepUs/1000.0, cand.Steps.MeanStepUs/1000.0, false, false),
+			makeKPI("mean_step", "Mean Step Time", "ms", base.Steps.MeanStepUs/1000.0, cand.Steps.MeanStepUs/1000.0, false, false, 0.05),
 		)
 	}
 
@@ -332,34 +349,37 @@ func buildStepDiff(base, cand *analyze.Report) StepDiff {
 	if !base.Steps.HasSteps && !cand.Steps.HasSteps {
 		return StepDiff{}
 	}
+	dp, _ := pctDeltaSafe(base.Steps.MeanStepUs, cand.Steps.MeanStepUs)
 	return StepDiff{
 		HasSteps:         true,
 		BaseStepCount:    base.Steps.StepCount,
 		CandStepCount:    cand.Steps.StepCount,
-		BaseMeanStepUs:   base.Steps.MeanStepUs,
-		CandMeanStepUs:   cand.Steps.MeanStepUs,
-		DeltaMeanStepUs:  cand.Steps.MeanStepUs - base.Steps.MeanStepUs,
-		DeltaMeanStepPct: pctDelta(base.Steps.MeanStepUs, cand.Steps.MeanStepUs),
-		BaseP50StepUs:    base.Steps.P50StepUs,
-		CandP50StepUs:    cand.Steps.P50StepUs,
-		BaseP95StepUs:    base.Steps.P95StepUs,
-		CandP95StepUs:    cand.Steps.P95StepUs,
-		BaseJitterCVPct:  base.Steps.JitterCVPct,
-		CandJitterCVPct:  cand.Steps.JitterCVPct,
+		BaseMeanStepUs:   sanitizeFloat(base.Steps.MeanStepUs),
+		CandMeanStepUs:   sanitizeFloat(cand.Steps.MeanStepUs),
+		DeltaMeanStepUs:  sanitizeFloat(cand.Steps.MeanStepUs - base.Steps.MeanStepUs),
+		DeltaMeanStepPct: dp,
+		BaseP50StepUs:    sanitizeFloat(base.Steps.P50StepUs),
+		CandP50StepUs:    sanitizeFloat(cand.Steps.P50StepUs),
+		BaseP95StepUs:    sanitizeFloat(base.Steps.P95StepUs),
+		CandP95StepUs:    sanitizeFloat(cand.Steps.P95StepUs),
+		BaseJitterCVPct:  sanitizeFloat(base.Steps.JitterCVPct),
+		CandJitterCVPct:  sanitizeFloat(cand.Steps.JitterCVPct),
 	}
 }
 
 func buildCategoryDiffs(base, cand *analyze.Report) []CategoryDiff {
 	makeCat := func(name string, bUs, cUs, bPct, cPct float64) CategoryDiff {
+		dp, na := pctDeltaSafe(bUs, cUs)
 		return CategoryDiff{
-			Category: name,
-			BaseUs:   bUs,
-			CandUs:   cUs,
-			DeltaUs:  cUs - bUs,
-			DeltaPct: pctDelta(bUs, cUs),
-			BasePct:  bPct,
-			CandPct:  cPct,
-			DeltaPP:  cPct - bPct,
+			Category:   name,
+			BaseUs:     sanitizeFloat(bUs),
+			CandUs:     sanitizeFloat(cUs),
+			DeltaUs:    sanitizeFloat(cUs - bUs),
+			DeltaPct:   dp,
+			DeltaPctNA: na,
+			BasePct:    sanitizeFloat(bPct),
+			CandPct:    sanitizeFloat(cPct),
+			DeltaPP:    sanitizeFloat(cPct - bPct),
 		}
 	}
 	return []CategoryDiff{
@@ -373,6 +393,11 @@ func buildCategoryDiffs(base, cand *analyze.Report) []CategoryDiff {
 }
 
 func buildKernelDiffs(base, cand []analyze.KernelStat, opts Options) []KernelDiff {
+	if opts.NormalizeKernels {
+		base = aggregateNormalizedKernels(base)
+		cand = aggregateNormalizedKernels(cand)
+	}
+
 	bMap := make(map[string]analyze.KernelStat, len(base))
 	for _, k := range base {
 		bMap[k.Name] = k
@@ -395,25 +420,29 @@ func buildKernelDiffs(base, cand []analyze.KernelStat, opts Options) []KernelDif
 		bk, inB := bMap[name]
 		ck, inC := cMap[name]
 
+		totPct, totNA := pctDeltaSafe(bk.TotalUs, ck.TotalUs)
+		meanPct, _ := pctDeltaSafe(bk.MeanUs, ck.MeanUs)
+
 		kd := KernelDiff{
 			Name:          name,
 			BaseCalls:     bk.Calls,
 			CandCalls:     ck.Calls,
 			DeltaCalls:    ck.Calls - bk.Calls,
-			BaseTotalUs:   bk.TotalUs,
-			CandTotalUs:   ck.TotalUs,
-			DeltaTotalUs:  ck.TotalUs - bk.TotalUs,
-			DeltaTotalPct: pctDelta(bk.TotalUs, ck.TotalUs),
-			BaseMeanUs:    bk.MeanUs,
-			CandMeanUs:    ck.MeanUs,
-			DeltaMeanUs:   ck.MeanUs - bk.MeanUs,
-			DeltaMeanPct:  pctDelta(bk.MeanUs, ck.MeanUs),
-			BaseP50Us:     bk.P50Us,
-			CandP50Us:     ck.P50Us,
-			BaseP95Us:     bk.P95Us,
-			CandP95Us:     ck.P95Us,
-			BaseP99Us:     bk.P99Us,
-			CandP99Us:     ck.P99Us,
+			BaseTotalUs:   sanitizeFloat(bk.TotalUs),
+			CandTotalUs:   sanitizeFloat(ck.TotalUs),
+			DeltaTotalUs:  sanitizeFloat(ck.TotalUs - bk.TotalUs),
+			DeltaTotalPct: totPct,
+			DeltaPctNA:    totNA,
+			BaseMeanUs:    sanitizeFloat(bk.MeanUs),
+			CandMeanUs:    sanitizeFloat(ck.MeanUs),
+			DeltaMeanUs:   sanitizeFloat(ck.MeanUs - bk.MeanUs),
+			DeltaMeanPct:  meanPct,
+			BaseP50Us:     sanitizeFloat(bk.P50Us),
+			CandP50Us:     sanitizeFloat(ck.P50Us),
+			BaseP95Us:     sanitizeFloat(bk.P95Us),
+			CandP95Us:     sanitizeFloat(ck.P95Us),
+			BaseP99Us:     sanitizeFloat(bk.P99Us),
+			CandP99Us:     sanitizeFloat(ck.P99Us),
 		}
 		if inC {
 			kd.Class = ck.Class
@@ -428,7 +457,7 @@ func buildKernelDiffs(base, cand []analyze.KernelStat, opts Options) []KernelDif
 			kd.Status = StatusAdded
 		case inB && !inC:
 			kd.Status = StatusRemoved
-		case math.Abs(kd.DeltaTotalUs) < opts.ChangeThresholdUs || math.Abs(kd.DeltaTotalPct) < opts.ChangeThresholdPct:
+		case math.Abs(kd.DeltaTotalUs) < opts.ChangeThresholdUs || (!kd.DeltaPctNA && math.Abs(kd.DeltaTotalPct) < opts.ChangeThresholdPct):
 			kd.Status = StatusUnchanged
 		case kd.DeltaTotalUs > 0:
 			kd.Status = StatusRegressed
@@ -471,32 +500,38 @@ func buildCPUOpDiffs(base, cand []analyze.CPUOpStat, opts Options) []CPUOpDiff {
 		bo, inB := bMap[name]
 		co, inC := cMap[name]
 
+		cpuPct, cpuNA := pctDeltaSafe(bo.TotalCPUUs, co.TotalCPUUs)
+		gpuPct, gpuNA := pctDeltaSafe(bo.GPUKernelTotalUs, co.GPUKernelTotalUs)
+
 		od := CPUOpDiff{
 			Name:           name,
 			BaseCalls:      bo.Calls,
 			CandCalls:      co.Calls,
 			DeltaCalls:     co.Calls - bo.Calls,
-			BaseCPUUs:      bo.TotalCPUUs,
-			CandCPUUs:      co.TotalCPUUs,
-			DeltaCPUUs:     co.TotalCPUUs - bo.TotalCPUUs,
-			DeltaCPUPct:    pctDelta(bo.TotalCPUUs, co.TotalCPUUs),
-			BaseSelfCPUUs:  bo.SelfCPUUs,
-			CandSelfCPUUs:  co.SelfCPUUs,
-			DeltaSelfCPUUs: co.SelfCPUUs - bo.SelfCPUUs,
-			BaseGPUUs:      bo.GPUKernelTotalUs,
-			CandGPUUs:      co.GPUKernelTotalUs,
-			DeltaGPUUs:     co.GPUKernelTotalUs - bo.GPUKernelTotalUs,
-			DeltaGPUPct:    pctDelta(bo.GPUKernelTotalUs, co.GPUKernelTotalUs),
-			BaseSyncUs:     bo.SyncTotalUs,
-			CandSyncUs:     co.SyncTotalUs,
-			DeltaSyncUs:    co.SyncTotalUs - bo.SyncTotalUs,
+			BaseCPUUs:      sanitizeFloat(bo.TotalCPUUs),
+			CandCPUUs:      sanitizeFloat(co.TotalCPUUs),
+			DeltaCPUUs:     sanitizeFloat(co.TotalCPUUs - bo.TotalCPUUs),
+			DeltaCPUPct:    cpuPct,
+			BaseSelfCPUUs:  sanitizeFloat(bo.SelfCPUUs),
+			CandSelfCPUUs:  sanitizeFloat(co.SelfCPUUs),
+			DeltaSelfCPUUs: sanitizeFloat(co.SelfCPUUs - bo.SelfCPUUs),
+			BaseGPUUs:      sanitizeFloat(bo.GPUKernelTotalUs),
+			CandGPUUs:      sanitizeFloat(co.GPUKernelTotalUs),
+			DeltaGPUUs:     sanitizeFloat(co.GPUKernelTotalUs - bo.GPUKernelTotalUs),
+			DeltaGPUPct:    gpuPct,
+			DeltaPctNA:     gpuNA,
+			BaseSyncUs:     sanitizeFloat(bo.SyncTotalUs),
+			CandSyncUs:     sanitizeFloat(co.SyncTotalUs),
+			DeltaSyncUs:    sanitizeFloat(co.SyncTotalUs - bo.SyncTotalUs),
 		}
 
 		primaryDelta := od.DeltaGPUUs
 		primaryPct := od.DeltaGPUPct
+		primaryNA := gpuNA
 		if math.Abs(od.DeltaCPUUs) > math.Abs(primaryDelta) {
 			primaryDelta = od.DeltaCPUUs
 			primaryPct = od.DeltaCPUPct
+			primaryNA = cpuNA
 		}
 
 		switch {
@@ -504,7 +539,7 @@ func buildCPUOpDiffs(base, cand []analyze.CPUOpStat, opts Options) []CPUOpDiff {
 			od.Status = StatusAdded
 		case inB && !inC:
 			od.Status = StatusRemoved
-		case math.Abs(primaryDelta) < opts.ChangeThresholdUs || math.Abs(primaryPct) < opts.ChangeThresholdPct:
+		case math.Abs(primaryDelta) < opts.ChangeThresholdUs || (!primaryNA && math.Abs(primaryPct) < opts.ChangeThresholdPct):
 			od.Status = StatusUnchanged
 		case primaryDelta > 0:
 			od.Status = StatusRegressed
@@ -534,8 +569,8 @@ func mergeCallTrees(base, cand *analyze.CallTreeNode) *DiffCallTreeNode {
 		node.Name = cand.Name
 		node.Kind = cand.Kind
 		node.CandCalls = cand.Calls
-		node.CandCPUUs = cand.TotalCPUUs
-		node.CandGPUUs = cand.GPUUs
+		node.CandCPUUs = sanitizeFloat(cand.TotalCPUUs)
+		node.CandGPUUs = sanitizeFloat(cand.GPUUs)
 	}
 	if base != nil {
 		if node.Name == "" {
@@ -543,16 +578,15 @@ func mergeCallTrees(base, cand *analyze.CallTreeNode) *DiffCallTreeNode {
 			node.Kind = base.Kind
 		}
 		node.BaseCalls = base.Calls
-		node.BaseCPUUs = base.TotalCPUUs
-		node.BaseGPUUs = base.GPUUs
+		node.BaseCPUUs = sanitizeFloat(base.TotalCPUUs)
+		node.BaseGPUUs = sanitizeFloat(base.GPUUs)
 	}
-	node.DeltaCPUUs = node.CandCPUUs - node.BaseCPUUs
-	node.DeltaGPUUs = node.CandGPUUs - node.BaseGPUUs
-	// Compute primary delta percentage using GPU time when dominant, else CPU time.
+	node.DeltaCPUUs = sanitizeFloat(node.CandCPUUs - node.BaseCPUUs)
+	node.DeltaGPUUs = sanitizeFloat(node.CandGPUUs - node.BaseGPUUs)
 	if node.BaseGPUUs > 0 || node.CandGPUUs > 0 {
-		node.DeltaPct = pctDelta(node.BaseGPUUs, node.CandGPUUs)
+		node.DeltaPct, node.DeltaPctNA = pctDeltaSafe(node.BaseGPUUs, node.CandGPUUs)
 	} else {
-		node.DeltaPct = pctDelta(node.BaseCPUUs, node.CandCPUUs)
+		node.DeltaPct, node.DeltaPctNA = pctDeltaSafe(node.BaseCPUUs, node.CandCPUUs)
 	}
 
 	bKids := make(map[string]*analyze.CallTreeNode)
@@ -630,15 +664,21 @@ func buildDiffFindings(dr *DiffReport) []analyze.Finding {
 		if ex.SyncStallDeltaUs >= 10000.0 {
 			sev = analyze.SeverityCritical
 		}
-		var ev []string
+		// Sort CPU ops copy by DeltaSyncUs desc to surface the true worst sync culprits.
+		syncOps := make([]CPUOpDiff, 0, 8)
 		for _, op := range dr.CPUOps {
 			if op.DeltaSyncUs > 500.0 {
-				ev = append(ev, fmt.Sprintf("CPU op %s: sync %+.2f ms (%.2f -> %.2f ms)",
-					op.Name, op.DeltaSyncUs/1000.0, op.BaseSyncUs/1000.0, op.CandSyncUs/1000.0))
-				if len(ev) >= 3 {
-					break
-				}
+				syncOps = append(syncOps, op)
 			}
+		}
+		sort.Slice(syncOps, func(i, j int) bool {
+			return syncOps[i].DeltaSyncUs > syncOps[j].DeltaSyncUs
+		})
+		var ev []string
+		for i := 0; i < len(syncOps) && i < 3; i++ {
+			op := syncOps[i]
+			ev = append(ev, fmt.Sprintf("CPU op %s: sync %+.2f ms (%.2f -> %.2f ms)",
+				op.Name, op.DeltaSyncUs/1000.0, op.BaseSyncUs/1000.0, op.CandSyncUs/1000.0))
 		}
 		findings = append(findings, analyze.Finding{
 			ID:             "diff_sync_regression",
@@ -690,8 +730,12 @@ func buildDiffFindings(dr *DiffReport) []analyze.Finding {
 	var regKernels []string
 	for _, k := range dr.Kernels {
 		if (k.Status == StatusRegressed || k.Status == StatusAdded) && k.DeltaTotalUs >= 500.0 {
-			regKernels = append(regKernels, fmt.Sprintf("%s [%s]: %+.2f ms (%+.1f%%), calls %d -> %d",
-				k.Name, k.Status, k.DeltaTotalUs/1000.0, k.DeltaTotalPct, k.BaseCalls, k.CandCalls))
+			pctLabel := fmt.Sprintf("%+.1f%%", k.DeltaTotalPct)
+			if k.DeltaPctNA {
+				pctLabel = "new"
+			}
+			regKernels = append(regKernels, fmt.Sprintf("%s [%s]: %+.2f ms (%s), calls %d -> %d",
+				k.Name, k.Status, k.DeltaTotalUs/1000.0, pctLabel, k.BaseCalls, k.CandCalls))
 			if len(regKernels) >= 4 {
 				break
 			}
@@ -730,12 +774,22 @@ func buildDiffFindings(dr *DiffReport) []analyze.Finding {
 	return findings
 }
 
-func pctDelta(base, cand float64) float64 {
+func pctDeltaSafe(base, cand float64) (float64, bool) {
+	if math.IsNaN(base) || math.IsInf(base, 0) || math.IsNaN(cand) || math.IsInf(cand, 0) {
+		return 0, true
+	}
 	if base == 0 {
 		if cand == 0 {
-			return 0
+			return 0, false
 		}
-		return 100.0
+		return 0, true
 	}
-	return ((cand - base) / math.Abs(base)) * 100.0
+	return sanitizeFloat(((cand - base) / math.Abs(base)) * 100.0), false
+}
+
+func sanitizeFloat(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
 }
