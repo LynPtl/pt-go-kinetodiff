@@ -861,6 +861,11 @@ func runTrend(args []string, stdout, stderr io.Writer) int {
 		gateRes = trend.EvaluateGate(trRep, gatePol)
 	}
 
+	htmlLimit := report.DefaultHTMLMaxTableRows
+	if visited["top"] && *topN > 0 {
+		htmlLimit = *topN
+	}
+
 	writeTrendFmt := func(w io.Writer, f string) error {
 		switch f {
 		case "text":
@@ -870,7 +875,7 @@ func runTrend(args []string, stdout, stderr io.Writer) int {
 		case "markdown":
 			return report.WriteTrendMarkdown(w, trRep, *topN)
 		case "html":
-			return report.WriteTrendHTML(w, trRep)
+			return report.WriteTrendHTMLWithLimit(w, trRep, htmlLimit)
 		default:
 			return fmt.Errorf("unsupported format %q", f)
 		}

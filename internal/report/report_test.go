@@ -573,3 +573,73 @@ func TestTrendReportAllFormatsAndSecurity(t *testing.T) {
 		t.Fatalf("trend HTML embedded JSON failed to parse: %v", err)
 	}
 }
+
+func TestWave7BTrendReportAndHTMLRegressions(t *testing.T) {
+	kernels := make([]trend.KernelTrend, 25)
+	for i := range kernels {
+		kernels[i] = trend.KernelTrend{
+			Name: "k_" + strings.Repeat("x", i+1), Class: "compute",
+			FirstUs: 1000, LatestUs: 2000, DeltaUs: 1000, DeltaPct: 100, R2: 0.9, Status: "creeping",
+		}
+	}
+	tr := &trend.TrendReport{
+		SchemaVersion:     trend.SchemaVersion,
+		SeriesName:        "wave7b-check",
+		RunCount:          3,
+		PrimaryMetricID:   "mean_step",
+		PrimaryMetricName: "Mean Step Latency",
+		PrimaryMetricUnit: "ms",
+		Runs: []trend.RunPoint{
+			{Index: 0, Label: "r1", PrimaryLatencyUs: 10_000},
+			{Index: 1, Label: "r2", PrimaryLatencyUs: 11_000},
+			{Index: 2, Label: "r3", PrimaryLatencyUs: 12_000},
+		},
+		Metrics: map[string]trend.MetricTrend{
+			"primary_latency": {ID: "primary_latency", Name: "Mean Step Latency", Unit: "ms", First: 10, Latest: 12, CumulativeDelta: 2, CumulativePct: 20, R2: 1.0},
+			"idle_pct":        {ID: "idle_pct", Name: "GPU Idle / Bubble", Unit: "%", First: 1, Latest: 2},
+		},
+		Kernels: kernels,
+	}
+
+	// P2-4: WriteTrendText prints full Primary Metric name without 10-char "Mean St..." truncation.
+	var txtBuf bytes.Buffer
+	if err := WriteTrendText(&txtBuf, tr, 5); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(txtBuf.String(), "Mean Step Latency") || strings.Contains(txtBuf.String(), "Mean St...") {
+		t.Fatalf("P2-4: WriteTrendText truncated primary metric name:\n%s", txtBuf.String())
+	}
+
+	// P1-6: WriteTrendHTMLWithLimit caps embedded kernels without mutating tr and records total_kernels.
+	var htmlBuf bytes.Buffer
+	if err := WriteTrendHTMLWithLimit(&htmlBuf, tr, 5); err != nil {
+		t.Fatal(err)
+	}
+	if len(tr.Kernels) != 25 {
+		t.Fatalf("P1-6: WriteTrendHTMLWithLimit mutated caller tr.Kernels (len=%d)", len(tr.Kernels))
+	}
+	marker := `<script id="kinetodiff-data" type="application/json">`
+	htmlStr := htmlBuf.String()
+	sIdx := strings.Index(htmlStr, marker)
+	rest := htmlStr[sIdx+len(marker):]
+	eIdx := strings.Index(rest, `</script>`)
+	var payload struct {
+		TotalKernels int `json:"total_kernels"`
+		Trend        struct {
+			Kernels []trend.KernelTrend `json:"kernels"`
+		} `json:"trend"`
+	}
+	if err := json.Unmarshal([]byte(strings.ReplaceAll(rest[:eIdx], `\/`, `/`)), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.TotalKernels != 25 || len(payload.Trend.Kernels) != 5 {
+		t.Fatalf("P1-6: expected total_kernels=25 and 5 embedded kernels, got total=%d embedded=%d", payload.TotalKernels, len(payload.Trend.Kernels))
+	}
+
+	// P1-1, P1-5, P1-6, P1-7, P2-1, P2-7 template invariants.
+	for _, want := range []string{"csvFmt", "maxBuckets = 40", "cpIsImprovement", "ctx.clip()", "truncEllipsis", "VRAM.cumulative_pct_na"} {
+		if !strings.Contains(trendHTMLTemplate, want) {
+			t.Fatalf("trend.html missing expected Wave 7C fix %q", want)
+		}
+	}
+}

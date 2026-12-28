@@ -18,9 +18,10 @@ import (
 var trendHTMLTemplate string
 
 type trendHTMLPayload struct {
-	Mode    string             `json:"mode"`
-	Version string             `json:"version"`
-	Trend   *trend.TrendReport `json:"trend"`
+	Mode         string             `json:"mode"`
+	Version      string             `json:"version"`
+	TotalKernels int                `json:"total_kernels"`
+	Trend        *trend.TrendReport `json:"trend"`
 }
 
 // WriteTrendJSON writes a formatted JSON representation of a TrendReport.
@@ -32,10 +33,30 @@ func WriteTrendJSON(w io.Writer, tr *trend.TrendReport) error {
 
 // WriteTrendHTML renders a self-contained, air-gapped interactive Longitudinal Trend HTML dashboard.
 func WriteTrendHTML(w io.Writer, tr *trend.TrendReport) error {
+	return WriteTrendHTMLWithLimit(w, tr, DefaultHTMLMaxTableRows)
+}
+
+// WriteTrendHTMLWithLimit renders a Trend HTML dashboard capping embedded kernels to maxKernels
+// (<= 0 uses DefaultHTMLMaxTableRows) without mutating the caller's TrendReport.
+func WriteTrendHTMLWithLimit(w io.Writer, tr *trend.TrendReport, maxKernels int) error {
+	if maxKernels <= 0 {
+		maxKernels = DefaultHTMLMaxTableRows
+	}
+	trimmed := tr
+	totalKernels := 0
+	if tr != nil {
+		totalKernels = len(tr.Kernels)
+		if len(tr.Kernels) > maxKernels {
+			cp := *tr
+			cp.Kernels = tr.Kernels[:maxKernels]
+			trimmed = &cp
+		}
+	}
 	payload := trendHTMLPayload{
-		Mode:    "trend",
-		Version: version.Version,
-		Trend:   tr,
+		Mode:         "trend",
+		Version:      version.Version,
+		TotalKernels: totalKernels,
+		Trend:        trimmed,
 	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -44,7 +65,7 @@ func WriteTrendHTML(w io.Writer, tr *trend.TrendReport) error {
 		return fmt.Errorf("marshal trend HTML payload: %w", err)
 	}
 	safeJSON := strings.ReplaceAll(buf.String(), "</", `<\/`)
-	title := fmt.Sprintf("kinetodiff Trend (%d runs) — %s", tr.RunCount, tr.SeriesName)
+	title := fmt.Sprintf("kinetodiff Trend (%d runs) — %s", trimmed.RunCount, trimmed.SeriesName)
 
 	replacer := strings.NewReplacer(
 		"__TITLE__", html.EscapeString(title),
@@ -72,8 +93,8 @@ func WriteTrendText(w io.Writer, tr *trend.TrendReport, topN int) error {
 			tr.Runs[0].Label, tr.Runs[tr.RunCount-1].Label, tr.RunCount)
 	}
 	primPctStr := fmtDeltaPct(prim.CumulativePct, prim.CumulativePctNA, prim.Latest > 0)
-	fmt.Fprintf(&b, "  Primary (%-10s): %.2f -> %.2f %s (%+.2f %s / %s) | Slope: %+.2f%%/run (R^2=%.2f)\n",
-		trunc(prim.Name, 10), prim.First, prim.Latest, prim.Unit, prim.CumulativeDelta, prim.Unit,
+	fmt.Fprintf(&b, "  Primary Metric      : %s: %.2f -> %.2f %s (%+.2f %s / %s) | Slope: %+.2f%%/run (R^2=%.2f)\n",
+		prim.Name, prim.First, prim.Latest, prim.Unit, prim.CumulativeDelta, prim.Unit,
 		primPctStr, prim.SlopePctPerRun, prim.R2)
 	fmt.Fprintf(&b, "  GPU Idle / Bubble   : %.1f%% -> %.1f%% (%+.1f pp) | Slope: %+.2f pp/run (R^2=%.2f)\n",
 		idle.First, idle.Latest, idle.CumulativeDelta, idle.SlopePerRun, idle.R2)

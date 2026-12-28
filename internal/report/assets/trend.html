@@ -321,7 +321,7 @@ tbody tr:hover { background: var(--bg-hover); }
     { label: 'Cumulative Drift', val: fmtDeltaPct(PRIM.cumulative_pct, PRIM.cumulative_pct_na, PRIM.latest > 0), sub: (PRIM.first||0).toFixed(2) + ' -> ' + (PRIM.latest||0).toFixed(2) + ' ' + (PRIM.unit||'ms'), pill: (PRIM.direction||'stable').toUpperCase(), cls: primCls },
     { label: 'OLS Slope & Fit', val: (PRIM.slope_pct_per_run >= 0 ? '+' : '') + (PRIM.slope_pct_per_run||0).toFixed(2) + '%/run', sub: (PRIM.slope_per_run >= 0 ? '+' : '') + (PRIM.slope_per_run||0).toFixed(2) + ' ' + (PRIM.unit||'ms') + '/run', pill: 'R²=' + (PRIM.r2||0).toFixed(2), cls: (PRIM.r2 >= 0.65 && PRIM.slope_pct_per_run > 1.0) ? 'bad' : 'info' },
     { label: 'Detected Change-Point', val: (CP && CP.detected) ? CP.run_label : 'None', sub: (CP && CP.detected) ? ('Run #' + (CP.run_index+1) + ' • VR ' + CP.variance_reduction_pct.toFixed(0) + '%') : 'No sharp regime shift', pill: (CP && CP.detected) ? fmtDeltaPct(CP.delta_pct, CP.delta_pct_na, CP.after_mean > 0) : 'SMOOTH', cls: (CP && CP.detected && CP.delta > 0) ? 'bad' : 'good' },
-    { label: 'Peak VRAM Drift', val: VRAM ? fmtDeltaPct(VRAM.cumulative_pct, VRAM.cumulative_pct_na, VRAM.latest > 0) : 'N/A', sub: VRAM ? (VRAM.first.toFixed(0) + ' -> ' + VRAM.latest.toFixed(0) + ' MiB') : 'No memory samples', pill: VRAM ? ('R²=' + VRAM.r2.toFixed(2)) : '-', cls: VRAM && VRAM.cumulative_pct >= 10 ? 'warn' : 'good' },
+    { label: 'Peak VRAM Drift', val: VRAM ? fmtDeltaPct(VRAM.cumulative_pct, VRAM.cumulative_pct_na, VRAM.latest > 0) : 'N/A', sub: VRAM ? (VRAM.first.toFixed(0) + ' -> ' + VRAM.latest.toFixed(0) + ' MiB') : 'No memory samples', pill: VRAM ? ('R²=' + VRAM.r2.toFixed(2)) : '-', cls: VRAM && (VRAM.cumulative_pct_na || VRAM.cumulative_pct >= 10) ? 'warn' : 'good' },
     { label: 'Top Drifting Kernel', val: topKernel ? ((topKernel.delta_us >= 0 ? '+' : '') + (topKernel.delta_us/1000).toFixed(2) + ' ms') : 'N/A', sub: topKernel ? topKernel.name : 'No kernel drift', pill: topKernel ? topKernel.status.toUpperCase() : '-', cls: topKernel && topKernel.delta_us > 200 ? 'bad' : 'neutral' }
   ];
   document.getElementById('kpiGrid').innerHTML = cards.map(c =>
@@ -370,25 +370,36 @@ tbody tr:hover { background: var(--bg-hover); }
     return { ctx, w, h: cssH };
   }
 
-  function drawXLabels(ctx, runs, xOf, leftX, rightX, y, maxChars, cpIdx, textCol) {
+  function truncEllipsis(s, maxChars) {
+    if (!s || s.length <= maxChars) return s || '';
+    if (maxChars <= 1) return s.slice(0, maxChars);
+    return s.slice(0, maxChars - 1) + '…';
+  }
+
+  function fmtAxisMs(ms) {
+    if (Math.abs(ms) >= 10000) return (ms / 1000).toFixed(1) + 's';
+    return ms.toFixed(1) + 'ms';
+  }
+
+  function drawXLabels(ctx, runs, xOf, leftX, rightX, y, maxChars, cpIdx, cpColor, textCol, padPx) {
     const n = runs.length;
     if (!n) return;
     const placed = [];
-    const padPx = 10;
+    const gap = padPx || 14;
     const tryPlace = (idx, color) => {
-      const lbl = runs[idx].label.slice(0, maxChars);
+      const lbl = truncEllipsis(runs[idx].label, maxChars);
       const tw = ctx.measureText(lbl).width;
       const gx = xOf(idx);
       const lx = Math.max(leftX, Math.min(rightX - tw, gx - tw / 2));
       for (const box of placed) {
-        if (lx < box[1] + padPx && lx + tw > box[0] - padPx) return false;
+        if (lx < box[1] + gap && lx + tw > box[0] - gap) return false;
       }
       placed.push([lx, lx + tw]);
       ctx.fillStyle = color;
       ctx.fillText(lbl, lx, y);
       return true;
     };
-    if (cpIdx >= 0 && cpIdx < n) tryPlace(cpIdx, '#f43f5e');
+    if (cpIdx >= 0 && cpIdx < n) tryPlace(cpIdx, cpColor || '#f43f5e');
     tryPlace(0, textCol);
     if (n > 1) tryPlace(n - 1, textCol);
     const step = Math.max(1, Math.ceil(n / Math.max(2, Math.floor((rightX - leftX) / 96))));
@@ -434,32 +445,42 @@ tbody tr:hover { background: var(--bg-hover); }
       ctx.strokeStyle = gridCol; ctx.lineWidth = 1;
       ctx.beginPath(); ctx.moveTo(padL, gy); ctx.lineTo(w - padR, gy); ctx.stroke();
       ctx.fillStyle = '#38bdf8';
-      ctx.fillText(lv.toFixed(1) + 'ms', 6, gy + 4);
+      ctx.fillText(fmtAxisMs(lv), 6, gy + 4);
       ctx.fillStyle = '#10b981';
       ctx.fillText(Math.round(frac * 100) + '%', w - padR + 8, gy + 4);
     }
 
-    // X-axis run labels (collision-free)
-    drawXLabels(ctx, RUNS, xOf, padL, w - padR, h - 10, 13, (CP && CP.detected) ? CP.run_index : -1, textCol);
+    const cpIsImprovement = CP && CP.detected && CP.delta < 0;
+    const cpColor = cpIsImprovement ? '#10b981' : '#f43f5e';
+    const cpFill = cpIsImprovement ? 'rgba(16, 185, 129, 0.10)' : 'rgba(244, 63, 94, 0.10)';
+
+    // X-axis run labels (collision-free with generous 18px spacing)
+    drawXLabels(ctx, RUNS, xOf, padL, w - padR, h - 10, 13, (CP && CP.detected) ? CP.run_index : -1, cpColor, textCol, 18);
 
     // Change-point vertical marker
     if (CP && CP.detected && CP.run_index >= 0 && CP.run_index < n) {
       const cx = xOf(CP.run_index);
       ctx.save();
-      ctx.fillStyle = 'rgba(244, 63, 94, 0.10)';
+      ctx.fillStyle = cpFill;
       ctx.fillRect(cx, padT, w - padR - cx, plotH);
-      ctx.strokeStyle = '#f43f5e'; ctx.lineWidth = 2; ctx.setLineDash([5, 4]);
+      ctx.strokeStyle = cpColor; ctx.lineWidth = 2; ctx.setLineDash([5, 4]);
       ctx.beginPath(); ctx.moveTo(cx, padT); ctx.lineTo(cx, h - padB); ctx.stroke();
       ctx.setLineDash([]);
       const tag = 'CP: ' + CP.run_label + ' (' + fmtDeltaPct(CP.delta_pct, CP.delta_pct_na, CP.after_mean > 0) + ')';
       const tw = ctx.measureText(tag).width + 10;
       const tx = Math.max(padL + 2, Math.min(w - padR - tw - 2, cx - tw / 2));
-      ctx.fillStyle = '#f43f5e';
+      ctx.fillStyle = cpColor;
       ctx.fillRect(tx, 4, tw, 17);
       ctx.fillStyle = '#ffffff';
       ctx.fillText(tag, tx + 5, 16);
       ctx.restore();
     }
+
+    // Clip OLS trendline and data series strictly inside the plot box so extreme slopes never bleed into axes.
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(padL, padT, plotW, plotH);
+    ctx.clip();
 
     // OLS dashed trendline
     if (n >= 2 && isFinite(PRIM.slope_per_run) && isFinite(PRIM.intercept)) {
@@ -483,7 +504,7 @@ tbody tr:hover { background: var(--bg-hover); }
     ctx.stroke();
     ctx.restore();
 
-    // Primary Latency line + points
+    // Primary Latency line
     ctx.save();
     ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2.6;
     ctx.beginPath();
@@ -492,12 +513,17 @@ tbody tr:hover { background: var(--bg-hover); }
       if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
     });
     ctx.stroke();
+    ctx.restore();
+    ctx.restore(); // end clip
+
+    // Points drawn unclipped on border so edge dots stay crisp
+    ctx.save();
     vals.forEach((v, i) => {
       const px = xOf(i), py = yLat(v);
       const isCP = CP && CP.detected && i === CP.run_index;
       ctx.beginPath();
       ctx.arc(px, py, isCP ? 6 : 4.2, 0, Math.PI * 2);
-      ctx.fillStyle = isCP ? '#f43f5e' : '#38bdf8';
+      ctx.fillStyle = isCP ? cpColor : '#38bdf8';
       ctx.fill();
       ctx.strokeStyle = isLight ? '#ffffff' : '#0b101b'; ctx.lineWidth = 1.5; ctx.stroke();
       primHits.push({ x: px, y: py, idx: i, run: RUNS[i], val: v });
@@ -566,8 +592,12 @@ tbody tr:hover { background: var(--bg-hover); }
       }
     }
 
-    drawXLabels(ctx, RUNS, xOf, padL, w - padR, h - 10, 11, -1, textCol);
+    drawXLabels(ctx, RUNS, xOf, padL, w - padR, h - 10, 12, -1, null, textCol, 14);
 
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(padL, padT, plotW, plotH);
+    ctx.clip();
     if (VRAM) {
       ctx.save();
       ctx.strokeStyle = '#a78bfa'; ctx.lineWidth = 2.0; ctx.setLineDash([4, 3]);
@@ -588,6 +618,10 @@ tbody tr:hover { background: var(--bg-hover); }
       if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
     });
     ctx.stroke();
+    ctx.restore();
+    ctx.restore(); // end clip
+
+    ctx.save();
     idleVals.forEach((v, i) => {
       const px = xOf(i), py = yIdle(v);
       ctx.beginPath(); ctx.arc(px, py, 4, 0, Math.PI * 2);
@@ -640,9 +674,22 @@ tbody tr:hover { background: var(--bg-hover); }
 
   function renderSparkline(vals) {
     if (!vals || !vals.length) return '';
+    // Downsample to <= 40 buckets so 200+ run series stay compact and never explode DOM node count.
+    const maxBuckets = 40;
+    let sampled = vals;
+    if (vals.length > maxBuckets) {
+      sampled = [];
+      for (let b = 0; b < maxBuckets; b++) {
+        const start = Math.floor((b * vals.length) / maxBuckets);
+        const end = Math.max(start + 1, Math.floor(((b + 1) * vals.length) / maxBuckets));
+        let sum = 0;
+        for (let i = start; i < end; i++) sum += vals[i];
+        sampled.push(sum / (end - start));
+      }
+    }
     let mx = 0.001;
-    for (const v of vals) if (v > mx) mx = v;
-    return '<span class="spark-wrap">' + vals.map(v => {
+    for (const v of sampled) if (v > mx) mx = v;
+    return '<span class="spark-wrap">' + sampled.map(v => {
       const h = Math.max(2, Math.round((v / mx) * 18));
       return '<span class="spark-bar" style="height:' + h + 'px"></span>';
     }).join('') + '</span>';
@@ -653,28 +700,28 @@ tbody tr:hover { background: var(--bg-hover); }
       return {
         rows: TR.kernels || [],
         cols: [
-          { key: 'name', label: 'Kernel' },
-          { key: 'status', label: 'Status' },
+          { key: 'name', label: 'Kernel', csvFmt: v => v || '' },
+          { key: 'status', label: 'Status', csvFmt: v => v || '' },
           { key: 'values_us', label: 'Trend', rawHtml: true, fmt: v => renderSparkline(v) },
-          { key: 'first_us', label: 'First (ms)', num: true, fmt: v => (v/1000).toFixed(2) },
-          { key: 'latest_us', label: 'Latest (ms)', num: true, fmt: v => (v/1000).toFixed(2) },
-          { key: 'delta_us', label: 'Delta (ms)', num: true, fmt: v => (v>=0?'+':'') + (v/1000).toFixed(2) },
-          { key: 'delta_pct', label: 'Delta %', num: true, fmt: (v, r) => fmtDeltaPct(v, r.delta_pct_na, r.latest_us > 0) },
-          { key: 'r2', label: 'R²', num: true, fmt: v => Number(v||0).toFixed(2) }
+          { key: 'first_us', label: 'First (ms)', num: true, fmt: v => (v/1000).toFixed(2), csvFmt: v => (Number(v||0)/1000).toFixed(3) },
+          { key: 'latest_us', label: 'Latest (ms)', num: true, fmt: v => (v/1000).toFixed(2), csvFmt: v => (Number(v||0)/1000).toFixed(3) },
+          { key: 'delta_us', label: 'Delta (ms)', num: true, fmt: v => (v>=0?'+':'') + (v/1000).toFixed(2), csvFmt: v => (Number(v||0)/1000).toFixed(3) },
+          { key: 'delta_pct', label: 'Delta %', num: true, fmt: (v, r) => fmtDeltaPct(v, r.delta_pct_na, r.latest_us > 0), csvFmt: (v, r) => r.delta_pct_na ? (r.latest_us > 0 ? 'new' : 'N/A') : Number(v||0).toFixed(2) },
+          { key: 'r2', label: 'R²', num: true, fmt: v => Number(v||0).toFixed(2), csvFmt: v => Number(v||0).toFixed(4) }
         ]
       };
     }
     return {
       rows: RUNS,
       cols: [
-        { key: 'index', label: '#', num: true, fmt: (v, r) => '#' + (v + 1) + (CP && CP.detected && v === CP.run_index ? ' ★' : '') },
-        { key: 'label', label: 'Run / Commit' },
-        { key: 'primary_latency_us', label: 'Latency (ms)', num: true, fmt: v => (v/1000).toFixed(2) },
-        { key: 'active_gpu_pct', label: 'Active %', num: true, fmt: v => v.toFixed(1) + '%' },
-        { key: 'idle_pct', label: 'Idle %', num: true, fmt: v => v.toFixed(1) + '%' },
-        { key: 'sync_stall_us', label: 'Sync (ms)', num: true, fmt: v => (v/1000).toFixed(2) },
-        { key: 'peak_vram_bytes', label: 'Peak VRAM', num: true, fmt: v => fmtBytes(v) },
-        { key: 'source_type', label: 'Source' }
+        { key: 'index', label: '#', num: true, fmt: (v, r) => '#' + (v + 1) + (CP && CP.detected && v === CP.run_index ? ' ★' : ''), csvFmt: v => String(Number(v||0) + 1) },
+        { key: 'label', label: 'Run / Commit', csvFmt: v => v || '' },
+        { key: 'primary_latency_us', label: 'Latency (ms)', num: true, fmt: v => (v/1000).toFixed(2), csvFmt: v => (Number(v||0)/1000).toFixed(3) },
+        { key: 'active_gpu_pct', label: 'Active %', num: true, fmt: v => v.toFixed(1) + '%', csvFmt: v => Number(v||0).toFixed(2) },
+        { key: 'idle_pct', label: 'Idle %', num: true, fmt: v => v.toFixed(1) + '%', csvFmt: v => Number(v||0).toFixed(2) },
+        { key: 'sync_stall_us', label: 'Sync (ms)', num: true, fmt: v => (v/1000).toFixed(2), csvFmt: v => (Number(v||0)/1000).toFixed(3) },
+        { key: 'peak_vram_bytes', label: 'Peak VRAM (MiB)', num: true, fmt: v => fmtBytes(v), csvFmt: v => (Number(v||0)/1048576).toFixed(2) },
+        { key: 'source_type', label: 'Source', csvFmt: v => v || '' }
       ]
     };
   }
@@ -714,7 +761,9 @@ tbody tr:hover { background: var(--bg-hover); }
       document.getElementById('tableBody').innerHTML = '<tr><td colspan="' + spec.cols.length + '" class="empty-note">No matching rows.</td></tr>';
       return;
     }
-    document.getElementById('tableBody').innerHTML = rows.slice(0, 120).map(r => '<tr>' + spec.cols.map(c => {
+    // Never truncate Run-by-Run History; cap Kernels display at 120 rows with an explicit footer notice.
+    const visible = activeTab === 'kernels' ? rows.slice(0, 120) : rows;
+    let bodyHtml = visible.map(r => '<tr>' + spec.cols.map(c => {
       const v = r[c.key];
       if (c.rawHtml) return '<td>' + c.fmt(v, r) + '</td>';
       if (c.key === 'status') {
@@ -727,6 +776,11 @@ tbody tr:hover { background: var(--bg-hover); }
       }
       return '<td class="' + (c.num ? 'num' : '') + '">' + esc(txt) + '</td>';
     }).join('') + '</tr>').join('');
+    if (activeTab === 'kernels' && (visible.length < rows.length || (DATA.total_kernels && DATA.total_kernels > (TR.kernels || []).length))) {
+      const totalAll = Math.max(rows.length, DATA.total_kernels || 0);
+      bodyHtml += '<tr><td colspan="' + spec.cols.length + '" class="empty-note">Showing ' + visible.length + ' of ' + totalAll + ' kernels (use search filter or --format json for full dataset).</td></tr>';
+    }
+    document.getElementById('tableBody').innerHTML = bodyHtml;
   }
 
   let searchTimer = null;
@@ -739,7 +793,9 @@ tbody tr:hover { background: var(--bg-hover); }
     const spec = getTableSpec();
     const cols = spec.cols.filter(c => !c.rawHtml);
     const lines = [cols.map(c => csvSafeCell(c.label)).join(',')];
-    for (const r of lastRows) lines.push(cols.map(c => csvSafeCell(r[c.key])).join(','));
+    for (const r of lastRows) {
+      lines.push(cols.map(c => csvSafeCell(c.csvFmt ? c.csvFmt(r[c.key], r) : r[c.key])).join(','));
+    }
     const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');

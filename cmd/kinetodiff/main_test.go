@@ -376,7 +376,17 @@ func TestCLITrendCreepEndToEndGateAndCollisions(t *testing.T) {
 		t.Fatalf("expected exitOK (0) under relaxed trend gate, got %d (stderr=%s)", code, errBuf.String())
 	}
 
-	// 5. Invalid NaN gate flag & colliding output paths -> exitErr (2).
+	// 5. Invalid NaN gate flag & colliding output paths -> exitErr (2); --top caps HTML kernels.
+	errBuf.Reset()
+	topHTML := filepath.Join(dir, "trend_top1.html")
+	if code := run([]string{"trend", trendDir, "--top", "1", "--out-html", topHTML}, &out, &errBuf); code != exitOK {
+		t.Fatalf("trend --top 1 --out-html failed with code %d: %s", code, errBuf.String())
+	}
+	topData, _ := os.ReadFile(topHTML)
+	if !strings.Contains(string(topData), `"total_kernels":3`) {
+		t.Fatalf("expected --top 1 HTML to preserve total_kernels metadata")
+	}
+
 	errBuf.Reset()
 	if code := run([]string{"trend", trendDir, "--max-cumulative-regression-pct", "NaN"}, &out, &errBuf); code != exitErr {
 		t.Fatalf("expected exitErr (2) for NaN trend gate flag, got %d", code)

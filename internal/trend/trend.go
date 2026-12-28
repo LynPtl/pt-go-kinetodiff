@@ -2,7 +2,6 @@ package trend
 
 import (
 	"bufio"
-	"bytes"
 	"cmp"
 	"compress/gzip"
 	"encoding/json"
@@ -28,7 +27,7 @@ type discoveredFile struct {
 }
 
 // DiscoverInputs resolves directories, globs, or explicit ordered file paths into a chronological list.
-// Explicit arguments keep exact user order; directory and glob expansions sort lexicographically.
+// Explicit arguments keep exact user order; directory and glob expansions use natural numeric-aware sort.
 func DiscoverInputs(inputs []string) ([]discoveredFile, error) {
 	if len(inputs) == 0 {
 		return nil, fmt.Errorf("no input paths provided")
@@ -37,13 +36,13 @@ func DiscoverInputs(inputs []string) ([]discoveredFile, error) {
 	seenDirScan := make(map[string]struct{}, 16)
 
 	addIfNew := func(p string, fromDir bool) {
+		key := canonicalPathKey(p)
 		if fromDir {
-			key := canonicalPathKey(p)
 			if _, ok := seenDirScan[key]; ok {
 				return
 			}
-			seenDirScan[key] = struct{}{}
 		}
+		seenDirScan[key] = struct{}{}
 		out = append(out, discoveredFile{path: p, fromDirScan: fromDir})
 	}
 
@@ -66,7 +65,7 @@ func DiscoverInputs(inputs []string) ([]discoveredFile, error) {
 						dirFiles = append(dirFiles, full)
 					}
 				}
-				slices.Sort(dirFiles)
+				slices.SortFunc(dirFiles, naturalCompare)
 				for _, f := range dirFiles {
 					addIfNew(f, true)
 				}
@@ -84,10 +83,10 @@ func DiscoverInputs(inputs []string) ([]discoveredFile, error) {
 		if len(matches) == 0 {
 			return nil, fmt.Errorf("input path %q not found", raw)
 		}
-		slices.Sort(matches)
+		slices.SortFunc(matches, naturalCompare)
 		for _, m := range matches {
 			mfi, merr := os.Stat(m)
-			if merr == nil && !mfi.IsDir() {
+			if merr == nil && !mfi.IsDir() && isCandidateFile(m) {
 				addIfNew(m, true)
 			}
 		}
@@ -99,9 +98,57 @@ func DiscoverInputs(inputs []string) ([]discoveredFile, error) {
 	return out, nil
 }
 
+// naturalCompare performs deterministic natural numeric-aware ordering so run_2.json sorts
+// before run_10.json and pr_99 before pr_100, while keeping ISO dates & zero-padded names identical.
+func naturalCompare(a, b string) int {
+	ia, ib := 0, 0
+	na, nb := len(a), len(b)
+	for ia < na && ib < nb {
+		ca, cb := a[ia], b[ib]
+		aDig := ca >= '0' && ca <= '9'
+		bDig := cb >= '0' && cb <= '9'
+		if aDig && bDig {
+			ja := ia
+			for ja < na && a[ja] >= '0' && a[ja] <= '9' {
+				ja++
+			}
+			jb := ib
+			for jb < nb && b[jb] >= '0' && b[jb] <= '9' {
+				jb++
+			}
+			sa := ia
+			for sa < ja-1 && a[sa] == '0' {
+				sa++
+			}
+			sb := ib
+			for sb < jb-1 && b[sb] == '0' {
+				sb++
+			}
+			la, lb := ja-sa, jb-sb
+			if la != lb {
+				return cmp.Compare(la, lb)
+			}
+			if c := strings.Compare(a[sa:ja], b[sb:jb]); c != 0 {
+				return c
+			}
+			if (ja - ia) != (jb - ib) {
+				return cmp.Compare(ja-ia, jb-ib)
+			}
+			ia, ib = ja, jb
+			continue
+		}
+		if ca != cb {
+			return cmp.Compare(ca, cb)
+		}
+		ia++
+		ib++
+	}
+	return cmp.Compare(na-ia, nb-ib)
+}
+
 func isCandidateFile(name string) bool {
 	l := strings.ToLower(name)
-	return strings.HasSuffix(l, ".json") || strings.HasSuffix(l, ".json.gz") || strings.HasSuffix(l, ".gz")
+	return strings.HasSuffix(l, ".json") || strings.HasSuffix(l, ".json.gz")
 }
 
 func canonicalPathKey(p string) string {
@@ -282,62 +329,56 @@ func loadSingleRun(path string, opts Options) (*analyze.Report, string, error) {
 	return analyzed, "kineto_trace", nil
 }
 
-// tryLoadAnalyzeReportJSON peeks the file (supporting gzip) and returns (true, rep, nil)
-// if it is a kinetodiff analyze Report JSON document (contains "schema_version" and "temporal",
-// and does not contain "traceEvents").
+// tryLoadAnalyzeReportJSON inspects top-level JSON keys via a streaming decoder (supporting gzip
+// and arbitrary key ordering / >8 KiB metadata prefixes) and returns (true, rep, nil) if the file
+// is a kinetodiff analyze Report JSON document.
 func tryLoadAnalyzeReportJSON(path string, maxBytes int64) (bool, *analyze.Report, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return false, nil, err
-	}
-	defer f.Close()
-
-	br := bufio.NewReaderSize(f, 32*1024)
-	magic, err := br.Peek(2)
-	if err != nil && err != io.EOF {
-		return false, nil, err
-	}
-
-	var r io.Reader = br
-	var gzr *gzip.Reader
-	if len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
-		gzr, err = gzip.NewReader(br)
-		if err != nil {
-			return false, nil, nil // let parser handle malformed gzip
-		}
-		defer gzr.Close()
-		r = bufio.NewReaderSize(gzr, 32*1024)
-	}
-
-	head := make([]byte, 8192)
-	n, rerr := io.ReadFull(r, head)
-	if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
-		return false, nil, nil
-	}
-	head = head[:n]
-
-	trimmed := bytes.TrimSpace(head)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return false, nil, nil
-	}
-	// Quick heuristic: a kinetodiff analyze Report JSON has "schema_version" + "temporal" (and no "traceEvents").
-	if bytes.Contains(head, []byte(`"traceEvents"`)) {
-		return false, nil, nil
-	}
-	if !bytes.Contains(head, []byte(`"schema_version"`)) || !bytes.Contains(head, []byte(`"temporal"`)) {
-		return false, nil, nil
-	}
-	// Avoid misidentifying DiffReport or ClusterReport or TrendReport.
-	if bytes.Contains(head, []byte(`"baseline_name"`)) || bytes.Contains(head, []byte(`"cluster_name"`)) || bytes.Contains(head, []byte(`"series_name"`)) {
-		return false, nil, nil
-	}
-
 	if maxBytes <= 0 {
 		maxBytes = parser.DefaultMaxDecompressedBytes
 	}
-	fullReader := io.MultiReader(bytes.NewReader(head), r)
-	limited := io.LimitReader(fullReader, maxBytes+1)
-	data, err := io.ReadAll(limited)
+
+	openStream := func() (io.Reader, func(), error) {
+		f, err := os.Open(path)
+		if err != nil {
+			return nil, nil, err
+		}
+		br := bufio.NewReaderSize(f, 32*1024)
+		magic, err := br.Peek(2)
+		if err != nil && err != io.EOF {
+			f.Close()
+			return nil, nil, err
+		}
+		if len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+			gzr, gerr := gzip.NewReader(br)
+			if gerr != nil {
+				f.Close()
+				return nil, nil, nil // let parser handle malformed gzip
+			}
+			return io.LimitReader(bufio.NewReaderSize(gzr, 32*1024), maxBytes+1), func() {
+				gzr.Close()
+				f.Close()
+			}, nil
+		}
+		return io.LimitReader(br, maxBytes+1), func() { f.Close() }, nil
+	}
+
+	r, cleanup, err := openStream()
+	if err != nil || r == nil {
+		return false, nil, err
+	}
+	isAnalyzeReport := inspectTopLevelAnalyzeReport(r)
+	cleanup()
+	if !isAnalyzeReport {
+		return false, nil, nil
+	}
+
+	r2, cleanup2, err := openStream()
+	if err != nil || r2 == nil {
+		return false, nil, err
+	}
+	defer cleanup2()
+
+	data, err := io.ReadAll(r2)
 	if err != nil {
 		return false, nil, err
 	}
@@ -356,6 +397,72 @@ func tryLoadAnalyzeReportJSON(path string, maxBytes int64) (bool, *analyze.Repor
 		rep.TraceName = filepath.Base(path)
 	}
 	return true, &rep, nil
+}
+
+// inspectTopLevelAnalyzeReport streams top-level JSON object keys without materializing nested subtrees.
+func inspectTopLevelAnalyzeReport(r io.Reader) bool {
+	dec := json.NewDecoder(r)
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok || delim != '{' {
+		return false
+	}
+	var hasSchemaVersion, hasTemporal bool
+	for dec.More() {
+		ktok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		key, ok := ktok.(string)
+		if !ok {
+			return false
+		}
+		switch key {
+		case "traceEvents", "baseline_name", "cluster_name", "series_name":
+			return false
+		case "schema_version":
+			hasSchemaVersion = true
+		case "temporal":
+			hasTemporal = true
+		}
+		if err := skipJSONValue(dec); err != nil {
+			return false
+		}
+	}
+	return hasSchemaVersion && hasTemporal
+}
+
+func skipJSONValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	d, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	if d != '{' && d != '[' {
+		return fmt.Errorf("unexpected delimiter %v", d)
+	}
+	depth := 1
+	for depth > 0 {
+		t, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if dd, ok := t.(json.Delim); ok {
+			switch dd {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+			}
+		}
+	}
+	return nil
 }
 
 func isNonTraceOrReportDirErr(err error) bool {
@@ -383,47 +490,98 @@ func AnalyzeReports(seriesName string, inputs []RunInput, opts Options) *TrendRe
 	}
 
 	// Determine a consistent primary latency metric across ALL runs:
-	// Prefer MeanStepUs when every run has ProfilerStep#* data; else GPUWindowUs when any run has GPU; else WallTimeUs.
+	// Prefer MeanStepUs when every run has ProfilerStep#* data; else GPUWindowUs ONLY when every run has GPU; else WallTimeUs.
 	allHaveSteps := true
+	anyHasSteps := false
+	allHaveGPU := true
 	anyHasGPU := false
-	anyHasMemory := false
-	anyHasComm := false
-	anyHasRoofline := false
+	memCount := 0
+	commCount := 0
+	roofCount := 0
+	minStepCount, maxStepCount := math.MaxInt, 0
 	for _, inp := range inputs {
 		r := inp.Report
 		if r == nil {
 			allHaveSteps = false
+			allHaveGPU = false
 			continue
 		}
-		if !r.Steps.HasSteps || r.Steps.MeanStepUs <= 0 {
+		if r.Steps.HasSteps && r.Steps.MeanStepUs > 0 {
+			anyHasSteps = true
+			if r.Steps.StepCount < minStepCount {
+				minStepCount = r.Steps.StepCount
+			}
+			if r.Steps.StepCount > maxStepCount {
+				maxStepCount = r.Steps.StepCount
+			}
+		} else {
 			allHaveSteps = false
 		}
 		if r.GPUWindowUs > 0 {
 			anyHasGPU = true
+		} else {
+			allHaveGPU = false
 		}
 		if r.Memory.HasMemoryEvents && r.Memory.PeakAllocatedBytes > 0 {
-			anyHasMemory = true
+			memCount++
 		}
 		if r.Temporal.HasComm {
-			anyHasComm = true
+			commCount++
 		}
 		if r.Roofline.HasRoofline {
-			anyHasRoofline = true
+			roofCount++
 		}
 	}
+	anyHasMemory := memCount > 0
+	anyHasComm := commCount > 0
+	anyHasRoofline := roofCount > 0
 
 	if allHaveSteps {
 		tr.PrimaryMetricID = "mean_step"
 		tr.PrimaryMetricName = "Mean Step Latency"
 		tr.PrimaryMetricUnit = "ms"
-	} else if anyHasGPU {
+		if minStepCount != maxStepCount {
+			tr.Warnings = append(tr.Warnings, fmt.Sprintf("Step counts vary across runs (%d to %d steps); per-kernel trends normalized to per-step duration", minStepCount, maxStepCount))
+		}
+	} else if allHaveGPU && anyHasGPU {
 		tr.PrimaryMetricID = "gpu_window"
 		tr.PrimaryMetricName = "GPU Execution Window"
 		tr.PrimaryMetricUnit = "ms"
+		if anyHasSteps {
+			tr.Warnings = append(tr.Warnings, "ProfilerStep#* markers present on only a subset of runs; falling back to gpu_window as primary latency metric")
+		}
 	} else {
 		tr.PrimaryMetricID = "wall_time"
 		tr.PrimaryMetricName = "Trace Wall Time"
 		tr.PrimaryMetricUnit = "ms"
+		if anyHasGPU && !allHaveGPU {
+			tr.Warnings = append(tr.Warnings, "Mixed CPU-only and GPU runs detected; falling back to wall_time as primary latency metric")
+		}
+	}
+	if memCount > 0 && memCount < len(inputs) {
+		tr.Warnings = append(tr.Warnings, fmt.Sprintf("Peak VRAM memory events present on only %d/%d runs; uninstrumented runs report 0 MiB", memCount, len(inputs)))
+	}
+	if commCount > 0 && commCount < len(inputs) {
+		tr.Warnings = append(tr.Warnings, fmt.Sprintf("Collective communication events present on only %d/%d runs", commCount, len(inputs)))
+	}
+	if roofCount > 0 && roofCount < len(inputs) {
+		tr.Warnings = append(tr.Warnings, fmt.Sprintf("Hardware Roofline metrics present on only %d/%d runs", roofCount, len(inputs)))
+	}
+
+	seenLabels := make(map[string]int, len(inputs))
+	dupLabels := make([]string, 0)
+	for i, inp := range inputs {
+		lbl := strings.TrimSpace(inp.Label)
+		if lbl == "" {
+			lbl = fmt.Sprintf("run_%02d", i+1)
+		}
+		seenLabels[lbl]++
+		if seenLabels[lbl] == 2 {
+			dupLabels = append(dupLabels, lbl)
+		}
+	}
+	if len(dupLabels) > 0 {
+		tr.Warnings = append(tr.Warnings, fmt.Sprintf("Duplicate run labels detected (%s); provide distinct --labels for unambiguous commit attribution", strings.Join(dupLabels, ", ")))
 	}
 
 	runs := make([]RunPoint, 0, len(inputs))
@@ -533,11 +691,12 @@ func AnalyzeReports(seriesName string, inputs []RunInput, opts Options) *TrendRe
 		addMetric("roofline_mfu_pct", "Roofline MFU", "%", true, mfuPct, 2.0)
 	}
 
-	// Build per-kernel longitudinal tracker.
-	tr.Kernels = buildKernelTrends(inputs, opts.NormalizeKernels)
+	// Build per-kernel longitudinal tracker (normalize per-step when primary metric is mean_step).
+	tr.Kernels = buildKernelTrends(inputs, opts.NormalizeKernels, tr.PrimaryMetricID == "mean_step")
 
-	// Select primary change-point: prefer primary latency change-point, else sync/idle change-point.
-	if primaryMT.ChangePoint != nil && primaryMT.ChangePoint.Detected {
+	// Select primary change-point: prefer regressive change-points (primary > 0, then sync > 0.5, then idle > 1.5),
+	// falling back to an improving primary change-point only if no regressive change-point exists.
+	if primaryMT.ChangePoint != nil && primaryMT.ChangePoint.Detected && primaryMT.ChangePoint.Delta > 0 {
 		cp := *primaryMT.ChangePoint
 		cp.TopCulprits = findChangePointCulprits(tr.Kernels, cp.RunIndex, cp.Delta*1000.0)
 		tr.PrimaryChangePoint = &cp
@@ -552,6 +711,12 @@ func AnalyzeReports(seriesName string, inputs []RunInput, opts Options) *TrendRe
 		cp := *idleMT.ChangePoint
 		cp.TopCulprits = findChangePointCulprits(tr.Kernels, cp.RunIndex, 0)
 		tr.PrimaryChangePoint = &cp
+	} else if primaryMT.ChangePoint != nil && primaryMT.ChangePoint.Detected {
+		cp := *primaryMT.ChangePoint
+		tr.PrimaryChangePoint = &cp
+		primaryMT.ChangePoint = &cp
+		tr.Metrics["primary_latency"] = primaryMT
+		tr.MetricList[0] = primaryMT
 	}
 
 	// Automated longitudinal root-cause findings.
@@ -672,6 +837,11 @@ func olsLinear(vals []float64) (float64, float64, float64, float64) {
 	slope := sxy / sxx
 	intercept := yMean - slope*xMean
 
+	// With n < 3 there are 0 residual degrees of freedom (df = n - 2 = 0), so R^2 is undefined (return 0).
+	if n < 3 {
+		return sanitizeFloat(slope), sanitizeFloat(intercept), 0, 0
+	}
+
 	var sse float64
 	for i, y := range vals {
 		pred := intercept + slope*float64(i)
@@ -692,7 +862,7 @@ func olsLinear(vals []float64) (float64, float64, float64, float64) {
 // maximizing variance reduction, while rejecting smooth linear ramps where OLS already fits better.
 func detectChangePoint(metricID string, vals []float64, runs []RunPoint, minAbsShift, sseLin, r2 float64) *ChangePoint {
 	n := len(vals)
-	if n < 3 {
+	if n < 4 {
 		return nil
 	}
 
@@ -706,7 +876,7 @@ func detectChangePoint(metricID string, vals []float64, runs []RunPoint, minAbsS
 		d := v - totalMean
 		sseTotal += d * d
 	}
-	if sseTotal <= 1e-12 {
+	if math.IsNaN(sseTotal) || math.IsInf(sseTotal, 0) || sseTotal <= 1e-12 {
 		return nil
 	}
 
@@ -736,7 +906,7 @@ func detectChangePoint(metricID string, vals []float64, runs []RunPoint, minAbsS
 			rSSE += d * d
 		}
 		splitSSE := lSSE + rSSE
-		if splitSSE < bestSSE-1e-9 {
+		if !math.IsNaN(splitSSE) && !math.IsInf(splitSSE, 0) && splitSSE < bestSSE-1e-9 {
 			bestSSE = splitSSE
 			bestK = k
 			bestLeftMean = lMean
@@ -744,14 +914,14 @@ func detectChangePoint(metricID string, vals []float64, runs []RunPoint, minAbsS
 		}
 	}
 
-	if bestK < 1 {
+	if bestK < 1 || math.IsNaN(bestSSE) || math.IsInf(bestSSE, 0) {
 		return nil
 	}
 
 	vrPct := (sseTotal - bestSSE) / sseTotal * 100.0
 	delta := bestRightMean - bestLeftMean
 	absDelta := math.Abs(delta)
-	if absDelta < minAbsShift {
+	if math.IsNaN(absDelta) || math.IsInf(absDelta, 0) || absDelta < minAbsShift {
 		return nil
 	}
 
@@ -763,15 +933,15 @@ func detectChangePoint(metricID string, vals []float64, runs []RunPoint, minAbsS
 		deltaPctNA = true
 	}
 
-	// Require strong variance reduction (>= 65%) and meaningful relative shift (>= 5% or zero-base jump).
-	if vrPct < 65.0 || (!deltaPctNA && math.Abs(deltaPct) < 5.0) {
+	// Require strong finite variance reduction (>= 65%) and meaningful relative shift (>= 5% or zero-base jump).
+	if math.IsNaN(vrPct) || math.IsInf(vrPct, 0) || !(vrPct >= 65.0) || (!deltaPctNA && !(math.Abs(deltaPct) >= 5.0)) {
 		return nil
 	}
 
 	// Distinguish a genuine step change-point from a smooth pure linear ramp:
 	// On a pure linear ramp [100, 102, 104, ...], sseLin == 0 while bestSSE > 0.
 	// Require the two-segment step model to fit strictly better than OLS linear trend!
-	if n >= 4 && r2 >= 0.92 && bestSSE >= sseLin*0.90 {
+	if r2 >= 0.92 && bestSSE >= sseLin*0.90 {
 		return nil
 	}
 
@@ -785,7 +955,7 @@ func detectChangePoint(metricID string, vals []float64, runs []RunPoint, minAbsS
 			effectSize = 10.0 // exact step function with zero intra-segment noise
 		}
 	}
-	if effectSize < 1.5 {
+	if math.IsNaN(effectSize) || math.IsInf(effectSize, 0) || !(effectSize >= 1.5) {
 		return nil
 	}
 
@@ -809,7 +979,7 @@ func detectChangePoint(metricID string, vals []float64, runs []RunPoint, minAbsS
 	}
 }
 
-func buildKernelTrends(inputs []RunInput, normalize bool) []KernelTrend {
+func buildKernelTrends(inputs []RunInput, normalize, perStep bool) []KernelTrend {
 	n := len(inputs)
 	type kAcc struct {
 		name  string
@@ -821,6 +991,10 @@ func buildKernelTrends(inputs []RunInput, normalize bool) []KernelTrend {
 	for runIdx, inp := range inputs {
 		if inp.Report == nil {
 			continue
+		}
+		stepDiv := 1.0
+		if perStep && inp.Report.Steps.HasSteps && inp.Report.Steps.StepCount > 0 {
+			stepDiv = float64(inp.Report.Steps.StepCount)
 		}
 		for _, k := range inp.Report.Kernels {
 			name := k.Name
@@ -836,7 +1010,7 @@ func buildKernelTrends(inputs []RunInput, normalize bool) []KernelTrend {
 				}
 				m[name] = a
 			}
-			a.vals[runIdx] += k.TotalUs
+			a.vals[runIdx] += k.TotalUs / stepDiv
 		}
 	}
 
@@ -872,7 +1046,7 @@ func buildKernelTrends(inputs []RunInput, normalize bool) []KernelTrend {
 		case firstUs > 100.0 && latestUs == 0:
 			status = "removed"
 		case deltaUs >= 200.0 && (deltaPctNA || deltaPct >= 5.0):
-			if r2 >= 0.65 {
+			if n >= 3 && r2 >= 0.65 {
 				status = "creeping"
 			} else {
 				status = "jumped"
@@ -1013,27 +1187,42 @@ func diagnoseTrend(tr *TrendReport) []analyze.Finding {
 			Metric:         fmt.Sprintf("%s @ %s (VR %.0f%%)", deltaStr, cp.RunLabel, cp.VarianceReductionPct),
 			Summary:        fmt.Sprintf("A statistically significant step-function regression in %s occurred starting at run #%d (%s).", cpMetricName, cp.RunIndex+1, cp.RunLabel),
 			Evidence:       ev,
-			Recommendation: fmt.Sprintf("Run `kinetodiff diff` comparing %s against %s to pinpoint exact kernels, CPU ops, or sync calls introduced at this commit.", tr.Runs[max(0, cp.RunIndex-1)].Label, cp.RunLabel),
+			Recommendation: fmt.Sprintf("Run kinetodiff diff comparing %s against %s to pinpoint exact kernels, CPU ops, or sync calls introduced at this commit.", tr.Runs[max(0, cp.RunIndex-1)].Label, cp.RunLabel),
 		})
 	}
 
-	// 2. Monotonic Performance Creep ("death by a thousand cuts")
-	if prim.CumulativeDelta > 0 && (prim.CumulativePct >= 8.0 || prim.CumulativePctNA) && prim.R2 >= 0.65 {
+	fmtPctStr := func(pct float64, na bool, latestPos bool) string {
+		if na {
+			if latestPos {
+				return "from 0"
+			}
+			return "N/A"
+		}
+		return fmt.Sprintf("%+.1f%%", pct)
+	}
+
+	// 2. Monotonic Performance Creep ("death by a thousand cuts") — requires >= 3 runs so R^2 has df >= 1.
+	if tr.RunCount >= 3 && prim.CumulativeDelta > 0 && (prim.CumulativePct >= 8.0 || prim.CumulativePctNA) && prim.R2 >= 0.65 {
 		sev := analyze.SeverityWarn
-		if prim.CumulativePct >= 15.0 || prim.SlopePctPerRun >= 2.5 {
+		if prim.CumulativePctNA || prim.CumulativePct >= 15.0 || prim.SlopePctPerRun >= 2.5 {
 			sev = analyze.SeverityCritical
 		}
+		primPctLabel := fmtPctStr(prim.CumulativePct, prim.CumulativePctNA, prim.Latest > 0)
 		ev := []string{
-			fmt.Sprintf("%s drifted from %.2f %s (%s) to %.2f %s (%s): +%.1f%% cumulative",
-				prim.Name, prim.First, prim.Unit, tr.Runs[0].Label, prim.Latest, prim.Unit, tr.Runs[len(tr.Runs)-1].Label, prim.CumulativePct),
+			fmt.Sprintf("%s drifted from %.2f %s (%s) to %.2f %s (%s): %s cumulative",
+				prim.Name, prim.First, prim.Unit, tr.Runs[0].Label, prim.Latest, prim.Unit, tr.Runs[len(tr.Runs)-1].Label, primPctLabel),
 			fmt.Sprintf("OLS slope: %+.2f %s/run (%+.2f%%/run), goodness-of-fit R^2 = %.2f across %d runs",
 				prim.SlopePerRun, prim.Unit, prim.SlopePctPerRun, prim.R2, tr.RunCount),
 		}
-		for i := 0; i < len(tr.Kernels) && i < 3; i++ {
-			k := tr.Kernels[i]
+		emitted := 0
+		for _, k := range tr.Kernels {
 			if k.DeltaUs > 200.0 {
 				ev = append(ev, fmt.Sprintf("Creeping kernel %s: %.2f -> %.2f ms (+%.2f ms, R^2=%.2f)",
 					shortName(k.Name, 48), k.FirstUs/1000.0, k.LatestUs/1000.0, k.DeltaUs/1000.0, k.R2))
+				emitted++
+				if emitted >= 3 {
+					break
+				}
 			}
 		}
 		findings = append(findings, analyze.Finding{
@@ -1041,35 +1230,36 @@ func diagnoseTrend(tr *TrendReport) []analyze.Finding {
 			Severity:       sev,
 			Category:       "Longitudinal Creep",
 			Title:          "Systematic Performance Creep Detected Across Runs",
-			Metric:         fmt.Sprintf("+%.1f%% cumulative (%+.2f%%/run, R^2=%.2f)", prim.CumulativePct, prim.SlopePctPerRun, prim.R2),
+			Metric:         fmt.Sprintf("%s cumulative (%+.2f%%/run, R^2=%.2f)", primPctLabel, prim.SlopePctPerRun, prim.R2),
 			Summary:        fmt.Sprintf("%s shows sustained monotonic upward drift across %d runs—the classic death-by-a-thousand-cuts pattern missed by single-PR diff gates.", prim.Name, tr.RunCount),
 			Evidence:       ev,
-			Recommendation: "Enforce longitudinal CI budgets (`kinetodiff trend --max-cumulative-regression-pct` and `--max-slope-pct-per-run`), inspect creeping kernels above, and audit recent compiler/kernel/dataloader changes.",
+			Recommendation: "Enforce longitudinal CI budgets (kinetodiff trend --max-cumulative-regression-pct and --max-slope-pct-per-run), inspect creeping kernels above, and audit recent compiler, kernel, or dataloader changes.",
 		})
 	}
 
 	// 3. Peak VRAM Creep
-	if hasVRAM && vram.CumulativeDelta >= 32.0 && (vram.CumulativePct >= 10.0 || vram.CumulativePctNA) && (vram.R2 >= 0.60 || vram.CumulativePct >= 20.0) {
+	if hasVRAM && vram.CumulativeDelta >= 32.0 && (vram.CumulativePct >= 10.0 || vram.CumulativePctNA) && ((tr.RunCount >= 3 && vram.R2 >= 0.60) || vram.CumulativePct >= 20.0 || vram.CumulativePctNA) {
 		sev := analyze.SeverityWarn
-		if vram.CumulativePct >= 25.0 {
+		if vram.CumulativePctNA || vram.CumulativePct >= 25.0 {
 			sev = analyze.SeverityCritical
 		}
+		vramPctLabel := fmtPctStr(vram.CumulativePct, vram.CumulativePctNA, vram.Latest > 0)
 		findings = append(findings, analyze.Finding{
 			ID:       "vram_creep",
 			Severity: sev,
 			Category: "Memory Creep",
 			Title:    "Sustained Peak Allocated VRAM Growth Across Runs",
-			Metric:   fmt.Sprintf("+%.1f MiB (+%.1f%%, R^2=%.2f)", vram.CumulativeDelta, vram.CumulativePct, vram.R2),
+			Metric:   fmt.Sprintf("+%.1f MiB (%s, R^2=%.2f)", vram.CumulativeDelta, vramPctLabel, vram.R2),
 			Summary:  fmt.Sprintf("Peak allocated GPU memory grew from %.1f MiB (%s) to %.1f MiB (%s), increasing OOM risk on larger batches.", vram.First, tr.Runs[0].Label, vram.Latest, tr.Runs[len(tr.Runs)-1].Label),
 			Evidence: []string{
 				fmt.Sprintf("OLS VRAM slope: %+.1f MiB/run (%+.2f%%/run)", vram.SlopePerRun, vram.SlopePctPerRun),
 			},
-			Recommendation: "Check new intermediate activation tensors, widened model buffers, disabled activation checkpointing, or allocator fragmentation growth (`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`).",
+			Recommendation: "Check new intermediate activation tensors, widened model buffers, disabled activation checkpointing, or allocator fragmentation growth (PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True).",
 		})
 	}
 
 	// 4. GPU Idle / Bubble & Sync Stall Drift
-	if idle.CumulativeDelta >= 3.0 || (syncMT.CumulativeDelta >= 2.0 && (syncMT.R2 >= 0.55 || syncMT.ChangePoint != nil)) {
+	if idle.CumulativeDelta >= 3.0 || (syncMT.CumulativeDelta >= 2.0 && ((tr.RunCount >= 3 && syncMT.R2 >= 0.55) || syncMT.ChangePoint != nil)) {
 		sev := analyze.SeverityWarn
 		if idle.CumulativeDelta >= 8.0 || syncMT.CumulativeDelta >= 10.0 {
 			sev = analyze.SeverityCritical
@@ -1084,7 +1274,7 @@ func diagnoseTrend(tr *TrendReport) []analyze.Finding {
 			Evidence: []string{
 				fmt.Sprintf("Idle OLS slope: %+.2f pp/run (R^2=%.2f); Sync OLS slope: %+.2f ms/run (R^2=%.2f)", idle.SlopePerRun, idle.R2, syncMT.SlopePerRun, syncMT.R2),
 			},
-			Recommendation: "Audit recently introduced `.item()`, `.cpu()`, logging/telemetry hooks, or Python host overhead starving the CUDA launch queue.",
+			Recommendation: "Audit recently introduced .item(), .cpu(), logging/telemetry hooks, or Python host overhead starving the CUDA launch queue.",
 		})
 	}
 
@@ -1097,16 +1287,17 @@ func diagnoseTrend(tr *TrendReport) []analyze.Finding {
 		}
 	}
 	if !hasProblem {
-		summary := fmt.Sprintf("%s remained stable or improved from %.2f %s to %.2f %s (%+.1f%%) across %d runs.",
-			prim.Name, prim.First, prim.Unit, prim.Latest, prim.Unit, prim.CumulativePct, tr.RunCount)
+		primPctLabel := fmtPctStr(prim.CumulativePct, prim.CumulativePctNA, prim.Latest > 0)
+		summary := fmt.Sprintf("%s remained stable or improved from %.2f %s to %.2f %s (%s) across %d runs.",
+			prim.Name, prim.First, prim.Unit, prim.Latest, prim.Unit, primPctLabel, tr.RunCount)
 		findings = append(findings, analyze.Finding{
 			ID:             "trend_stable",
 			Severity:       analyze.SeverityInfo,
 			Category:       "Longitudinal Health",
 			Title:          "Stable or Improving Longitudinal Performance Trend",
-			Metric:         fmt.Sprintf("%+.1f%% over %d runs (slope %+.2f%%/run)", prim.CumulativePct, tr.RunCount, prim.SlopePctPerRun),
+			Metric:         fmt.Sprintf("%s over %d runs (slope %+.2f%%/run)", primPctLabel, tr.RunCount, prim.SlopePctPerRun),
 			Summary:        summary,
-			Recommendation: "Continue archiving `kinetodiff analyze --format json` snapshots per merge commit to catch future subtle creep early.",
+			Recommendation: "Continue archiving kinetodiff analyze --format json snapshots per merge commit to catch future subtle creep early.",
 		})
 	}
 
