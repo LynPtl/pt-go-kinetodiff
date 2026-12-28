@@ -189,6 +189,229 @@ func TestParseInvalidRootFails(t *testing.T) {
 	if _, err := ParseReader(strings.NewReader("not json at all")); err == nil {
 		t.Fatalf("expected error on invalid input")
 	}
+	// P1-11 Repro #9: JSON object lacking traceEvents must fail rather than exiting 0 with empty trace.
+	if _, err := ParseReader(strings.NewReader(`{"hello":"world"}`)); err == nil {
+		t.Fatalf("expected error on root JSON object missing traceEvents")
+	}
+	if _, err := ParseReader(strings.NewReader(`{}`)); err == nil {
+		t.Fatalf("expected error on empty root JSON object")
+	}
+}
+
+func TestUTF16SurrogatesAnd256KiBBoundary(t *testing.T) {
+	// P0-4 Repro #4: lone high surrogate must NOT swallow following \u0041 or valid emoji pair.
+	raw := `{"traceEvents":[
+		{"ph":"X","cat":"cpu_op","name":"prefix\uD800\u0041suffix","pid":1,"tid":1,"ts":1,"dur":1},
+		{"ph":"X","cat":"cpu_op","name":"lead\uD800\uD83D\uDE00tail","pid":1,"tid":1,"ts":2,"dur":1},
+		{"ph":"X","cat":"cpu_op","name":"low\uDC00\u0042end","pid":1,"tid":1,"ts":3,"dur":1},
+		{"ph":"X","cat":"cpu_op","name":"valid\uD83D\uDE00ok","pid":1,"tid":1,"ts":4,"dur":1}
+	]}`
+	tr, err := ParseReader(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("ParseReader surrogate test failed: %v", err)
+	}
+	if len(tr.Events) != 4 {
+		t.Fatalf("expected 4 events, got %d", len(tr.Events))
+	}
+	want := []string{
+		"prefix\uFFFDAsuffix",
+		"lead\uFFFD\U0001F600tail",
+		"low\uFFFDBend",
+		"valid\U0001F600ok",
+	}
+	for i, w := range want {
+		if got := tr.EventName(tr.Events[i]); got != w {
+			t.Errorf("event %d name = %q, want %q", i, got, w)
+		}
+	}
+
+	// P0-4: exact 256 KiB buffer boundary right between '\\' and '"' after a lone high surrogate!
+	// Construct prefix so that '\\' of '\"' lands at exact byte index scannerBufSize-1 (262143).
+	prefixHead := `{"traceEvents":[{"ph":"X","cat":"cpu_op","name":"`
+	surrogate := `\uD800`
+	// Target: len(prefixHead) + padLen + len(surrogate) == scannerBufSize - 1
+	// so the '\\' of '\"' is at index scannerBufSize-1 and '"' is at index scannerBufSize (triggers refill).
+	padLen := (scannerBufSize - 1) - len(prefixHead) - len(surrogate)
+	var sb strings.Builder
+	sb.Grow(scannerBufSize + 256)
+	sb.WriteString(prefixHead)
+	sb.WriteString(strings.Repeat("a", padLen))
+	sb.WriteString(surrogate)
+	sb.WriteString(`\"after","pid":1,"tid":1,"ts":10,"dur":5}]}`)
+
+	tr2, err := ParseReader(strings.NewReader(sb.String()))
+	if err != nil {
+		t.Fatalf("256 KiB boundary surrogate escape failed: %v", err)
+	}
+	if len(tr2.Events) != 1 {
+		t.Fatalf("expected 1 event across 256 KiB boundary, got %d", len(tr2.Events))
+	}
+	gotName := tr2.EventName(tr2.Events[0])
+	wantSuffix := "\uFFFD\"after"
+	if !strings.HasSuffix(gotName, wantSuffix) {
+		t.Fatalf("256 KiB boundary name suffix = %q, want suffix %q", gotName[len(gotName)-16:], wantSuffix)
+	}
+}
+
+func TestParse64BitIntegersNoFloatCollision(t *testing.T) {
+	// P0-6 Repro #12: 9223372036854775807 vs 9223372036854775800 must NOT collide via float64 rounding.
+	raw := `{"baseTimeNanoseconds":9223372036854775807,"traceEvents":[
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":10,"dur":5,"args":{"correlation":9223372036854775807,"External id":-9223372036854775808}},
+		{"ph":"X","cat":"kernel","name":"k_diff","pid":0,"tid":7,"ts":20,"dur":10,"args":{"correlation":9223372036854775800,"device":0,"stream":7}}
+	]}`
+	tr, err := ParseReader(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("ParseReader 64-bit int test failed: %v", err)
+	}
+	if tr.BaseTimeNS != 9223372036854775807 {
+		t.Fatalf("BaseTimeNS = %d, want MaxInt64", tr.BaseTimeNS)
+	}
+	if len(tr.Events) != 2 {
+		t.Fatalf("expected 2 events, got %d", len(tr.Events))
+	}
+	if tr.Events[0].Correlation != 9223372036854775807 {
+		t.Fatalf("ev0 correlation = %d, want 9223372036854775807", tr.Events[0].Correlation)
+	}
+	if tr.Events[0].ExternalID != -9223372036854775808 {
+		t.Fatalf("ev0 external_id = %d, want MinInt64", tr.Events[0].ExternalID)
+	}
+	if tr.Events[1].Correlation != 9223372036854775800 {
+		t.Fatalf("ev1 correlation = %d, want 9223372036854775800", tr.Events[1].Correlation)
+	}
+	if tr.Events[0].Correlation == tr.Events[1].Correlation {
+		t.Fatalf("64-bit correlation IDs collided!")
+	}
+}
+
+func TestUnexpectedFieldTypesDoNotTruncateTrace(t *testing.T) {
+	// P0-7 Repro #7: non-numeric args.stream="default", args.device="cpu", cat:null must NOT drop subsequent events.
+	raw := `{"traceEvents":[
+		{"ph":"X","cat":"kernel","name":"k1","pid":0,"tid":7,"ts":10,"dur":5,"args":{"device":0,"stream":7}},
+		{"ph":"X","cat":null,"name":"k2","pid":0,"tid":7,"ts":20,"dur":5,"args":{"device":"cpu","stream":"default","name":123}},
+		{"ph":"X","cat":"kernel","name":"k3","pid":0,"tid":7,"ts":30,"dur":5,"args":{"device":0,"stream":7}}
+	]}`
+	tr, err := ParseReader(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("ParseReader unexpected field types failed: %v", err)
+	}
+	if tr.Stats.TruncatedTail {
+		t.Fatalf("unexpected TruncatedTail=true on valid trace with non-numeric args")
+	}
+	if len(tr.Events) != 3 {
+		t.Fatalf("expected all 3 events preserved, got %d", len(tr.Events))
+	}
+	if tr.EventName(tr.Events[2]) != "k3" {
+		t.Fatalf("expected 3rd event k3, got %q", tr.EventName(tr.Events[2]))
+	}
+
+	// True syntax error mid-stream must return an error, not silently mark truncated!
+	badSyntax := `{"traceEvents":[
+		{"ph":"X","cat":"kernel","name":"k1","pid":0,"tid":7,"ts":10,"dur":5},
+		NOT_VALID_JSON
+	]}`
+	if _, err := ParseReader(strings.NewReader(badSyntax)); err == nil {
+		t.Fatalf("expected error on mid-stream syntax error instead of silent truncation")
+	}
+}
+
+func TestNonFiniteTimestampOverflowGuarded(t *testing.T) {
+	// P0-8 Repro #3: ts=1e308, dur=1e308 overflows ev.TS+ev.Dur to +Inf and must be rejected/guarded.
+	raw := `{"traceEvents":[
+		{"ph":"X","cat":"kernel","name":"k_inf","pid":0,"tid":7,"ts":1e308,"dur":1e308,"args":{"device":0,"stream":7}},
+		{"ph":"X","cat":"kernel","name":"k_ok","pid":0,"tid":7,"ts":100,"dur":50,"args":{"device":0,"stream":7}}
+	]}`
+	tr, err := ParseReader(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("ParseReader non-finite guard failed: %v", err)
+	}
+	if len(tr.Events) != 1 || tr.EventName(tr.Events[0]) != "k_ok" {
+		t.Fatalf("expected only finite event k_ok, got %d events", len(tr.Events))
+	}
+	if len(tr.Stats.Warnings) == 0 {
+		t.Fatalf("expected warning for skipped non-finite event")
+	}
+}
+
+func TestParseSafetyLimitsGzipBombAndTokenCaps(t *testing.T) {
+	// P0-5: Gzip bomb / MaxDecompressedBytes protection.
+	payload := `{"traceEvents":[{"ph":"X","cat":"cpu_op","name":"` + strings.Repeat("x", 4096) + `","pid":1,"tid":1,"ts":1,"dur":1}]}`
+	var gzBuf bytes.Buffer
+	zw := gzip.NewWriter(&gzBuf)
+	_, _ = zw.Write([]byte(payload))
+	_ = zw.Close()
+
+	_, err := ParseReaderWithOptions(&gzBuf, 0, ParseOptions{MaxDecompressedBytes: 1024})
+	if err == nil || !strings.Contains(err.Error(), "safety limit") {
+		t.Fatalf("expected MaxDecompressedBytes limit error, got: %v", err)
+	}
+
+	// MaxStringBytes protection.
+	_, err = ParseReaderWithOptions(strings.NewReader(payload), 0, ParseOptions{MaxStringBytes: 512})
+	if err == nil || !strings.Contains(err.Error(), "safety limit") {
+		t.Fatalf("expected MaxStringBytes limit error, got: %v", err)
+	}
+
+	// MaxNumberBytes protection.
+	hugeNum := `{"traceEvents":[{"ph":"X","cat":"cpu_op","name":"a","pid":1,"tid":1,"ts":` + strings.Repeat("9", 2000) + `,"dur":1}]}`
+	_, err = ParseReaderWithOptions(strings.NewReader(hugeNum), 0, ParseOptions{MaxNumberBytes: 64})
+	if err == nil || !strings.Contains(err.Error(), "safety limit") {
+		t.Fatalf("expected MaxNumberBytes limit error, got: %v", err)
+	}
+
+	// MaxEvents protection.
+	twoEv := `{"traceEvents":[{"ph":"X","name":"a","ts":1,"dur":1},{"ph":"X","name":"b","ts":2,"dur":1}]}`
+	_, err = ParseReaderWithOptions(strings.NewReader(twoEv), 0, ParseOptions{MaxEvents: 1})
+	if err == nil || !strings.Contains(err.Error(), "safety limit") {
+		t.Fatalf("expected MaxEvents limit error, got: %v", err)
+	}
+}
+
+func TestMetadataArgsBeforePhaseAndBEHardening(t *testing.T) {
+	// P1-6: sort_keys=True places "args" before "ph":"M".
+	// P1-7: Out-of-order E before B, unmatched named E does NOT pop unrelated outer B, metadata merged from E.
+	raw := `{"traceEvents":[
+		{"args":{"name":"python_sorted"},"name":"process_name","ph":"M","pid":42,"tid":1},
+		{"args":{"name":"worker_sorted"},"name":"thread_name","ph":"M","pid":42,"tid":1},
+		{"ph":"B","cat":"user_annotation","name":"outer","pid":42,"tid":1,"ts":100},
+		{"ph":"E","cat":"user_annotation","name":"bogus_unmatched","pid":42,"tid":1,"ts":150},
+		{"ph":"E","cat":"kernel","name":"out_of_order_k","pid":0,"tid":7,"ts":250,"args":{"device":0,"stream":7,"Bytes":1024}},
+		{"ph":"B","cat":"kernel","name":"out_of_order_k","pid":0,"tid":7,"ts":200},
+		{"ph":"E","cat":"user_annotation","name":"outer","pid":42,"tid":1,"ts":300}
+	]}`
+	tr, err := ParseReader(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("ParseReader metadata/BE test failed: %v", err)
+	}
+	if tr.ProcessNames[42] != "python_sorted" {
+		t.Fatalf("ProcessNames[42] = %q, want python_sorted", tr.ProcessNames[42])
+	}
+	if tr.ThreadNames[trace.PIDTID{PID: 42, TID: 1}] != "worker_sorted" {
+		t.Fatalf("ThreadNames[(42,1)] = %q, want worker_sorted", tr.ThreadNames[trace.PIDTID{PID: 42, TID: 1}])
+	}
+	if tr.Stats.UnmatchedEEvents != 1 {
+		t.Fatalf("UnmatchedEEvents = %d, want 1", tr.Stats.UnmatchedEEvents)
+	}
+	if tr.Stats.UnclosedBEvents != 0 || tr.Stats.PairedBEEvents != 2 {
+		t.Fatalf("expected 2 paired B/E and 0 unclosed, got paired=%d unclosed=%d", tr.Stats.PairedBEEvents, tr.Stats.UnclosedBEvents)
+	}
+	var gotOuter, gotK bool
+	for _, ev := range tr.Events {
+		switch tr.EventName(ev) {
+		case "outer":
+			gotOuter = true
+			if ev.Dur != 200 {
+				t.Fatalf("outer dur = %v, want 200 (must not be closed by bogus_unmatched)", ev.Dur)
+			}
+		case "out_of_order_k":
+			gotK = true
+			if ev.Dur != 50 || !ev.HasDevice() || ev.Device != 0 || !ev.HasStream() || ev.Stream != 7 || ev.Bytes != 1024 {
+				t.Fatalf("out_of_order_k bad merge/pairing: %+v", ev)
+			}
+		}
+	}
+	if !gotOuter || !gotK {
+		t.Fatalf("missing paired B/E events: outer=%v k=%v", gotOuter, gotK)
+	}
 }
 
 func FuzzParseTrace(f *testing.F) {

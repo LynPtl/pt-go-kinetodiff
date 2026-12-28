@@ -7,10 +7,82 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
+	"sort"
 
 	"github.com/LynPtl/pt-go-kinetodiff/internal/trace"
 )
+
+const (
+	// DefaultMaxDecompressedBytes caps decompressed trace stream size (4 GiB) to prevent gzip-bomb OOMs.
+	DefaultMaxDecompressedBytes int64 = 4 << 30
+	// DefaultMaxStringBytes caps any single JSON string token (16 MiB).
+	DefaultMaxStringBytes int = 16 << 20
+	// DefaultMaxNumberBytes caps any single JSON number token (1024 bytes).
+	DefaultMaxNumberBytes int = 1024
+	// maxFiniteTimestampUs bounds timestamps/durations so arithmetic (ts + dur, end - start) never overflows to +Inf.
+	maxFiniteTimestampUs = 1e100
+)
+
+// ParseOptions configures safety limits for streaming trace parsing.
+type ParseOptions struct {
+	MaxDecompressedBytes int64 // <= 0 uses DefaultMaxDecompressedBytes (4 GiB)
+	MaxStringBytes       int   // <= 0 uses DefaultMaxStringBytes (16 MiB)
+	MaxNumberBytes       int   // <= 0 uses DefaultMaxNumberBytes (1024)
+	MaxEvents            int64 // <= 0 means unlimited (bounded by MaxDecompressedBytes)
+}
+
+// DefaultParseOptions returns safe production defaults against gzip bombs and oversized tokens.
+func DefaultParseOptions() ParseOptions {
+	return ParseOptions{
+		MaxDecompressedBytes: DefaultMaxDecompressedBytes,
+		MaxStringBytes:       DefaultMaxStringBytes,
+		MaxNumberBytes:       DefaultMaxNumberBytes,
+	}
+}
+
+func normalizeParseOptions(opts ParseOptions) ParseOptions {
+	if opts.MaxDecompressedBytes <= 0 {
+		opts.MaxDecompressedBytes = DefaultMaxDecompressedBytes
+	}
+	if opts.MaxStringBytes <= 0 {
+		opts.MaxStringBytes = DefaultMaxStringBytes
+	}
+	if opts.MaxNumberBytes <= 0 {
+		opts.MaxNumberBytes = DefaultMaxNumberBytes
+	}
+	return opts
+}
+
+// boundedReader stops reading with errLimitExceeded if the underlying stream exceeds limit bytes.
+type boundedReader struct {
+	r     io.Reader
+	limit int64
+	read  int64
+}
+
+func (b *boundedReader) Read(p []byte) (int, error) {
+	if b.read >= b.limit {
+		// Probe 1 byte to distinguish exact-limit EOF from overflow.
+		var probe [1]byte
+		n, err := b.r.Read(probe[:])
+		if n > 0 {
+			return 0, fmt.Errorf("%w: trace stream exceeded max size of %d bytes", errLimitExceeded, b.limit)
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, nil
+	}
+	rem := b.limit - b.read
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := b.r.Read(p)
+	b.read += int64(n)
+	return n, err
+}
 
 type classCacheEntry struct {
 	kind   trace.EventKind
@@ -19,19 +91,27 @@ type classCacheEntry struct {
 }
 
 type streamParser struct {
-	sc          *scanner
-	tr          *trace.Trace
-	beStacks    map[trace.PIDTID][]trace.Event
-	strIDs      map[string]int64
-	nextSynthID int64
-	classCache  map[uint64]classCacheEntry
-	lastTS      float64
-	hasLastTS   bool
+	sc             *scanner
+	tr             *trace.Trace
+	opts           ParseOptions
+	beRaw          map[trace.PIDTID][]trace.Event
+	strIDs         map[string]int64
+	nextSynthID    int64
+	classCache     map[uint64]classCacheEntry
+	lastTS         float64
+	hasLastTS      bool
+	typeMismatches int64
+	nonFiniteEvs   int64
 }
 
 // ParseFile opens a Kineto trace (.json or .json.gz) and streams it into a compact Trace,
 // using the file size to pre-size internal slices and avoid repeated reallocations.
 func ParseFile(path string) (*trace.Trace, error) {
+	return ParseFileWithOptions(path, DefaultParseOptions())
+}
+
+// ParseFileWithOptions opens a Kineto trace (.json or .json.gz) with explicit ParseOptions.
+func ParseFileWithOptions(path string, opts ParseOptions) (*trace.Trace, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("open trace %q: %w", path, err)
@@ -41,7 +121,7 @@ func ParseFile(path string) (*trace.Trace, error) {
 	if fi, serr := f.Stat(); serr == nil {
 		sizeHint = fi.Size()
 	}
-	tr, err := ParseReaderWithSizeHint(f, sizeHint)
+	tr, err := ParseReaderWithOptions(f, sizeHint, opts)
 	if err != nil {
 		return nil, fmt.Errorf("parse trace %q: %w", path, err)
 	}
@@ -53,12 +133,18 @@ func ParseFile(path string) (*trace.Trace, error) {
 
 // ParseReader streams a Kineto trace from r, auto-detecting gzip compression via magic bytes.
 func ParseReader(r io.Reader) (*trace.Trace, error) {
-	return ParseReaderWithSizeHint(r, 0)
+	return ParseReaderWithOptions(r, 0, DefaultParseOptions())
 }
 
 // ParseReaderWithSizeHint streams a Kineto trace from r using sizeHint (in bytes, 0 if unknown)
 // to pre-allocate compact Event slices.
 func ParseReaderWithSizeHint(r io.Reader, sizeHint int64) (*trace.Trace, error) {
+	return ParseReaderWithOptions(r, sizeHint, DefaultParseOptions())
+}
+
+// ParseReaderWithOptions streams a Kineto trace from r with explicit safety limits and sizeHint.
+func ParseReaderWithOptions(r io.Reader, sizeHint int64, opts ParseOptions) (*trace.Trace, error) {
+	opts = normalizeParseOptions(opts)
 	br := bufio.NewReaderSize(r, 4096)
 
 	isGzip := false
@@ -76,10 +162,12 @@ func ParseReaderWithSizeHint(r io.Reader, sizeHint int64) (*trace.Trace, error) 
 		}
 		defer gz.Close()
 		tr.Stats.Gzipped = true
-		return parseStream(gz, tr)
+		lr := &boundedReader{r: gz, limit: opts.MaxDecompressedBytes}
+		return parseStream(lr, tr, opts)
 	}
 
-	return parseStream(br, tr)
+	lr := &boundedReader{r: br, limit: opts.MaxDecompressedBytes}
+	return parseStream(lr, tr, opts)
 }
 
 func estimateCapacities(sizeHint int64, isGzip bool) (int, int) {
@@ -107,11 +195,12 @@ func estimateCapacities(sizeHint int64, isGzip bool) (int, int) {
 	return evCap, detailCap
 }
 
-func parseStream(r io.Reader, tr *trace.Trace) (*trace.Trace, error) {
+func parseStream(r io.Reader, tr *trace.Trace, opts ParseOptions) (*trace.Trace, error) {
 	p := &streamParser{
-		sc:         newScanner(r),
+		sc:         newScanner(r, opts.MaxStringBytes, opts.MaxNumberBytes),
 		tr:         tr,
-		beStacks:   make(map[trace.PIDTID][]trace.Event, 32),
+		opts:       opts,
+		beRaw:      make(map[trace.PIDTID][]trace.Event, 16),
 		strIDs:     make(map[string]int64, 16),
 		classCache: make(map[uint64]classCacheEntry, 1024),
 	}
@@ -136,8 +225,26 @@ func parseStream(r io.Reader, tr *trace.Trace) (*trace.Trace, error) {
 	}
 
 	p.finalizeOpenBE()
+	if p.typeMismatches > 0 {
+		tr.Stats.Warnings = append(tr.Stats.Warnings,
+			fmt.Sprintf("skipped %d event/args fields with unexpected JSON types", p.typeMismatches))
+	}
+	if p.nonFiniteEvs > 0 {
+		tr.Stats.Warnings = append(tr.Stats.Warnings,
+			fmt.Sprintf("skipped %d events with non-finite or overflowing timestamps/durations", p.nonFiniteEvs))
+	}
 	tr.Stats.BytesRead = p.sc.bytesRd
 	return tr, nil
+}
+
+func isTruncationErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errSyntax) || errors.Is(err, errMaxDepth) || errors.Is(err, errLimitExceeded) {
+		return false
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 func (p *streamParser) parseRootObject() error {
@@ -147,8 +254,10 @@ func (p *streamParser) parseRootObject() error {
 	}
 	if next == '}' {
 		p.sc.pos++
-		return nil
+		return fmt.Errorf("%w: root JSON object is missing required \"traceEvents\" array", errSyntax)
 	}
+
+	hasTraceEvents := false
 
 	for {
 		keyBytes, err := p.sc.readString(p.sc.keyBuf)
@@ -163,6 +272,7 @@ func (p *streamParser) parseRootObject() error {
 
 		switch key {
 		case "traceEvents":
+			hasTraceEvents = true
 			b, err := p.sc.nextNonWS()
 			if err != nil {
 				return p.handleTopLevelErr(err)
@@ -198,29 +308,37 @@ func (p *streamParser) parseRootObject() error {
 				p.tr.DistributedInfo = di
 			}
 		case "schemaVersion":
-			v, err := p.sc.readInt64()
+			v, ok, err := p.sc.readOptionalInt64()
 			if err != nil {
 				return p.handleTopLevelErr(err)
 			}
-			p.tr.SchemaVersion = int(v)
+			if ok {
+				p.tr.SchemaVersion = int(v)
+			}
 		case "baseTimeNanoseconds":
-			v, err := p.sc.readInt64()
+			v, ok, err := p.sc.readOptionalInt64()
 			if err != nil {
 				return p.handleTopLevelErr(err)
 			}
-			p.tr.BaseTimeNS = v
+			if ok {
+				p.tr.BaseTimeNS = v
+			}
 		case "displayTimeUnit":
-			val, err := p.sc.readString(p.sc.strBuf)
+			val, ok, err := p.sc.readOptionalString(p.sc.strBuf)
 			if err != nil {
 				return p.handleTopLevelErr(err)
 			}
-			p.tr.DisplayTimeUnit = string(val)
+			if ok {
+				p.tr.DisplayTimeUnit = string(val)
+			}
 		case "traceName":
-			val, err := p.sc.readString(p.sc.strBuf)
+			val, ok, err := p.sc.readOptionalString(p.sc.strBuf)
 			if err != nil {
 				return p.handleTopLevelErr(err)
 			}
-			p.tr.TraceName = string(val)
+			if ok {
+				p.tr.TraceName = string(val)
+			}
 		default:
 			if err := p.sc.skipValue(); err != nil {
 				return p.handleTopLevelErr(err)
@@ -232,6 +350,9 @@ func (p *streamParser) parseRootObject() error {
 			return p.handleTopLevelErr(err)
 		}
 		if sep == '}' {
+			if !hasTraceEvents {
+				return fmt.Errorf("%w: root JSON object is missing required \"traceEvents\" array", errSyntax)
+			}
 			return nil
 		}
 		if sep != ',' {
@@ -241,7 +362,7 @@ func (p *streamParser) parseRootObject() error {
 }
 
 func (p *streamParser) handleTopLevelErr(err error) error {
-	if p.tr.Stats.RawEventsRead > 0 {
+	if p.tr.Stats.RawEventsRead > 0 && isTruncationErr(err) {
 		p.markTruncated(err)
 		return nil
 	}
@@ -254,7 +375,7 @@ func (p *streamParser) markTruncated(err error) {
 	}
 	p.tr.Stats.TruncatedTail = true
 	p.tr.Stats.Warnings = append(p.tr.Stats.Warnings,
-		fmt.Sprintf("truncated or corrupted trace tail recovered after %d raw events (%v)", p.tr.Stats.RawEventsRead, err))
+		fmt.Sprintf("truncated trace tail recovered after %d raw events (%v)", p.tr.Stats.RawEventsRead, err))
 }
 
 func (p *streamParser) parseEventArray() error {
@@ -277,19 +398,17 @@ func (p *streamParser) parseEventArray() error {
 			return nil
 		}
 		if b != '{' {
-			if p.tr.Stats.RawEventsRead > 0 {
-				p.markTruncated(fmt.Errorf("expected event '{', got %q", b))
-				return nil
-			}
 			return fmt.Errorf("%w: expected event object '{', got %q", errSyntax, b)
 		}
 
+		if p.opts.MaxEvents > 0 && p.tr.Stats.RawEventsRead >= p.opts.MaxEvents {
+			return fmt.Errorf("%w: trace exceeded max events limit of %d", errLimitExceeded, p.opts.MaxEvents)
+		}
+
 		if err := p.parseEventObject(); err != nil {
-			if p.tr.Stats.RawEventsRead > 0 || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				if p.tr.Stats.RawEventsRead > 0 {
-					p.markTruncated(err)
-					return nil
-				}
+			if p.tr.Stats.RawEventsRead > 0 && isTruncationErr(err) {
+				p.markTruncated(err)
+				return nil
 			}
 			return err
 		}
@@ -302,10 +421,6 @@ func (p *streamParser) parseEventArray() error {
 			return nil
 		}
 		if sep != ',' {
-			if p.tr.Stats.RawEventsRead > 0 {
-				p.markTruncated(fmt.Errorf("expected ',' or ']' after event, got %q", sep))
-				return nil
-			}
 			return fmt.Errorf("%w: expected ',' or ']', got %q", errSyntax, sep)
 		}
 	}
@@ -340,7 +455,7 @@ func (p *streamParser) parseEventObject() error {
 		if err != nil {
 			return err
 		}
-		// Dispatch on keyBytes before next read overwrites s.buf; copy into keyBuf only if needed.
+		// Dispatch on keyBytes before next read overwrites s.buf.
 		kLen := len(keyBytes)
 		var k0, k1 byte
 		if kLen > 0 {
@@ -382,37 +497,55 @@ func (p *streamParser) parseEventObject() error {
 
 		switch fieldTag {
 		case 1: // name
-			val, err := p.sc.readString(p.sc.strBuf)
+			val, ok, err := p.sc.readOptionalString(p.sc.strBuf)
 			if err != nil {
 				return err
 			}
-			ev.NameID = p.tr.Strings.InternBytes(val)
+			if ok {
+				ev.NameID = p.tr.Strings.InternBytes(val)
+			} else {
+				p.typeMismatches++
+			}
 		case 2: // cat
-			val, err := p.sc.readString(p.sc.strBuf)
+			val, ok, err := p.sc.readOptionalString(p.sc.strBuf)
 			if err != nil {
 				return err
 			}
-			ev.CatID = p.tr.Strings.InternBytes(val)
+			if ok {
+				ev.CatID = p.tr.Strings.InternBytes(val)
+			} else {
+				p.typeMismatches++
+			}
 		case 3: // ph
-			val, err := p.sc.readString(p.sc.strBuf)
+			val, ok, err := p.sc.readOptionalString(p.sc.strBuf)
 			if err != nil {
 				return err
 			}
-			if len(val) > 0 {
+			if ok && len(val) > 0 {
 				ev.Phase = trace.ParsePhase(val[0])
+			} else if !ok {
+				p.typeMismatches++
 			}
 		case 4: // ts
-			v, err := p.sc.readFloat64()
+			v, ok, err := p.sc.readOptionalFloat64()
 			if err != nil {
 				return err
 			}
-			ev.TS = v
+			if ok {
+				ev.TS = v
+			} else {
+				p.typeMismatches++
+			}
 		case 5: // dur
-			v, err := p.sc.readFloat64()
+			v, ok, err := p.sc.readOptionalFloat64()
 			if err != nil {
 				return err
 			}
-			ev.Dur = v
+			if ok {
+				ev.Dur = v
+			} else {
+				p.typeMismatches++
+			}
 		case 6: // pid
 			v, err := p.sc.readIDValue(p.strIDs, &p.nextSynthID)
 			if err != nil {
@@ -457,7 +590,7 @@ func (p *streamParser) parseEventObject() error {
 
 	p.tr.Stats.RawEventsRead++
 
-	// Handle metadata events (process_name, thread_name).
+	// Handle metadata events (process_name, thread_name) regardless of key order ("args" before "ph").
 	if ev.Phase == trace.PhaseMetadata {
 		if hasMetaArgName {
 			evName := p.tr.Strings.Get(ev.NameID)
@@ -468,6 +601,16 @@ func (p *streamParser) parseEventObject() error {
 				p.tr.ThreadNames[trace.PIDTID{PID: ev.PID, TID: ev.TID}] = string(metaArgNameBytes)
 			}
 		}
+		return nil
+	}
+
+	// Guard against non-finite or overflowing timestamps/durations (e.g. ts=1e308, dur=1e308 => +Inf).
+	endTS := ev.TS + ev.Dur
+	if math.IsNaN(ev.TS) || math.IsInf(ev.TS, 0) ||
+		math.IsNaN(ev.Dur) || math.IsInf(ev.Dur, 0) ||
+		math.IsNaN(endTS) || math.IsInf(endTS, 0) ||
+		math.Abs(ev.TS) > maxFiniteTimestampUs || math.Abs(ev.Dur) > maxFiniteTimestampUs {
+		p.nonFiniteEvs++
 		return nil
 	}
 
@@ -513,7 +656,7 @@ func (p *streamParser) parseEventObject() error {
 		p.tr.KernelDetails = append(p.tr.KernelDetails, kd)
 	}
 
-	// Pair B/E events per (PID, TID).
+	// Buffer B/E events per (PID, TID) so out-of-order B/E streams pair cleanly in timestamp order.
 	switch ev.Phase {
 	case trace.PhaseComplete:
 		if ev.Dur < 0 {
@@ -522,11 +665,9 @@ func (p *streamParser) parseEventObject() error {
 		}
 		p.tr.Events = append(p.tr.Events, ev)
 		p.tr.Stats.CompleteEvents++
-	case trace.PhaseBegin:
+	case trace.PhaseBegin, trace.PhaseEnd:
 		key := trace.PIDTID{PID: ev.PID, TID: ev.TID}
-		p.beStacks[key] = append(p.beStacks[key], ev)
-	case trace.PhaseEnd:
-		p.handleEndEvent(ev)
+		p.beRaw[key] = append(p.beRaw[key], ev)
 	case trace.PhaseInstant:
 		p.tr.Events = append(p.tr.Events, ev)
 	case trace.PhaseCounter:
@@ -622,60 +763,92 @@ func (p *streamParser) parseArgsObject(
 
 		switch argTag {
 		case 1:
-			v, err := p.sc.readInt64()
+			v, ok, err := p.sc.readOptionalInt64()
 			if err != nil {
 				return err
 			}
-			ev.Correlation = v
-			ev.Flags |= trace.FlagHasCorrelation
+			if ok {
+				ev.Correlation = v
+				ev.Flags |= trace.FlagHasCorrelation
+			} else {
+				p.typeMismatches++
+			}
 		case 2:
-			v, err := p.sc.readInt64()
+			v, ok, err := p.sc.readOptionalInt64()
 			if err != nil {
 				return err
 			}
-			ev.ExternalID = v
-			ev.Flags |= trace.FlagHasExternalID
+			if ok {
+				ev.ExternalID = v
+				ev.Flags |= trace.FlagHasExternalID
+			} else {
+				p.typeMismatches++
+			}
 		case 3:
-			v, err := p.sc.readInt64()
+			v, ok, err := p.sc.readOptionalInt64()
 			if err != nil {
 				return err
 			}
-			ev.Stream = int32(v)
-			ev.Flags |= trace.FlagHasStream
+			if ok {
+				ev.Stream = int32(v)
+				ev.Flags |= trace.FlagHasStream
+			} else {
+				p.typeMismatches++
+			}
 		case 4:
-			v, err := p.sc.readInt64()
+			v, ok, err := p.sc.readOptionalInt64()
 			if err != nil {
 				return err
 			}
-			ev.Device = int32(v)
-			ev.Flags |= trace.FlagHasDevice
+			if ok {
+				ev.Device = int32(v)
+				ev.Flags |= trace.FlagHasDevice
+			} else {
+				p.typeMismatches++
+			}
 		case 5:
-			v, err := p.sc.readInt64()
+			v, ok, err := p.sc.readOptionalInt64()
 			if err != nil {
 				return err
 			}
-			*deviceType = int32(v)
+			if ok {
+				*deviceType = int32(v)
+			} else {
+				p.typeMismatches++
+			}
 		case 6:
-			v, err := p.sc.readInt64()
+			v, ok, err := p.sc.readOptionalInt64()
 			if err != nil {
 				return err
 			}
-			ev.Bytes = v
-			ev.Flags |= trace.FlagHasBytes
+			if ok {
+				ev.Bytes = v
+				ev.Flags |= trace.FlagHasBytes
+			} else {
+				p.typeMismatches++
+			}
 		case 7:
-			v, err := p.sc.readInt64()
+			v, ok, err := p.sc.readOptionalInt64()
 			if err != nil {
 				return err
 			}
-			*totalAllocated = v
-			*hasMemAlloc = true
+			if ok {
+				*totalAllocated = v
+				*hasMemAlloc = true
+			} else {
+				p.typeMismatches++
+			}
 		case 8:
-			v, err := p.sc.readInt64()
+			v, ok, err := p.sc.readOptionalInt64()
 			if err != nil {
 				return err
 			}
-			*totalReserved = v
-			*hasMemAlloc = true
+			if ok {
+				*totalReserved = v
+				*hasMemAlloc = true
+			} else {
+				p.typeMismatches++
+			}
 		case 9:
 			triple, ok, err := p.sc.readInt32Triple()
 			if err != nil {
@@ -695,19 +868,27 @@ func (p *streamParser) parseArgsObject(
 				*hasKD = true
 			}
 		case 11:
-			v, err := p.sc.readInt64()
+			v, ok, err := p.sc.readOptionalInt64()
 			if err != nil {
 				return err
 			}
-			kd.RegistersPerThread = int32(v)
-			*hasKD = true
+			if ok {
+				kd.RegistersPerThread = int32(v)
+				*hasKD = true
+			} else {
+				p.typeMismatches++
+			}
 		case 12:
-			v, err := p.sc.readInt64()
+			v, ok, err := p.sc.readOptionalInt64()
 			if err != nil {
 				return err
 			}
-			kd.SharedMemory = int32(v)
-			*hasKD = true
+			if ok {
+				kd.SharedMemory = int32(v)
+				*hasKD = true
+			} else {
+				p.typeMismatches++
+			}
 		case 13:
 			raw, err := p.sc.readCompactJSON(p.sc.shapeBuf, 256)
 			if err != nil {
@@ -723,24 +904,26 @@ func (p *streamParser) parseArgsObject(
 			p.sc.shapeBuf = raw
 			ev.ConcreteInputsID = p.tr.Strings.InternBytes(raw)
 		case 15:
-			v, err := p.sc.readInt64()
+			v, ok, err := p.sc.readOptionalInt64()
 			if err != nil {
 				return err
 			}
-			ev.CBID = int32(v)
-			ev.Flags |= trace.FlagHasCBID
+			if ok {
+				ev.CBID = int32(v)
+				ev.Flags |= trace.FlagHasCBID
+			} else {
+				p.typeMismatches++
+			}
 		case 16:
-			if ev.Phase == trace.PhaseMetadata {
-				val, err := p.sc.readString(p.sc.strBuf)
-				if err != nil {
-					return err
-				}
+			// Capture string args.name unconditionally (even when "args" precedes "ph":"M"
+			// in sort_keys=True JSON). Non-string values are gracefully skipped.
+			val, ok, err := p.sc.readOptionalString(p.sc.strBuf)
+			if err != nil {
+				return err
+			}
+			if ok && len(val) <= 256 {
 				*metaArgName = append((*metaArgName)[:0], val...)
 				*hasMetaArgName = true
-			} else {
-				if err := p.sc.skipValue(); err != nil {
-					return err
-				}
 			}
 		default:
 			if err := p.sc.skipValue(); err != nil {
@@ -761,58 +944,108 @@ func (p *streamParser) parseArgsObject(
 	}
 }
 
-func (p *streamParser) handleEndEvent(endEv trace.Event) {
-	key := trace.PIDTID{PID: endEv.PID, TID: endEv.TID}
-	stack := p.beStacks[key]
-	if len(stack) == 0 {
-		p.tr.Stats.UnmatchedEEvents++
+func (p *streamParser) finalizeOpenBE() {
+	if len(p.beRaw) == 0 {
 		return
 	}
-
-	// Match top of stack, or search down if end event carries a specific name.
-	matchIdx := len(stack) - 1
-	if endEv.NameID != 0 && stack[matchIdx].NameID != endEv.NameID {
-		for i := len(stack) - 2; i >= 0; i-- {
-			if stack[i].NameID == endEv.NameID {
-				matchIdx = i
-				break
-			}
+	// Deterministic key ordering for reproducible output.
+	keys := make([]trace.PIDTID, 0, len(p.beRaw))
+	for k := range p.beRaw {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].PID != keys[j].PID {
+			return keys[i].PID < keys[j].PID
 		}
-	}
+		return keys[i].TID < keys[j].TID
+	})
 
-	beginEv := stack[matchIdx]
-	// Remove matched entry while preserving order of remaining stack.
-	stack = append(stack[:matchIdx], stack[matchIdx+1:]...)
-	p.beStacks[key] = stack
-
-	dur := endEv.TS - beginEv.TS
-	if dur < 0 {
-		dur = 0
-		p.tr.Stats.NegativeDurs++
-	}
-	beginEv.Dur = dur
-	beginEv.Phase = trace.PhaseComplete
-	beginEv.Flags |= trace.FlagFromBE
-	// Inherit correlation/external id from E event if absent on B.
-	if !beginEv.HasCorrelation() && endEv.HasCorrelation() {
-		beginEv.Correlation = endEv.Correlation
-		beginEv.Flags |= trace.FlagHasCorrelation
-	}
-	if !beginEv.HasExternalID() && endEv.HasExternalID() {
-		beginEv.ExternalID = endEv.ExternalID
-		beginEv.Flags |= trace.FlagHasExternalID
-	}
-
-	p.tr.Events = append(p.tr.Events, beginEv)
-	p.tr.Stats.PairedBEEvents++
-	p.tr.Stats.CompleteEvents++
-}
-
-func (p *streamParser) finalizeOpenBE() {
 	var unclosed int64
-	for _, stack := range p.beStacks {
+	for _, k := range keys {
+		list := p.beRaw[k]
+		// Sort stably by timestamp ascending; at identical timestamps place B before E.
+		sort.SliceStable(list, func(i, j int) bool {
+			if list[i].TS != list[j].TS {
+				return list[i].TS < list[j].TS
+			}
+			if list[i].Phase != list[j].Phase {
+				return list[i].Phase == trace.PhaseBegin
+			}
+			return false
+		})
+
+		stack := make([]trace.Event, 0, 16)
+		for _, ev := range list {
+			if ev.Phase == trace.PhaseBegin {
+				stack = append(stack, ev)
+				continue
+			}
+			// PhaseEnd
+			if len(stack) == 0 {
+				p.tr.Stats.UnmatchedEEvents++
+				continue
+			}
+			matchIdx := -1
+			if ev.NameID == 0 {
+				matchIdx = len(stack) - 1
+			} else {
+				for i := len(stack) - 1; i >= 0; i-- {
+					if stack[i].NameID == ev.NameID {
+						matchIdx = i
+						break
+					}
+				}
+			}
+			if matchIdx < 0 {
+				// Never pop an unrelated outer frame on an unmatched named E event.
+				p.tr.Stats.UnmatchedEEvents++
+				continue
+			}
+
+			beginEv := stack[matchIdx]
+			stack = append(stack[:matchIdx], stack[matchIdx+1:]...)
+
+			dur := ev.TS - beginEv.TS
+			if dur < 0 {
+				dur = 0
+				p.tr.Stats.NegativeDurs++
+			}
+			beginEv.Dur = dur
+			beginEv.Phase = trace.PhaseComplete
+			beginEv.Flags |= trace.FlagFromBE
+
+			// Merge metadata from E event if absent on B.
+			if !beginEv.HasCorrelation() && ev.HasCorrelation() {
+				beginEv.Correlation = ev.Correlation
+				beginEv.Flags |= trace.FlagHasCorrelation
+			}
+			if !beginEv.HasExternalID() && ev.HasExternalID() {
+				beginEv.ExternalID = ev.ExternalID
+				beginEv.Flags |= trace.FlagHasExternalID
+			}
+			if !beginEv.HasDevice() && ev.HasDevice() {
+				beginEv.Device = ev.Device
+				beginEv.Flags |= trace.FlagHasDevice
+			}
+			if !beginEv.HasStream() && ev.HasStream() {
+				beginEv.Stream = ev.Stream
+				beginEv.Flags |= trace.FlagHasStream
+			}
+			if !beginEv.HasBytes() && ev.HasBytes() {
+				beginEv.Bytes = ev.Bytes
+				beginEv.Flags |= trace.FlagHasBytes
+			}
+			if beginEv.DetailIdx == 0 && ev.DetailIdx != 0 {
+				beginEv.DetailIdx = ev.DetailIdx
+			}
+
+			p.tr.Events = append(p.tr.Events, beginEv)
+			p.tr.Stats.PairedBEEvents++
+			p.tr.Stats.CompleteEvents++
+		}
 		unclosed += int64(len(stack))
 	}
+
 	if unclosed > 0 {
 		p.tr.Stats.UnclosedBEvents = unclosed
 		p.tr.Stats.Warnings = append(p.tr.Stats.Warnings,
