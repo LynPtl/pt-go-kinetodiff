@@ -1,8 +1,21 @@
 # kinetodiff
 
-**Zero-dependency, high-speed Go streaming analyzer, semantic Before/After `TraceDiff` engine, multi-rank distributed DDP/FSDP straggler analyzer (`kinetodiff cluster`), CI performance regression gate, and air-gapped interactive HTML report generator for PyTorch Kineto / Chrome traces (`*.json`, `*.json.gz`).**
+**Zero-dependency, high-speed Go streaming analyzer, GPU hardware roofline engine, semantic Before/After `TraceDiff`, multi-rank distributed DDP/FSDP straggler analyzer (`kinetodiff cluster`), flamegraph exporter (`kinetodiff export`), CI performance regression gate, and air-gapped interactive HTML report generator for PyTorch Kineto / Chrome traces (`*.json`, `*.json.gz`).**
 
-Validated head-to-head against **Meta Holistic Trace Analysis (HTA)** on real **NVIDIA Tesla T4 PyTorch 2.14.1+cu130** traces — delivering **23x–69x faster execution**, **17x–61x lower Peak RSS**, **477 MB/s streaming JSON parse throughput**, deterministic CI regression gating, and single-file interactive visualizations.
+Validated head-to-head against **Meta Holistic Trace Analysis (HTA)** on real **NVIDIA Tesla T4 PyTorch 2.14.1+cu130** traces (including real **`torch.compile` Inductor/Triton** and **`torch.cuda.CUDAGraph`** captures) — delivering **23x–69x faster execution**, **17x–61x lower Peak RSS**, **477 MB/s streaming JSON parse throughput**, deterministic CI regression gating, and single-file interactive visualizations.
+
+---
+
+## Visual Showcase (Air-Gapped Single-File HTML Reports)
+
+### 1. Real Tesla T4 Hardware Roofline, Timeline & Per-Step Jitter (`kinetodiff analyze`)
+![Real Tesla T4 Roofline & Timeline Analysis](docs/assets/analyze-roofline.png)
+
+### 2. Semantic Before / After TraceDiff & CI Performance Gate (`kinetodiff diff`)
+![Real Tesla T4 TraceDiff & CI Gate Failure](docs/assets/diff-ci-gate.png)
+
+### 3. Multi-Rank Distributed Straggler & NCCL Barrier Skew Dashboard (`kinetodiff cluster`)
+![4-Rank Distributed Cluster Straggler Heatmap](docs/assets/cluster-heatmap.png)
 
 ---
 
@@ -19,6 +32,16 @@ Measured on **Google Colab NVIDIA Tesla T4** (`PyTorch 2.14.1+cu130`, `HolisticT
 | `real_large_bench` (20 steps, 8L) | **84.49 MiB** | **0.542 s** | 12.545 s | **23.1x** | **60.6 MiB** | **1,011.6 MiB** | **16.7x less** | **95.4% / 94.3%** | **3.2% / 4.5%** |
 
 > **Methodology note on small (~1 pp) boundary deltas:** Meta HTA trims incomplete boundary iterations around `ProfilerStep#*`, whereas `kinetodiff` analyzes the full profiled GPU window by default *and* supports `--clip-to-steps` (with optional `--skip-warmup-steps N`) for HTA-exact iteration-window alignment alongside exact per-step `ProfilerStep#*` breakdowns (`Mean`, `P50`, `P95`, `Max`, `Jitter CV%`). On `real_host_starve`, `--clip-to-steps` reduces the idle delta vs Meta HTA from `4.05 pp` down to **`1.41 pp`**, and idle root-cause share aligns within **0.8 pp** (`kinetodiff` Host+Sync = `95.2%` vs Meta HTA `host_wait` = `96.0%`).
+
+### Real Tesla T4 Roofline, `torch.compile` (Triton) & `CUDAGraph` Validation
+
+All 6 real PyTorch 2.14.1+cu130 Tesla T4 fixtures are committed in `testdata/real/` and verified in `go test`:
+
+| Real Tesla T4 Fixture | Highlights Verified Automatically by `kinetodiff` |
+|---|---|
+| `real_baseline.pt.trace.json.gz` | **23 roofline kernels** (8 compute-bound GEMMs up to **27.7 TFLOPS / 42.6% MFU**, 15 memory-bound LayerNorm/FMHA/elementwise), **14.65 TFLOPS** weighted (22.6% MFU) |
+| `real_compiled_triton.pt.trace.json.gz` | **34/34 Inductor/Triton fused kernels normalized**, **393/393 (100%)** GPU events correlated across `cuLaunchKernel` (`cuda_driver`) + `cudaLaunchKernel`, **15.98 TFLOPS** weighted (24.6% MFU) |
+| `real_cuda_graph.pt.trace.json.gz` | **426/426 (100%)** GPU events correlated & attributed through `cudaGraphLaunch` to `cuda_graph_step`, **97.6% Active GPU**, **0.024x** launch overhead ratio |
 
 ---
 
@@ -39,7 +62,9 @@ Measured on **Google Colab NVIDIA Tesla T4** (`PyTorch 2.14.1+cu130`, `HolisticT
   - **Exact Comm-Compute Overlap Ratio**: `|Comm ∩ Compute| / |Comm|`.
   - **Small-Kernel Fragmentation & Launch-Bound Detection**: `<10us` / `<20us` / `<50us` shares, host launch overhead ratio, and top launch-bound CPU ops.
   - **Peak VRAM & Spike Attribution**: tracks allocated vs reserved bytes, caching allocator fragmentation ratio, and pinpoints the exact CPU operator & call stack active at peak VRAM.
-  - **GPU Occupancy, Wave Quantization & Bandwidth Advisor**: computes theoretical warp occupancy % and bottleneck limiter (`threads` / `registers` / `shared_memory` / `block_slots`), SM wave quantization efficiency from `deviceProperties` + `KernelDetail`, and achieved `gpu_memcpy` bandwidth (`GB/s`).
+  - **GPU Occupancy, Wave Quantization & Bandwidth Advisor**: computes NVIDIA 4-subpartition theoretical warp occupancy % and bottleneck limiter (`threads` / `registers` / `shared_memory` / `block_slots`), SM wave quantization efficiency from `deviceProperties` + longest-duration `KernelDetail`, and achieved `gpu_memcpy` bandwidth (`GB/s`).
+  - **Hardware Roofline & Arithmetic Intensity Engine (`internal/analyze/roofline.go`)**: built-in NVIDIA GPU spec registry (T4, L4, L40S, A100, H100, H200, B200, RTX 3090/4090/5090 + `deviceProperties` fallback); estimates FLOPs & memory bytes from correlated PyTorch `Input Dims` (`aten::mm`, `addmm`, `bmm`, `linear`, `matmul`, Flash/MemEff Attention, LayerNorm, elementwise), classifies `compute_bound` vs `memory_bound`, computes Hardware MFU % and renders an interactive Log-Log Roofline Scatter Plot in HTML.
+  - **Flamegraph Ecosystem Exporter (`kinetodiff export`)**: exports GPU, CPU, or Sync call-tree stacks to Brendan Gregg collapsed/folded stacks (`flamegraph.pl` / `inferno`) or Speedscope v0.0.1 JSON (`speedscope.app`).
   - **Optional HTA-Exact Step Clipping**: `--clip-to-steps` and `--skip-warmup-steps N` restrict GPU temporal and idle analysis strictly to complete `ProfilerStep#*` iteration windows.
   - **Automated Root-Cause Diagnosis**: severity-ranked (`CRITICAL`, `WARN`, `INFO`) findings with exact metrics, evidence, and concrete PyTorch/CUDA optimization recommendations.
 - **Semantic Before/After `TraceDiff` & CI Regression Gate (`internal/diff`, `internal/gate`)**
@@ -136,7 +161,7 @@ kinetodiff diff \
 |---|---:|---:|---:|---|
 | GPU Active | 97.17 % | 93.94 % | -3.24 % (-3.3%) | REGRESSED |
 | GPU Bubble / Idle | 2.83 % | 6.06 % | +3.24 % (+114.4%) | REGRESSED |
-| Host Wait | 0.00 % | 2.26 % | +2.26 % (+100.0%) | REGRESSED |
+| Host Wait | 0.00 % | 2.26 % | +2.26 % (new) | REGRESSED |
 | Sync Stall | 2.12 ms | 3.14 ms | +1.02 ms (+48.0%) | REGRESSED |
 | Peak Allocated VRAM | 730.81 MiB | 730.81 MiB | +0.00 MiB (+0.0%) | NEUTRAL |
 | Mean Step Time | 46.77 ms | 43.36 ms | -3.41 ms (-7.3%) | IMPROVED |
@@ -168,7 +193,17 @@ kinetodiff cluster ./demo-cluster \
   [CRITICAL] Rank 0 Peak VRAM Hotspot (Classic Rank-0 OOM Risk) (+41.7% VRAM spread, 2.50 GiB on Rank 0)
 ```
 
-### 4. GitHub Actions CI Regression Gate
+### 4. Export Flamegraphs (`kinetodiff export`)
+
+```bash
+# Export Brendan Gregg folded stacks (compatible with flamegraph.pl / inferno)
+kinetodiff export testdata/real/real_baseline.pt.trace.json.gz --format folded --metric gpu --out stacks.folded
+
+# Export Speedscope v0.0.1 JSON (drag-and-drop into https://www.speedscope.app)
+kinetodiff export testdata/real/real_baseline.pt.trace.json.gz --format speedscope --metric cpu --out trace.speedscope.json
+```
+
+### 5. GitHub Actions CI Regression Gate
 
 See ready-to-use templates in [`examples/policy.json`](examples/policy.json) and [`examples/github-actions-kinetodiff.yml`](examples/github-actions-kinetodiff.yml). Single-pass multi-output (`--out-md` + `--out-html`) parses both traces once in parallel, always uploads the interactive HTML report even when the gate fails, and captures the exit code safely under `bash -eo pipefail`:
 
@@ -244,6 +279,7 @@ go vet ./...
 go test -race -count=1 ./...    # verified passing on Linux amd64 & CI
 go test -fuzz=FuzzParseTrace -fuzztime=10s ./internal/parser
 go test -fuzz=FuzzSweepLine -fuzztime=10s ./internal/analyze
+go test -fuzz=FuzzCluster -fuzztime=10s ./internal/cluster
 ```
 
 ---

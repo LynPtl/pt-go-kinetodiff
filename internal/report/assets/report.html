@@ -1458,7 +1458,7 @@ tbody tr:hover { background: var(--bg-hover); }
     ctx.clearRect(0, 0, w, h);
     rlHits = [];
 
-    const padL = 68, padR = 26, padT = 22, padB = 38;
+    const padL = 78, padR = 26, padT = 22, padB = 38;
     const plotW = Math.max(120, w - padL - padR);
     const plotH = Math.max(100, h - padT - padB);
     const isLight = document.documentElement.getAttribute('data-theme') === 'light';
@@ -1493,6 +1493,8 @@ tbody tr:hover { background: var(--bg-hover); }
       const lbl = val >= 1 ? String(val) : val.toFixed(Math.abs(e));
       ctx.fillText(lbl, gx - lbl.length * 3, h - padB + 15);
     }
+    ctx.save();
+    ctx.textAlign = 'right';
     for (let e = logMinY; e <= logMaxY; e++) {
       const val = Math.pow(10, e);
       const gy = yOf(val);
@@ -1500,13 +1502,14 @@ tbody tr:hover { background: var(--bg-hover); }
       ctx.beginPath(); ctx.moveTo(padL, gy); ctx.lineTo(w - padR, gy); ctx.stroke();
       ctx.fillStyle = textCol;
       const lbl = val >= 1 ? String(val) : val.toFixed(Math.abs(e));
-      ctx.fillText(lbl, 10, gy + 4);
+      ctx.fillText(lbl, padL - 8, gy + 4);
     }
+    ctx.restore();
     // Axis titles
     ctx.fillStyle = textCol;
     ctx.fillText('Arithmetic Intensity (FLOPs / Byte)', padL + plotW / 2 - 110, h - 6);
     ctx.save();
-    ctx.translate(14, padT + plotH / 2 + 30);
+    ctx.translate(13, padT + plotH / 2 + 22);
     ctx.rotate(-Math.PI / 2);
     ctx.fillText('TFLOPS', 0, 0);
     ctx.restore();
@@ -1552,8 +1555,9 @@ tbody tr:hover { background: var(--bg-hover); }
     }
     ctx.restore();
 
-    // Plot kernel bubbles
+    // Plot kernel bubbles with collision-free top labels
     const maxDur = maxOf(pts, p => p.total_us || 0, 1);
+    const placedLabels = [];
     for (let i = 0; i < pts.length; i++) {
       const p = pts[i];
       if (!(p.arithmetic_intensity > 0 && p.achieved_tflops > 0)) continue;
@@ -1569,10 +1573,16 @@ tbody tr:hover { background: var(--bg-hover); }
       ctx.lineWidth = 1.5;
       ctx.stroke();
 
-      if (i < 4) {
-        ctx.fillStyle = isLight ? '#0f172a' : '#f8fafc';
-        const shortOp = (p.owner_op || p.kernel_name).replace('aten::', '');
-        ctx.fillText(shortOp.slice(0, 22), Math.min(w - padR - 110, cx + rad + 4), cy + 4);
+      if (placedLabels.length < 5) {
+        const shortOp = (p.owner_op || p.kernel_name).replace('aten::', '').slice(0, 22);
+        const lx = Math.min(w - padR - shortOp.length * 6.8, cx + rad + 5);
+        const ly = cy + 4;
+        const collides = placedLabels.some(lb => Math.abs(lb.y - ly) < 14 && lx < lb.x + lb.w && lx + shortOp.length * 6.8 > lb.x);
+        if (!collides) {
+          ctx.fillStyle = isLight ? '#0f172a' : '#f8fafc';
+          ctx.fillText(shortOp, lx, ly);
+          placedLabels.push({ x: lx, y: ly, w: shortOp.length * 6.8 });
+        }
       }
       rlHits.push({ cx, cy, r: rad + 3, p });
     }
