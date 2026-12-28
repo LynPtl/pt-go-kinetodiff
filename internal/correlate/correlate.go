@@ -33,7 +33,17 @@ type Index struct {
 	SelfTimeUs      []float64
 	SyncEvents      []int32
 	ThreadSpans     map[trace.PIDTID][]int32
+	DeviceHostPID   map[int32]int64 // inferred GPU device -> primary host PID mapping (for multi-rank/multi-GPU scoping)
 	Stats           Stats
+
+	// Deterministic sorted keys & prefix-max-end arrays for exact O(log N + depth) ActiveCPUOpAt.
+	sortedThreadKeys []trace.PIDTID
+	threadPrefixMax  map[trace.PIDTID][]float64
+}
+
+type pidExtKey struct {
+	pid   int64
+	extID int64
 }
 
 // Build constructs the CPU containment tree and CUPTI correlation index for tr.
@@ -47,6 +57,8 @@ func Build(tr *trace.Trace) *Index {
 		LaunchLatencyUs: make([]float64, n),
 		SelfTimeUs:      make([]float64, n),
 		ThreadSpans:     make(map[trace.PIDTID][]int32, 16),
+		DeviceHostPID:   make(map[int32]int64, 4),
+		threadPrefixMax: make(map[trace.PIDTID][]float64, 16),
 	}
 	for i := 0; i < n; i++ {
 		idx.ParentIdx[i] = -1
@@ -55,9 +67,22 @@ func Build(tr *trace.Trace) *Index {
 		idx.LaunchLatencyUs[i] = math.NaN()
 	}
 
-	// Step 1: Bucket host spans by (PID, TID) and index correlation / external IDs.
-	corrToRuntime := make(map[int64]int32, n/4)
-	extToCPUOp := make(map[int64]int32, n/4)
+	// Step 1: Bucket host spans by (PID, TID) and index correlation candidates / external IDs.
+	corrToRuntime := make(map[int64][]int32, n/4)
+	extByPID := make(map[pidExtKey]int32, n/4)
+	extAny := make(map[int64][]int32, n/4)
+
+	hostPIDSet := make(map[int64]struct{}, 4)
+	gpuDevSet := make(map[int32]struct{}, 4)
+	devHostVotes := make(map[int32]map[int64]int, 4)
+	addDevVote := func(dev int32, hostPID int64) {
+		m, ok := devHostVotes[dev]
+		if !ok {
+			m = make(map[int64]int, 2)
+			devHostVotes[dev] = m
+		}
+		m[hostPID]++
+	}
 
 	for i := range tr.Events {
 		ev := &tr.Events[i]
@@ -69,18 +94,42 @@ func Build(tr *trace.Trace) *Index {
 			idx.ThreadSpans[key] = append(idx.ThreadSpans[key], int32(i))
 		}
 		if ev.Kind == trace.KindCUDARuntime || ev.Kind == trace.KindCUDADriver {
+			hostPIDSet[ev.PID] = struct{}{}
 			if ev.HasCorrelation() {
-				corrToRuntime[ev.Correlation] = int32(i)
+				corrToRuntime[ev.Correlation] = append(corrToRuntime[ev.Correlation], int32(i))
+			}
+			if ev.HasDevice() {
+				addDevVote(ev.Device, ev.PID)
 			}
 			if ev.IsSync() {
 				idx.SyncEvents = append(idx.SyncEvents, int32(i))
 			}
 		}
+		if ev.Kind.IsGPU() {
+			dev := ev.Device
+			if !ev.HasDevice() {
+				dev = 0
+			}
+			gpuDevSet[dev] = struct{}{}
+		}
 	}
+
+	// Deterministic sorted thread keys.
+	idx.sortedThreadKeys = make([]trace.PIDTID, 0, len(idx.ThreadSpans))
+	for k := range idx.ThreadSpans {
+		idx.sortedThreadKeys = append(idx.sortedThreadKeys, k)
+	}
+	sort.Slice(idx.sortedThreadKeys, func(i, j int) bool {
+		if idx.sortedThreadKeys[i].PID != idx.sortedThreadKeys[j].PID {
+			return idx.sortedThreadKeys[i].PID < idx.sortedThreadKeys[j].PID
+		}
+		return idx.sortedThreadKeys[i].TID < idx.sortedThreadKeys[j].TID
+	})
 
 	// Step 2: Reconstruct per-thread CPU containment tree via sweep-line stack.
 	events := tr.Events
-	for _, spans := range idx.ThreadSpans {
+	for _, key := range idx.sortedThreadKeys {
+		spans := idx.ThreadSpans[key]
 		sort.Slice(spans, func(a, b int) bool {
 			ea := &events[spans[a]]
 			eb := &events[spans[b]]
@@ -100,41 +149,80 @@ func Build(tr *trace.Trace) *Index {
 
 		stack := make([]int32, 0, 32)
 		childSum := make(map[int32]float64, len(spans)/2)
+		lastChildEnd := make(map[int32]float64, len(spans)/2)
+		prefMax := make([]float64, len(spans))
+		runMax := math.Inf(-1)
 
-		for _, evIdx := range spans {
+		for si, evIdx := range spans {
 			ev := &events[evIdx]
+			if end := ev.End(); end > runMax {
+				runMax = end
+			}
+			prefMax[si] = runMax
 
-			// Pop closed spans. Adjacent spans (top.End == ev.TS) do not nest.
+			// Pop closed spans (or partially overlapping non-enclosing siblings where ev extends past top.End).
+			// Adjacent spans (top.End == ev.TS) do not nest.
+			// For zero-duration spans at identical timestamps (top.Dur == 0 && ev.Dur == 0),
+			// pop top unless top has strictly higher nesting priority (e.g., cpu_op enclosing 0-dur launch).
+			evEnd := ev.End()
 			for len(stack) > 0 {
 				topIdx := stack[len(stack)-1]
 				top := &events[topIdx]
 				topEnd := top.End()
-				if topEnd < ev.TS-1e-9 || (math.Abs(topEnd-ev.TS) <= 1e-9 && (ev.Dur > 0 || top.Dur > 0)) {
+				if topEnd < ev.TS-1e-9 {
 					stack = stack[:len(stack)-1]
-				} else {
-					break
+					continue
 				}
+				if math.Abs(topEnd-ev.TS) <= 1e-9 {
+					if ev.Dur > 0 || top.Dur > 0 {
+						stack = stack[:len(stack)-1]
+						continue
+					}
+					if kindNestPriority(top.Kind) >= kindNestPriority(ev.Kind) {
+						stack = stack[:len(stack)-1]
+						continue
+					}
+				}
+				// Non-enclosing overlap: if ev extends meaningfully beyond top.End, top is an overlapping sibling, not a parent.
+				if evEnd > topEnd+1e-6 && ev.Dur > 0 {
+					stack = stack[:len(stack)-1]
+					continue
+				}
+				break
 			}
 
 			if len(stack) > 0 {
 				parent := stack[len(stack)-1]
 				idx.ParentIdx[evIdx] = parent
-				// Clamp overlap to parent bounds before subtracting from parent's self time.
+				// Compute exact interval union of direct children to prevent double-counting overlapping siblings.
+				childStart := ev.TS
 				childEnd := ev.End()
+				if pStart := events[parent].TS; childStart < pStart {
+					childStart = pStart
+				}
 				if pEnd := events[parent].End(); childEnd > pEnd {
 					childEnd = pEnd
 				}
-				if childEnd > ev.TS {
-					childSum[parent] += childEnd - ev.TS
+				if childEnd > childStart {
+					if prevEnd, ok := lastChildEnd[parent]; ok && childStart < prevEnd {
+						if childEnd > prevEnd {
+							childSum[parent] += childEnd - prevEnd
+							lastChildEnd[parent] = childEnd
+						}
+					} else {
+						childSum[parent] += childEnd - childStart
+						lastChildEnd[parent] = childEnd
+					}
 				}
 			}
 
 			// Determine nearest owning cpu_op (or annotation/python fallback).
 			if ev.Kind == trace.KindCPUOp {
 				idx.OwnerCPUOp[evIdx] = evIdx
-				// Leaf-most cpu_op overwrites extToCPUOp because children are visited after parents.
+				// Leaf-most cpu_op on this PID overwrites extByPID because children are visited after parents.
 				if ev.HasExternalID() {
-					extToCPUOp[ev.ExternalID] = evIdx
+					k := pidExtKey{pid: ev.PID, extID: ev.ExternalID}
+					extByPID[k] = evIdx
 				}
 			} else {
 				owner := int32(-1)
@@ -160,6 +248,8 @@ func Build(tr *trace.Trace) *Index {
 			stack = append(stack, evIdx)
 		}
 
+		idx.threadPrefixMax[key] = prefMax
+
 		for _, evIdx := range spans {
 			self := events[evIdx].Dur - childSum[evIdx]
 			if self < 0 {
@@ -167,6 +257,21 @@ func Build(tr *trace.Trace) *Index {
 			}
 			idx.SelfTimeUs[evIdx] = self
 		}
+	}
+
+	// Build extAny from final leaf-most per-PID entries (sorted deterministically by PID).
+	extKeys := make([]pidExtKey, 0, len(extByPID))
+	for k := range extByPID {
+		extKeys = append(extKeys, k)
+	}
+	sort.Slice(extKeys, func(i, j int) bool {
+		if extKeys[i].extID != extKeys[j].extID {
+			return extKeys[i].extID < extKeys[j].extID
+		}
+		return extKeys[i].pid < extKeys[j].pid
+	})
+	for _, k := range extKeys {
+		extAny[k.extID] = append(extAny[k.extID], extByPID[k])
 	}
 
 	// Sort SyncEvents by timestamp for fast sweep-line overlap with GPU idle gaps.
@@ -180,9 +285,126 @@ func Build(tr *trace.Trace) *Index {
 		}
 	}
 
-	// Step 3: Build ac2g flow fallback maps (if present) and link GPU events -> runtime API -> owning CPU op.
+	// Step 3: Build ac2g flow fallback maps and infer device -> hostPID affinity for multi-rank traces.
 	flowToRuntime := buildFlowToRuntime(tr, idx)
 	gpuFlowIDs := buildGPUFlowIndex(tr)
+
+	// Vote device -> hostPID from unique (unambiguous) correlations.
+	for i := range events {
+		ev := &events[i]
+		if ev.Phase != trace.PhaseComplete || !ev.Kind.IsGPU() || !ev.HasCorrelation() {
+			continue
+		}
+		cands := corrToRuntime[ev.Correlation]
+		if len(cands) == 1 {
+			dev := ev.Device
+			if !ev.HasDevice() {
+				dev = 0
+			}
+			addDevVote(dev, events[cands[0]].PID)
+		}
+	}
+	for dev, votes := range devHostVotes {
+		var bestPID int64
+		bestCnt := -1
+		for pid, cnt := range votes {
+			if cnt > bestCnt || (cnt == bestCnt && pid < bestPID) {
+				bestCnt = cnt
+				bestPID = pid
+			}
+		}
+		if bestCnt > 0 {
+			idx.DeviceHostPID[dev] = bestPID
+		}
+	}
+
+	// Build rank-order fallback when distinct host PIDs == distinct GPU devices (common in merged multi-rank traces
+	// where every rank starts correlation IDs at 1).
+	sortedHostPIDs := make([]int64, 0, len(hostPIDSet))
+	for pid := range hostPIDSet {
+		sortedHostPIDs = append(sortedHostPIDs, pid)
+	}
+	sort.Slice(sortedHostPIDs, func(i, j int) bool { return sortedHostPIDs[i] < sortedHostPIDs[j] })
+	sortedGPUDevs := make([]int32, 0, len(gpuDevSet))
+	for d := range gpuDevSet {
+		sortedGPUDevs = append(sortedGPUDevs, d)
+	}
+	sort.Slice(sortedGPUDevs, func(i, j int) bool { return sortedGPUDevs[i] < sortedGPUDevs[j] })
+
+	pidToRank := make(map[int64]int, len(sortedHostPIDs))
+	for r, pid := range sortedHostPIDs {
+		pidToRank[pid] = r
+	}
+	devToRank := make(map[int32]int, len(sortedGPUDevs))
+	for r, d := range sortedGPUDevs {
+		devToRank[d] = r
+	}
+	if len(sortedHostPIDs) > 1 && len(sortedHostPIDs) == len(sortedGPUDevs) {
+		for r, d := range sortedGPUDevs {
+			if _, exists := idx.DeviceHostPID[d]; !exists {
+				idx.DeviceHostPID[d] = sortedHostPIDs[r]
+			}
+		}
+	}
+
+	// Track which device claimed each runtime event so multi-rank collisions prefer unclaimed runtimes
+	// while still allowing cudaGraphLaunch (1 runtime -> many kernels on the same device).
+	claimedDevice := make(map[int32]int32, n/4)
+
+	pickBestRuntime := func(cands []int32, gpuEv *trace.Event) int32 {
+		if len(cands) == 0 {
+			return -1
+		}
+		if len(cands) == 1 {
+			return cands[0]
+		}
+		dev := gpuEv.Device
+		if !gpuEv.HasDevice() {
+			dev = 0
+		}
+		preferredHostPID, hasPreferredHost := idx.DeviceHostPID[dev]
+		wantRank, hasDevRank := devToRank[dev]
+		rankMatchAvail := len(sortedHostPIDs) == len(sortedGPUDevs) && len(sortedGPUDevs) > 1
+
+		best := int32(-1)
+		bestTier := 999
+		bestDist := math.Inf(1)
+
+		for _, rtIdx := range cands {
+			rt := &events[rtIdx]
+			lat := gpuEv.TS - rt.TS
+			tier := 50
+
+			// Strongest match: exact explicit device match or exact PID match.
+			if rt.HasDevice() && gpuEv.HasDevice() && rt.Device == gpuEv.Device {
+				tier = 0
+			} else if rt.PID == gpuEv.PID {
+				tier = 1
+			} else if hasPreferredHost && rt.PID == preferredHostPID {
+				tier = 2
+			} else if rankMatchAvail && hasDevRank && pidToRank[rt.PID] == wantRank {
+				tier = 3
+			} else {
+				tier = 10
+			}
+
+			// Penalize candidates already claimed by a different GPU device.
+			if otherDev, claimed := claimedDevice[rtIdx]; claimed && otherDev != dev {
+				tier += 20
+			}
+			// Prefer non-negative launch latency (rt.TS <= gpu.TS) over negative skew.
+			if lat < -1e-6 {
+				tier += 5
+			}
+			dist := math.Abs(lat)
+			if tier < bestTier || (tier == bestTier && dist < bestDist) {
+				bestTier = tier
+				bestDist = dist
+				best = rtIdx
+			}
+		}
+		return best
+	}
 
 	latencies := make([]float64, 0, n/4)
 	var latSum float64
@@ -193,27 +415,31 @@ func Build(tr *trace.Trace) *Index {
 			continue
 		}
 		idx.Stats.TotalGPUEvents++
+		dev := ev.Device
+		if !ev.HasDevice() {
+			dev = 0
+		}
 
 		rtIdx := int32(-1)
 		viaFlow := false
 		if ev.HasCorrelation() {
-			if r, ok := corrToRuntime[ev.Correlation]; ok {
-				rtIdx = r
+			if cands := corrToRuntime[ev.Correlation]; len(cands) > 0 {
+				rtIdx = pickBestRuntime(cands, ev)
 			}
 		}
 		if rtIdx < 0 && len(flowToRuntime) > 0 {
 			// Try matching via ac2g flow finish event at same (PID, TID, TS) or Correlation==Flow.ID.
 			if ev.HasCorrelation() {
-				if r, ok := flowToRuntime[ev.Correlation]; ok {
-					rtIdx = r
-					viaFlow = true
+				if cands := flowToRuntime[ev.Correlation]; len(cands) > 0 {
+					rtIdx = pickBestRuntime(cands, ev)
+					viaFlow = rtIdx >= 0
 				}
 			}
 			if rtIdx < 0 {
 				if fid, ok := lookupGPUFlow(gpuFlowIDs, ev.PID, ev.TID, ev.TS); ok {
-					if r, ok2 := flowToRuntime[fid]; ok2 {
-						rtIdx = r
-						viaFlow = true
+					if cands := flowToRuntime[fid]; len(cands) > 0 {
+						rtIdx = pickBestRuntime(cands, ev)
+						viaFlow = rtIdx >= 0
 					}
 				}
 			}
@@ -221,6 +447,7 @@ func Build(tr *trace.Trace) *Index {
 
 		if rtIdx >= 0 {
 			idx.RuntimeOfGPU[i] = rtIdx
+			claimedDevice[rtIdx] = dev
 			idx.Stats.CorrelatedGPUEvents++
 			if viaFlow {
 				idx.Stats.FlowFallbacks++
@@ -242,9 +469,22 @@ func Build(tr *trace.Trace) *Index {
 			}
 		}
 
-		// Fallback attribution via PyTorch External id.
+		// Fallback attribution via PyTorch External id (scoped by PID / device host PID first).
 		if ev.HasExternalID() {
-			if opIdx, ok := extToCPUOp[ev.ExternalID]; ok {
+			opIdx := int32(-1)
+			if candidate, ok := extByPID[pidExtKey{pid: ev.PID, extID: ev.ExternalID}]; ok {
+				opIdx = candidate
+			} else if hostPID, ok := idx.DeviceHostPID[dev]; ok {
+				if candidate, ok2 := extByPID[pidExtKey{pid: hostPID, extID: ev.ExternalID}]; ok2 {
+					opIdx = candidate
+				}
+			}
+			if opIdx < 0 {
+				if cands := extAny[ev.ExternalID]; len(cands) > 0 {
+					opIdx = pickBestRuntime(cands, ev)
+				}
+			}
+			if opIdx >= 0 {
 				idx.OwnerCPUOp[i] = opIdx
 				idx.Stats.AttributedGPUEvents++
 				idx.Stats.ExternalIDFallbacks++
@@ -322,21 +562,28 @@ func (idx *Index) CallPath(evIdx int32, skipRuntime bool, maxDepth int) []string
 }
 
 // ActiveCPUOpAt returns the deepest host span (preferring cpu_op) active on (pid, tid) at ts.
-// If pid/tid has no spans, falls back to searching all host threads.
+// If pid/tid has no spans, falls back to searching all host threads in deterministic (PID, TID) order.
 func (idx *Index) ActiveCPUOpAt(pid, tid int64, ts float64) int32 {
-	if op := idx.findActiveInSpans(idx.ThreadSpans[trace.PIDTID{PID: pid, TID: tid}], ts); op >= 0 {
+	key := trace.PIDTID{PID: pid, TID: tid}
+	if op := idx.findActiveInThread(key, ts); op >= 0 {
 		return op
 	}
-	// Fallback: memory events sometimes carry device PID or main thread TID mismatch.
-	for _, spans := range idx.ThreadSpans {
-		if op := idx.findActiveInSpans(spans, ts); op >= 0 {
+	// Deterministic fallback across sorted (PID, TID) keys.
+	for _, k := range idx.sortedThreadKeys {
+		if k == key {
+			continue
+		}
+		if op := idx.findActiveInThread(k, ts); op >= 0 {
 			return op
 		}
 	}
 	return -1
 }
 
-func (idx *Index) findActiveInSpans(spans []int32, ts float64) int32 {
+// findActiveInThread finds the deepest active enclosing span at ts in O(log N + depth)
+// using precomputed prefixMaxEnd and ParentIdx climbing (no arbitrary backward scan cliff).
+func (idx *Index) findActiveInThread(key trace.PIDTID, ts float64) int32 {
+	spans := idx.ThreadSpans[key]
 	if len(spans) == 0 {
 		return -1
 	}
@@ -345,29 +592,77 @@ func (idx *Index) findActiveInSpans(spans []int32, ts float64) int32 {
 	hi := sort.Search(len(spans), func(i int) bool {
 		return events[spans[i]].TS > ts
 	})
+	if hi == 0 {
+		return -1
+	}
+
+	prefMax := idx.threadPrefixMax[key]
+	if len(prefMax) == len(spans) && prefMax[hi-1] < ts {
+		return -1
+	}
+
 	bestCPUOp := int32(-1)
 	bestFallback := int32(-1)
-	// Walk backward through spans starting at or before ts.
-	// Limit scan window for long threads, checking enclosing spans.
-	scanned := 0
-	for i := hi - 1; i >= 0 && scanned < 2048; i-- {
-		scanned++
-		evIdx := spans[i]
-		ev := &events[evIdx]
-		if ev.End() < ts {
-			continue
-		}
-		if ev.Kind == trace.KindCPUOp {
-			bestCPUOp = evIdx
-			break
-		}
-		if bestFallback < 0 && (ev.Kind == trace.KindUserAnnotation || ev.Kind == trace.KindPythonFunc) {
-			bestFallback = evIdx
+
+	checkChain := func(startEvIdx int32) {
+		cur := startEvIdx
+		steps := 0
+		for cur >= 0 && steps < 256 {
+			steps++
+			ev := &events[cur]
+			if ev.End() >= ts {
+				if ev.Kind == trace.KindCPUOp {
+					bestCPUOp = cur
+					return
+				}
+				if bestFallback < 0 && (ev.Kind == trace.KindUserAnnotation || ev.Kind == trace.KindPythonFunc) {
+					bestFallback = cur
+				}
+			}
+			cur = idx.ParentIdx[cur]
 		}
 	}
+
+	// 1. Climb ParentIdx chain from the latest span starting <= ts.
+	// For strictly nested call trees this finds the exact deepest enclosing span in O(depth).
+	checkChain(spans[hi-1])
 	if bestCPUOp >= 0 {
 		return bestCPUOp
 	}
+
+	// 2. If non-strictly nested spans exist, binary search the earliest index where prefixMaxEnd >= ts
+	// and check its chain (and a bounded tail of recent spans before hi-1).
+	if len(prefMax) == len(spans) {
+		firstCover := sort.Search(hi, func(i int) bool {
+			return prefMax[i] >= ts
+		})
+		if firstCover < hi {
+			// Check recent preceding spans down to firstCover, stopping early once prefixMaxEnd < ts.
+			limit := hi - 2
+			checked := 0
+			for i := limit; i >= firstCover && checked < 64; i-- {
+				if prefMax[i] < ts {
+					break
+				}
+				checked++
+				evIdx := spans[i]
+				if events[evIdx].End() >= ts {
+					checkChain(evIdx)
+					if bestCPUOp >= 0 {
+						return bestCPUOp
+					}
+				}
+			}
+			// Always check firstCover itself (guaranteed to have End() >= ts by prefixMax definition).
+			if events[spans[firstCover]].End() >= ts {
+				checkChain(spans[firstCover])
+				if bestCPUOp >= 0 {
+					return bestCPUOp
+				}
+			}
+		}
+	}
+
 	return bestFallback
 }
 
@@ -389,15 +684,16 @@ func percentileSorted(sorted []float64, p float64) float64 {
 }
 
 type gpuFlowPoint struct {
-	ts float64
-	id int64
+	ts   float64
+	id   int64
+	used bool
 }
 
-func buildFlowToRuntime(tr *trace.Trace, idx *Index) map[int64]int32 {
+func buildFlowToRuntime(tr *trace.Trace, idx *Index) map[int64][]int32 {
 	if len(tr.Flows) == 0 {
 		return nil
 	}
-	out := make(map[int64]int32, len(tr.Flows)/2)
+	out := make(map[int64][]int32, len(tr.Flows)/2)
 	events := tr.Events
 	for _, fl := range tr.Flows {
 		if fl.Phase != trace.PhaseFlowStart {
@@ -417,7 +713,7 @@ func buildFlowToRuntime(tr *trace.Trace, idx *Index) map[int64]int32 {
 				continue
 			}
 			if ev.Kind == trace.KindCUDARuntime || ev.Kind == trace.KindCUDADriver {
-				out[fl.ID] = evIdx
+				out[fl.ID] = append(out[fl.ID], evIdx)
 				break
 			}
 		}
@@ -443,14 +739,29 @@ func buildGPUFlowIndex(tr *trace.Trace) map[trace.PIDTID][]gpuFlowPoint {
 	return m
 }
 
+// lookupGPUFlow scans all ac2g flow finish endpoints within [ts-1.0, ts+1.0]
+// and returns the closest-timestamp match (preferring unconsumed 1:1 endpoints).
 func lookupGPUFlow(idx map[trace.PIDTID][]gpuFlowPoint, pid, tid int64, ts float64) (int64, bool) {
 	pts := idx[trace.PIDTID{PID: pid, TID: tid}]
 	if len(pts) == 0 {
 		return 0, false
 	}
 	pos := sort.Search(len(pts), func(i int) bool { return pts[i].ts >= ts-1.0 })
-	if pos < len(pts) && math.Abs(pts[pos].ts-ts) <= 1.0 {
-		return pts[pos].id, true
+	bestIdx := -1
+	bestDist := math.Inf(1)
+	for i := pos; i < len(pts) && pts[i].ts <= ts+1.0; i++ {
+		d := math.Abs(pts[i].ts - ts)
+		// Prefer unconsumed points; if both same consumed state, pick closest timestamp.
+		if bestIdx < 0 ||
+			(!pts[i].used && pts[bestIdx].used) ||
+			(pts[i].used == pts[bestIdx].used && d < bestDist) {
+			bestIdx = i
+			bestDist = d
+		}
+	}
+	if bestIdx >= 0 {
+		pts[bestIdx].used = true
+		return pts[bestIdx].id, true
 	}
 	return 0, false
 }
