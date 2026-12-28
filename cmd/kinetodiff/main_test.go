@@ -192,3 +192,71 @@ func TestCLIValidationHelpStdinMultiOutputAndGateRepros(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIClusterStragglerEndToEndAndGate(t *testing.T) {
+	dir := t.TempDir()
+	clusterDir := filepath.Join(dir, "ranks")
+
+	// 1. Generate 4-rank cluster-straggler demo traces.
+	var out, errBuf bytes.Buffer
+	code := run([]string{"gen-demo", "--out-dir", clusterDir, "--scenario", "cluster-straggler", "--ranks", "4"}, &out, &errBuf)
+	if code != exitOK {
+		t.Fatalf("gen-demo cluster-straggler failed (code=%d): %s", code, errBuf.String())
+	}
+
+	// 2. Verify cluster --help contains no NaN defaults.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"cluster", "--help"}, &out, &errBuf); code != exitOK || strings.Contains(errBuf.String(), "NaN") {
+		t.Fatalf("cluster --help unexpected: code=%d stderr=%s", code, errBuf.String())
+	}
+
+	// 3. Run cluster with strict skew gate -> must return exitGateFail (1) AND emit all 4 outputs in one pass!
+	cHTML := filepath.Join(dir, "cluster.html")
+	cMD := filepath.Join(dir, "cluster.md")
+	cJSON := filepath.Join(dir, "cluster.json")
+	cTxt := filepath.Join(dir, "cluster.txt")
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{
+		"cluster", clusterDir,
+		"--max-compute-skew-pct", "15.0",
+		"--max-mem-imbalance-pct", "20.0",
+		"--out-html", cHTML,
+		"--out-md", cMD,
+		"--out-json", cJSON,
+		"--out-text", cTxt,
+	}, &out, &errBuf)
+	if code != exitGateFail {
+		t.Fatalf("expected exitGateFail (1) on cluster-straggler, got %d (stderr=%s)", code, errBuf.String())
+	}
+	for _, p := range []string{cHTML, cMD, cJSON, cTxt} {
+		data, err := os.ReadFile(p)
+		if err != nil || len(data) == 0 {
+			t.Fatalf("expected non-empty cluster report %s: err=%v", p, err)
+		}
+	}
+	txtData, _ := os.ReadFile(cTxt)
+	if !strings.Contains(string(txtData), "PERSISTENT_STRAGGLER") || !strings.Contains(string(txtData), "Rank 3") {
+		t.Fatalf("expected persistent straggler on Rank 3 in cluster text:\n%s", string(txtData))
+	}
+
+	// 4. Relaxed gate passes cleanly with exitOK (0).
+	out.Reset()
+	errBuf.Reset()
+	code = run([]string{
+		"cluster", clusterDir,
+		"--max-compute-skew-pct", "50.0",
+		"--max-mem-imbalance-pct", "60.0",
+		"--min-cluster-active-pct", "50.0",
+	}, &out, &errBuf)
+	if code != exitOK {
+		t.Fatalf("expected exitOK (0) under relaxed cluster gate, got %d (stderr=%s)", code, errBuf.String())
+	}
+
+	// 5. Invalid NaN gate flag -> exitErr (2).
+	errBuf.Reset()
+	if code := run([]string{"cluster", clusterDir, "--max-compute-skew-pct", "NaN"}, &out, &errBuf); code != exitErr {
+		t.Fatalf("expected exitErr (2) for NaN cluster gate flag, got %d", code)
+	}
+}

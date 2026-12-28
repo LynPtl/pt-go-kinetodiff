@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/LynPtl/pt-go-kinetodiff/internal/analyze"
+	"github.com/LynPtl/pt-go-kinetodiff/internal/cluster"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/diff"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/gate"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/parser"
@@ -73,6 +74,8 @@ func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer) int 
 		return runAnalyze(args[1:], stdin, stdout, stderr)
 	case "diff":
 		return runDiff(args[1:], stdin, stdout, stderr)
+	case "cluster":
+		return runCluster(args[1:], stdout, stderr)
 	case "gen-demo":
 		return runGenDemo(args[1:], stdout, stderr)
 	case "version", "--version", "-v":
@@ -94,13 +97,15 @@ func printUsage(w io.Writer) {
 Usage:
   kinetodiff analyze <trace.json[.gz] | -> [flags]
   kinetodiff diff <baseline.json[.gz] | -> <candidate.json[.gz] | -> [flags]
+  kinetodiff cluster <dir-or-rank-traces...> [flags]
   kinetodiff gen-demo --out-dir <dir> [flags]
   kinetodiff version
 
 Commands:
   analyze   Analyze a single Kineto/Chrome trace (HTA-aligned sweep-line breakdown, bubbles, occupancy, memory, diagnostics)
   diff      Semantic Before/After comparison with parallel loading, kernel normalization, and CI regression gate
-  gen-demo  Generate realistic synthetic PyTorch Kineto demo traces (baseline + pathologies)
+  cluster   Multi-rank distributed DDP/FSDP/TP straggler, NCCL barrier skew, and Rank-0 VRAM imbalance analysis
+  gen-demo  Generate realistic synthetic PyTorch Kineto demo traces (baseline, pathologies, or cluster-straggler)
   version   Print version and build metadata
 
 Exit Codes:
@@ -539,15 +544,181 @@ func runDiff(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
+func runCluster(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("cluster", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	format := fs.String("format", "text", "Output format: text, json, markdown, html")
+	outPath := fs.String("out", "", "Write primary report to file instead of stdout")
+	outHTML := fs.String("out-html", "", "Write interactive HTML cluster dashboard to file in the same pass")
+	outMD := fs.String("out-md", "", "Write Markdown cluster summary to file in the same pass")
+	outJSON := fs.String("out-json", "", "Write JSON cluster report to file in the same pass")
+	outText := fs.String("out-text", "", "Write text cluster summary to file in the same pass")
+	kernelWaitUs := fs.Float64("kernel-wait-us", 30.0, "Max inter-kernel gap (us) classified as Kernel Wait")
+	clipToSteps := fs.Bool("clip-to-steps", false, "Clip GPU temporal/idle analysis strictly to ProfilerStep#* bounds")
+	skipWarmup := fs.Int("skip-warmup-steps", 0, "Number of initial ProfilerStep#* iterations to skip as warmup")
+	maxTraceBytes := fs.Int64("max-trace-bytes", parser.DefaultMaxDecompressedBytes, "Max decompressed bytes safety cap per rank trace")
+	workers := fs.Int("workers", 0, "Max concurrent rank parse/analyze workers (0 = NumCPU)")
+
+	var (
+		maxComputeSkew   optionalFloatFlag
+		maxCommSkew      optionalFloatFlag
+		maxMemImbalance  optionalFloatFlag
+		minClusterActive optionalFloatFlag
+	)
+	fs.Var(&maxComputeSkew, "max-compute-skew-pct", "Fail if cross-rank compute skew exceeds X%")
+	fs.Var(&maxCommSkew, "max-comm-skew-pct", "Fail if cross-rank NCCL comm skew exceeds X%")
+	fs.Var(&maxMemImbalance, "max-mem-imbalance-pct", "Fail if cross-rank peak VRAM imbalance exceeds X%")
+	fs.Var(&minClusterActive, "min-cluster-active-pct", "Fail if mean cluster GPU active % drops below X%")
+
+	reordered := reorderFlags(args, map[string]bool{"clip-to-steps": true})
+	if err := fs.Parse(reordered); err != nil {
+		if err == flag.ErrHelp {
+			return exitOK
+		}
+		return exitErr
+	}
+	if fs.NArg() < 1 {
+		fmt.Fprintln(stderr, "error: cluster requires a directory, glob, or rank trace paths: kinetodiff cluster <dir-or-files...> [flags]")
+		return exitErr
+	}
+
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+
+	normFmt, ok := normalizeFormat(*format)
+	if !ok {
+		fmt.Fprintf(stderr, "error: unsupported format %q (valid: text, json, markdown, html)\n", *format)
+		return exitErr
+	}
+	if math.IsNaN(*kernelWaitUs) || math.IsInf(*kernelWaitUs, 0) || *kernelWaitUs <= 0 {
+		fmt.Fprintf(stderr, "error: --kernel-wait-us must be a finite number > 0 (got %v)\n", *kernelWaitUs)
+		return exitErr
+	}
+	if *skipWarmup < 0 {
+		fmt.Fprintf(stderr, "error: --skip-warmup-steps must be >= 0 (got %d)\n", *skipWarmup)
+		return exitErr
+	}
+	if *maxTraceBytes <= 0 {
+		fmt.Fprintf(stderr, "error: --max-trace-bytes must be > 0 (got %d)\n", *maxTraceBytes)
+		return exitErr
+	}
+	if *workers < 0 {
+		fmt.Fprintf(stderr, "error: --workers must be >= 0 (got %d)\n", *workers)
+		return exitErr
+	}
+
+	var gatePol cluster.GatePolicy
+	if maxComputeSkew.set {
+		gatePol.MaxComputeSkewPct = cluster.Float64Ptr(maxComputeSkew.val)
+	}
+	if maxCommSkew.set {
+		gatePol.MaxCommSkewPct = cluster.Float64Ptr(maxCommSkew.val)
+	}
+	if maxMemImbalance.set {
+		gatePol.MaxMemImbalancePct = cluster.Float64Ptr(maxMemImbalance.val)
+	}
+	if minClusterActive.set {
+		gatePol.MinClusterActivePct = cluster.Float64Ptr(minClusterActive.val)
+	}
+	if err := gatePol.Validate(); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return exitErr
+	}
+
+	cOpts := cluster.DefaultOptions()
+	cOpts.AnalyzeOptions.KernelWaitThresholdUs = *kernelWaitUs
+	cOpts.AnalyzeOptions.ClipToSteps = *clipToSteps
+	cOpts.AnalyzeOptions.SkipWarmupSteps = *skipWarmup
+	cOpts.ParseOptions.MaxDecompressedBytes = *maxTraceBytes
+	if *workers > 0 {
+		cOpts.MaxWorkers = *workers
+	}
+
+	cr, err := cluster.LoadAndAnalyze(fs.Args(), cOpts)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return exitErr
+	}
+
+	var gateRes *diff.GateSummary
+	if gatePol.HasRules() {
+		gateRes = cluster.EvaluateGate(cr, gatePol)
+	}
+
+	writeClusterFmt := func(w io.Writer, f string) error {
+		switch f {
+		case "text":
+			return report.WriteClusterText(w, cr)
+		case "json":
+			return report.WriteClusterJSON(w, cr)
+		case "markdown":
+			return report.WriteClusterMarkdown(w, cr)
+		case "html":
+			return report.WriteClusterHTML(w, cr)
+		default:
+			return fmt.Errorf("unsupported format %q", f)
+		}
+	}
+
+	hasMulti := *outHTML != "" || *outMD != "" || *outJSON != "" || *outText != ""
+	if hasMulti {
+		if *outHTML != "" {
+			if err := writeReportFile(*outHTML, func(w io.Writer) error { return writeClusterFmt(w, "html") }); err != nil {
+				fmt.Fprintf(stderr, "error writing cluster HTML report: %v\n", err)
+				return exitErr
+			}
+		}
+		if *outMD != "" {
+			if err := writeReportFile(*outMD, func(w io.Writer) error { return writeClusterFmt(w, "markdown") }); err != nil {
+				fmt.Fprintf(stderr, "error writing cluster Markdown report: %v\n", err)
+				return exitErr
+			}
+		}
+		if *outJSON != "" {
+			if err := writeReportFile(*outJSON, func(w io.Writer) error { return writeClusterFmt(w, "json") }); err != nil {
+				fmt.Fprintf(stderr, "error writing cluster JSON report: %v\n", err)
+				return exitErr
+			}
+		}
+		if *outText != "" {
+			if err := writeReportFile(*outText, func(w io.Writer) error { return writeClusterFmt(w, "text") }); err != nil {
+				fmt.Fprintf(stderr, "error writing cluster text report: %v\n", err)
+				return exitErr
+			}
+		}
+	}
+
+	if !hasMulti || *outPath != "" || visited["format"] {
+		if *outPath != "" {
+			if err := writeReportFile(*outPath, func(w io.Writer) error { return writeClusterFmt(w, normFmt) }); err != nil {
+				fmt.Fprintf(stderr, "error writing cluster report: %v\n", err)
+				return exitErr
+			}
+		} else {
+			if err := writeClusterFmt(stdout, normFmt); err != nil {
+				fmt.Fprintf(stderr, "error writing cluster report: %v\n", err)
+				return exitErr
+			}
+		}
+	}
+
+	if gateRes != nil && !gateRes.Passed {
+		return exitGateFail
+	}
+	return exitOK
+}
+
 func runGenDemo(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("gen-demo", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
 	outDir := fs.String("out-dir", "", "Output directory for generated demo traces (required)")
-	scenarioStr := fs.String("scenario", "all", "Scenario: all, baseline, sync-leak, tiny-kernels, dataloader-starve, comm-overlap")
+	scenarioStr := fs.String("scenario", "all", "Scenario: all, baseline, sync-leak, tiny-kernels, dataloader-starve, comm-overlap, cluster-straggler")
 	scaleStr := fs.String("scale", "small", "Scale: small (~2MB) or large (~60MB)")
 	seed := fs.Int64("seed", 42, "Deterministic PRNG seed")
 	gz := fs.Bool("gzip", false, "Write gzip-compressed .json.gz traces")
+	ranks := fs.Int("ranks", 4, "Number of distributed ranks for cluster-straggler scenario (2..64)")
 
 	reordered := reorderFlags(args, map[string]bool{"gzip": true})
 	if err := fs.Parse(reordered); err != nil {
@@ -576,6 +747,7 @@ func runGenDemo(args []string, stdout, stderr io.Writer) int {
 		Scale:    scale,
 		Seed:     *seed,
 		Gzip:     *gz,
+		Ranks:    *ranks,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
