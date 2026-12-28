@@ -74,42 +74,43 @@ func discoverTraceItems(inputs []string) ([]discoveredTrace, error) {
 	}
 
 	for _, inp := range inputs {
-		if strings.ContainsAny(inp, "*?[") {
-			matches, err := filepath.Glob(inp)
-			if err != nil {
-				return nil, fmt.Errorf("invalid glob pattern %q: %w", inp, err)
-			}
-			sort.Strings(matches)
-			for _, m := range matches {
-				fi, serr := os.Stat(m)
-				if serr == nil && !fi.IsDir() && isTraceFile(m) {
-					addFile(m, true)
+		// Check os.Stat BEFORE glob expansion so directories containing glob metacharacters
+		// (e.g. "runs[1]") are opened as real directories instead of treated as patterns.
+		if fi, err := os.Stat(inp); err == nil {
+			if fi.IsDir() {
+				entries, derr := os.ReadDir(inp)
+				if derr != nil {
+					return nil, fmt.Errorf("read directory %q: %w", inp, derr)
 				}
+				for _, e := range entries {
+					fullPath := filepath.Join(inp, e.Name())
+					// Use os.Stat (not e.IsDir) so symlinks pointing to directories are skipped properly.
+					sfi, serr := os.Stat(fullPath)
+					if serr != nil || sfi.IsDir() {
+						continue
+					}
+					if isTraceFile(e.Name()) {
+						addFile(fullPath, true)
+					}
+				}
+			} else {
+				addFile(inp, false)
 			}
 			continue
-		}
-		fi, err := os.Stat(inp)
-		if err != nil {
+		} else if !strings.ContainsAny(inp, "*?[") {
 			return nil, fmt.Errorf("stat %q: %w", inp, err)
 		}
-		if fi.IsDir() {
-			entries, err := os.ReadDir(inp)
-			if err != nil {
-				return nil, fmt.Errorf("read directory %q: %w", inp, err)
+
+		matches, err := filepath.Glob(inp)
+		if err != nil {
+			return nil, fmt.Errorf("invalid glob pattern %q: %w", inp, err)
+		}
+		sort.Strings(matches)
+		for _, m := range matches {
+			fi, serr := os.Stat(m)
+			if serr == nil && !fi.IsDir() && isTraceFile(m) {
+				addFile(m, true)
 			}
-			for _, e := range entries {
-				fullPath := filepath.Join(inp, e.Name())
-				// Use os.Stat (not e.IsDir) so symlinks pointing to directories are skipped properly.
-				sfi, serr := os.Stat(fullPath)
-				if serr != nil || sfi.IsDir() {
-					continue
-				}
-				if isTraceFile(e.Name()) {
-					addFile(fullPath, true)
-				}
-			}
-		} else {
-			addFile(inp, false)
 		}
 	}
 

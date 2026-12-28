@@ -412,6 +412,10 @@ func TestCLIServeFlagValidation(t *testing.T) {
 		t.Fatalf("serve --max-upload-mb 0 expected exit 2, got %d", code)
 	}
 	errBuf.Reset()
+	if code := run([]string{"serve", "--max-upload-mb", "99999999999999"}, &out, &errBuf); code != exitErr {
+		t.Fatalf("serve overflow --max-upload-mb expected exit 2, got %d", code)
+	}
+	errBuf.Reset()
 	if code := run([]string{"serve", "--workspace", filepath.Join(t.TempDir(), "does-not-exist")}, &out, &errBuf); code != exitErr {
 		t.Fatalf("serve nonexistent workspace expected exit 2, got %d", code)
 	}

@@ -281,6 +281,15 @@ tbody tr:hover { background: var(--bg-hover); }
     const saved = localStorage.getItem('kinetodiff-theme');
     if (saved === 'light' || saved === 'dark') applyTheme(saved, false);
   } catch (e) {}
+  if (window.self !== window.top) {
+    const hdr = document.querySelector('header.topbar');
+    if (hdr) hdr.style.display = 'none';
+  }
+  window.addEventListener('message', e => {
+    if (e && e.data && e.data.type === 'kinetodiff-theme' && (e.data.theme === 'dark' || e.data.theme === 'light')) {
+      try { applyTheme(e.data.theme, true); } catch (err) { applyTheme(e.data.theme, false); }
+    }
+  });
 
   // Header & Footer
   document.getElementById('traceMeta').textContent =

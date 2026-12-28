@@ -1119,8 +1119,8 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error: --addr must not be empty")
 		return exitErr
 	}
-	if *maxUploadMB <= 0 {
-		fmt.Fprintf(stderr, "error: --max-upload-mb must be > 0 (got %d)\n", *maxUploadMB)
+	if *maxUploadMB <= 0 || *maxUploadMB > 4096 {
+		fmt.Fprintf(stderr, "error: --max-upload-mb must be between 1 and 4096 (got %d)\n", *maxUploadMB)
 		return exitErr
 	}
 	if *maxTraceBytes <= 0 {

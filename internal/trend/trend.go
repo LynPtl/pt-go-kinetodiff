@@ -331,13 +331,18 @@ func loadSingleRun(path string, opts Options) (*analyze.Report, string, error) {
 
 // tryLoadAnalyzeReportJSON inspects top-level JSON keys via a streaming decoder (supporting gzip
 // and arbitrary key ordering / >8 KiB metadata prefixes) and returns (true, rep, nil) if the file
-// is a kinetodiff analyze Report JSON document.
+// is a kinetodiff analyze Report JSON document. Caps report JSON buffering to 64 MiB.
 func tryLoadAnalyzeReportJSON(path string, maxBytes int64) (bool, *analyze.Report, error) {
+	const maxReportJSONBytes = int64(64 << 20)
 	if maxBytes <= 0 {
 		maxBytes = parser.DefaultMaxDecompressedBytes
 	}
+	reportLimit := maxBytes
+	if reportLimit > maxReportJSONBytes {
+		reportLimit = maxReportJSONBytes
+	}
 
-	openStream := func() (io.Reader, func(), error) {
+	openStream := func(limit int64) (io.Reader, func(), error) {
 		f, err := os.Open(path)
 		if err != nil {
 			return nil, nil, err
@@ -354,15 +359,15 @@ func tryLoadAnalyzeReportJSON(path string, maxBytes int64) (bool, *analyze.Repor
 				f.Close()
 				return nil, nil, nil // let parser handle malformed gzip
 			}
-			return io.LimitReader(bufio.NewReaderSize(gzr, 32*1024), maxBytes+1), func() {
+			return io.LimitReader(bufio.NewReaderSize(gzr, 32*1024), limit+1), func() {
 				gzr.Close()
 				f.Close()
 			}, nil
 		}
-		return io.LimitReader(br, maxBytes+1), func() { f.Close() }, nil
+		return io.LimitReader(br, limit+1), func() { f.Close() }, nil
 	}
 
-	r, cleanup, err := openStream()
+	r, cleanup, err := openStream(reportLimit)
 	if err != nil || r == nil {
 		return false, nil, err
 	}
@@ -372,7 +377,7 @@ func tryLoadAnalyzeReportJSON(path string, maxBytes int64) (bool, *analyze.Repor
 		return false, nil, nil
 	}
 
-	r2, cleanup2, err := openStream()
+	r2, cleanup2, err := openStream(reportLimit)
 	if err != nil || r2 == nil {
 		return false, nil, err
 	}
@@ -382,8 +387,8 @@ func tryLoadAnalyzeReportJSON(path string, maxBytes int64) (bool, *analyze.Repor
 	if err != nil {
 		return false, nil, err
 	}
-	if int64(len(data)) > maxBytes {
-		return false, nil, fmt.Errorf("report JSON exceeds max bytes limit (%d)", maxBytes)
+	if int64(len(data)) > reportLimit {
+		return false, nil, fmt.Errorf("report JSON exceeds max bytes limit (%d)", reportLimit)
 	}
 
 	var rep analyze.Report

@@ -266,7 +266,7 @@
         </div>
       </div>
 
-      <!-- Diff Gate Thresholds -->
+      <!-- Diff Gate Thresholds (all 9 gate.Policy parameters) -->
       <div class="card" id="gateCardDiff" style="display:none;">
         <div class="card-title">CI Regression Gate (Diff)</div>
         <div class="grid-2">
@@ -276,6 +276,9 @@
           <div class="field"><label for="gDiffMem">Max VRAM +%</label><input type="number" id="gDiffMem" step="1" placeholder="e.g. 10.0" /></div>
           <div class="field"><label for="gDiffKern">Max Kernel +%</label><input type="number" id="gDiffKern" step="1" placeholder="e.g. 15.0" /></div>
           <div class="field"><label for="gDiffAdded">Max Added ms</label><input type="number" id="gDiffAdded" step="0.5" placeholder="e.g. 2.0" /></div>
+          <div class="field"><label for="gDiffOvlp">Min Overlap %</label><input type="number" id="gDiffOvlp" step="1" min="0" max="100" placeholder="e.g. 50.0" /></div>
+          <div class="field"><label for="gDiffKImp">Kern Min Impact ms</label><input type="number" id="gDiffKImp" step="0.1" min="0" placeholder="0.5" /></div>
+          <div class="field"><label for="gDiffKBase">Kern Min Base ms</label><input type="number" id="gDiffKBase" step="0.1" min="0" placeholder="0.1" /></div>
         </div>
       </div>
 
@@ -354,7 +357,7 @@
             </button>
           </div>
         </div>
-        <iframe id="reportFrame" class="report-frame" style="display:none;" title="Interactive KinetoDiff Report"></iframe>
+        <iframe id="reportFrame" class="report-frame" sandbox="allow-scripts allow-downloads" style="display:none;" title="Interactive KinetoDiff Report"></iframe>
       </div>
     </main>
   </div>
@@ -368,6 +371,8 @@
   let workspace = { workspace_name: '.', files: [], dirs: [] };
   let uploadedFiles = [];
   let lastResult = null;
+  let activeAbort = null;
+  let requestSeq = 0;
 
   const themeBtn = document.getElementById('themeToggle');
   const sidebar = document.getElementById('sidebar');
@@ -397,14 +402,8 @@
 
   function syncIframeTheme(theme) {
     try {
-      const doc = reportFrame.contentDocument;
-      if (doc && doc.documentElement) {
-        doc.documentElement.setAttribute('data-theme', theme);
-        const btn = doc.getElementById('themeToggle');
-        if (btn) btn.textContent = theme === 'dark' ? 'Light Theme' : 'Dark Theme';
-        if (reportFrame.contentWindow) {
-          reportFrame.contentWindow.dispatchEvent(new Event('resize'));
-        }
+      if (reportFrame.contentWindow) {
+        reportFrame.contentWindow.postMessage({ type: 'kinetodiff-theme', theme }, '*');
       }
     } catch (e) {}
   }
@@ -468,8 +467,15 @@
   }
   document.getElementById('clearUploadBtn').addEventListener('click', clearUploads);
 
+  function naturalCmp(a, b) {
+    return String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' });
+  }
+
   function setUploadedFiles(fileList) {
     uploadedFiles = Array.from(fileList || []);
+    if (currentMode === 'trend' || currentMode === 'cluster') {
+      uploadedFiles.sort((a, b) => naturalCmp(a.name, b.name));
+    }
     const st = document.getElementById('uploadStatus');
     const clr = document.getElementById('clearUploadBtn');
     if (!uploadedFiles.length) {
@@ -516,7 +522,13 @@
     } else if (preferredIdx >= 0 && preferredIdx < files.length) {
       sel.value = files[preferredIdx].path;
     }
+    sel.title = sel.value || '';
   }
+
+  ['analyzeSelect', 'diffBaseSelect', 'diffCandSelect', 'multiDirSelect'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('change', () => { el.title = el.value || ''; });
+  });
 
   function renderWorkspacePickers() {
     const q = (document.getElementById('wsSearch').value || '').trim().toLowerCase();
@@ -551,6 +563,7 @@
     cl.innerHTML = '';
     files.slice(0, 80).forEach(f => {
       const lbl = document.createElement('label');
+      lbl.title = f.path;
       const cb = document.createElement('input');
       cb.type = 'checkbox';
       cb.value = f.path;
@@ -558,11 +571,17 @@
       lbl.appendChild(document.createTextNode(f.path));
       cl.appendChild(lbl);
     });
+    if (files.length > 80) {
+      const note = document.createElement('div');
+      note.style.cssText = 'font-size:10.5px;color:var(--muted);padding-top:4px;';
+      note.textContent = 'Showing 80 of ' + files.length + ' files — use filter above';
+      cl.appendChild(note);
+    }
   }
 
-  async function loadWorkspace() {
+  async function loadWorkspace(forceRefresh) {
     try {
-      const res = await fetch('/api/workspace');
+      const res = await fetch(forceRefresh ? '/api/workspace?refresh=1' : '/api/workspace');
       const data = await res.json();
       if (!res.ok || !data.ok) throw new Error(data.error || 'Workspace scan failed');
       workspace = data.workspace || { workspace_name: '.', files: [], dirs: [] };
@@ -577,7 +596,7 @@
   }
 
   document.getElementById('wsSearch').addEventListener('input', renderWorkspacePickers);
-  document.getElementById('refreshWsBtn').addEventListener('click', loadWorkspace);
+  document.getElementById('refreshWsBtn').addEventListener('click', () => loadWorkspace(true));
 
   function optNum(id) {
     const raw = (document.getElementById(id).value || '').trim();
@@ -617,10 +636,14 @@
     const demoBtn = document.getElementById('runDemoBtn');
     runBtn.disabled = busy;
     demoBtn.disabled = busy;
+    document.querySelectorAll('.quick-card').forEach(el => { el.disabled = busy; });
     runBtn.textContent = busy ? 'Analyzing...' : 'Run Analysis';
   }
 
   async function runAnalysis() {
+    if (activeAbort) activeAbort.abort();
+    activeAbort = new AbortController();
+    const mySeq = ++requestSeq;
     setBusy(true);
     showError('');
     const t0 = performance.now();
@@ -631,7 +654,7 @@
       const kw = Number(document.getElementById('optKernelWait').value || 30);
 
       let url = '/api/' + currentMode;
-      let fetchOpts = { method: 'POST' };
+      let fetchOpts = { method: 'POST', signal: activeAbort.signal, headers: { 'X-Kinetodiff-Studio': '1' } };
       let title = currentMode.toUpperCase();
 
       if (currentMode === 'analyze') {
@@ -646,13 +669,17 @@
         } else {
           const p = document.getElementById('analyzeSelect').value;
           if (!p) throw new Error('Select a workspace trace or upload a .json/.json.gz file.');
-          fetchOpts.headers = { 'Content-Type': 'application/json' };
+          fetchOpts.headers['Content-Type'] = 'application/json';
           fetchOpts.body = JSON.stringify({ path: p, clip_to_steps: clip, skip_warmup_steps: skip, kernel_wait_us: kw });
           title = 'Analyze: ' + p;
         }
       } else if (currentMode === 'diff') {
         const gBubble = optNum('gDiffBubble'), gSync = optNum('gDiffSync'), gWall = optNum('gDiffWall'),
-              gMem = optNum('gDiffMem'), gKern = optNum('gDiffKern'), gAdded = optNum('gDiffAdded');
+              gMem = optNum('gDiffMem'), gKern = optNum('gDiffKern'), gAdded = optNum('gDiffAdded'),
+              gOvlp = optNum('gDiffOvlp'), gKImp = optNum('gDiffKImp'), gKBase = optNum('gDiffKBase');
+        if (uploadedFiles.length === 1) {
+          throw new Error('Diff upload requires 2 files (baseline + candidate), or clear upload to diff workspace traces.');
+        }
         if (uploadedFiles.length >= 2) {
           const fd = new FormData();
           fd.append('baseline_file', uploadedFiles[0]);
@@ -667,6 +694,9 @@
           if (gMem != null) fd.append('max_memory_increase_pct', String(gMem));
           if (gKern != null) fd.append('max_kernel_regression_pct', String(gKern));
           if (gAdded != null) fd.append('max_added_kernel_ms', String(gAdded));
+          if (gOvlp != null) fd.append('min_overlap_pct', String(gOvlp));
+          if (gKImp != null) fd.append('kernel_min_impact_ms', String(gKImp));
+          if (gKBase != null) fd.append('kernel_min_base_ms', String(gKBase));
           fetchOpts.body = fd;
           title = 'Diff: ' + uploadedFiles[0].name + ' vs ' + uploadedFiles[1].name;
         } else {
@@ -683,7 +713,10 @@
           if (gMem != null) body.max_memory_increase_pct = gMem;
           if (gKern != null) body.max_kernel_regression_pct = gKern;
           if (gAdded != null) body.max_added_kernel_ms = gAdded;
-          fetchOpts.headers = { 'Content-Type': 'application/json' };
+          if (gOvlp != null) body.min_overlap_pct = gOvlp;
+          if (gKImp != null) body.kernel_min_impact_ms = gKImp;
+          if (gKBase != null) body.kernel_min_base_ms = gKBase;
+          fetchOpts.headers['Content-Type'] = 'application/json';
           fetchOpts.body = JSON.stringify(body);
           title = 'Diff: ' + b + ' vs ' + c;
         }
@@ -720,7 +753,7 @@
           if (checked.length) body.paths = checked; else body.dir = dir;
           if (currentMode === 'trend') {
             body.normalize_kernels = norm;
-            if (labelsRaw) body.labels = labelsRaw.split(',').map(s => s.trim()).filter(Boolean);
+            if (labelsRaw) body.labels = labelsRaw.split(',').map(s => s.trim());
             const c1 = optNum('gTrendCum'), c2 = optNum('gTrendSlope'), c3 = optNum('gTrendBubble'), c4 = optNum('gTrendVRAM');
             if (c1 != null) body.max_cumulative_regression_pct = c1;
             if (c2 != null) body.max_slope_pct_per_run = c2;
@@ -733,7 +766,7 @@
             if (c3 != null) body.max_mem_imbalance_pct = c3;
             if (c4 != null) body.min_cluster_active_pct = c4;
           }
-          fetchOpts.headers = { 'Content-Type': 'application/json' };
+          fetchOpts.headers['Content-Type'] = 'application/json';
           fetchOpts.body = JSON.stringify(body);
           title = (currentMode === 'cluster' ? 'Cluster: ' : 'Trend: ') + (checked.length ? (checked.length + ' files') : dir);
         }
@@ -741,16 +774,21 @@
 
       const res = await fetch(url, fetchOpts);
       const data = await res.json();
+      if (mySeq !== requestSeq) return;
       if (!res.ok || !data.ok) throw new Error(data.error || ('Request failed (' + res.status + ')'));
       displayResult(data, title, Math.round(performance.now() - t0));
     } catch (err) {
-      showError(err.message || String(err));
+      if (err && err.name === 'AbortError') return;
+      if (mySeq === requestSeq) showError(err.message || String(err));
     } finally {
-      setBusy(false);
+      if (mySeq === requestSeq) setBusy(false);
     }
   }
 
   async function runDemo(scenario) {
+    if (activeAbort) activeAbort.abort();
+    activeAbort = new AbortController();
+    const mySeq = ++requestSeq;
     setBusy(true);
     showError('');
     const t0 = performance.now();
@@ -759,16 +797,19 @@
       if (modeMap[scenario]) setMode(modeMap[scenario]);
       const res = await fetch('/api/demo', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        signal: activeAbort.signal,
+        headers: { 'Content-Type': 'application/json', 'X-Kinetodiff-Studio': '1' },
         body: JSON.stringify({ scenario })
       });
       const data = await res.json();
+      if (mySeq !== requestSeq) return;
       if (!res.ok || !data.ok) throw new Error(data.error || 'Demo failed');
       displayResult(data, 'Instant Demo: ' + scenario, Math.round(performance.now() - t0));
     } catch (err) {
-      showError(err.message || String(err));
+      if (err && err.name === 'AbortError') return;
+      if (mySeq === requestSeq) showError(err.message || String(err));
     } finally {
-      setBusy(false);
+      if (mySeq === requestSeq) setBusy(false);
     }
   }
 

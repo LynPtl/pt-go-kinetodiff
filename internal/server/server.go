@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,6 +39,8 @@ const (
 	DefaultAddr           = "127.0.0.1:8787"
 	DefaultMaxUploadBytes = int64(256 << 20) // 256 MiB
 	DefaultMaxConcurrent  = 4
+	DefaultSlotTimeout    = 5 * time.Second
+	workspaceCacheTTL     = 2 * time.Second
 )
 
 // Config configures the local KinetoDiff Studio HTTP server.
@@ -47,6 +50,7 @@ type Config struct {
 	MaxUploadBytes int64
 	MaxTraceBytes  int64
 	MaxConcurrent  int
+	SlotTimeout    time.Duration
 	LogOut         io.Writer // where listening URL is printed (defaults to os.Stdout)
 }
 
@@ -54,11 +58,20 @@ type Config struct {
 type Server struct {
 	cfg           Config
 	workspaceRoot string
+	root          *os.Root
+	bindHost      string
+	loopbackOnly  bool
+	isWildcard    bool
 	sem           chan struct{}
 	mux           *http.ServeMux
+
+	wsMu      sync.Mutex
+	wsCached  WorkspaceListing
+	wsExpires time.Time
 }
 
-// New validates Config and constructs a ready-to-serve Studio Server.
+// New validates Config, opens an OS-confined *os.Root handle on WorkspaceDir,
+// and constructs a ready-to-serve Studio Server.
 func New(cfg Config) (*Server, error) {
 	if strings.TrimSpace(cfg.Addr) == "" {
 		return nil, fmt.Errorf("serve --addr must not be empty")
@@ -72,17 +85,29 @@ func New(cfg Config) (*Server, error) {
 	if cfg.MaxConcurrent <= 0 {
 		cfg.MaxConcurrent = DefaultMaxConcurrent
 	}
+	if cfg.SlotTimeout <= 0 {
+		cfg.SlotTimeout = DefaultSlotTimeout
+	}
 	if cfg.LogOut == nil {
 		cfg.LogOut = os.Stdout
 	}
-	root, err := canonicalizeRoot(cfg.WorkspaceDir)
+	absRoot, err := canonicalizeRoot(cfg.WorkspaceDir)
 	if err != nil {
 		return nil, err
 	}
+	osRoot, err := os.OpenRoot(absRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open workspace root: %w", err)
+	}
+	bindHost, loopbackOnly, isWildcard := parseBindPolicy(cfg.Addr)
 
 	s := &Server{
 		cfg:           cfg,
-		workspaceRoot: root,
+		workspaceRoot: absRoot,
+		root:          osRoot,
+		bindHost:      bindHost,
+		loopbackOnly:  loopbackOnly,
+		isWildcard:    isWildcard,
 		sem:           make(chan struct{}, cfg.MaxConcurrent),
 		mux:           http.NewServeMux(),
 	}
@@ -90,12 +115,26 @@ func New(cfg Config) (*Server, error) {
 	return s, nil
 }
 
-// Handler returns the HTTP handler wrapped with security headers and Origin protection.
+// Close releases the underlying *os.Root workspace descriptor.
+func (s *Server) Close() error {
+	if s.root != nil {
+		return s.root.Close()
+	}
+	return nil
+}
+
+// Handler returns the HTTP handler wrapped with CSP/security headers, DNS-rebinding Host validation,
+// and CSRF/Origin/Content-Type guards.
 func (s *Server) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		setSecurityHeaders(w)
-		if !validateOrigin(r) {
-			writeJSONError(w, http.StatusForbidden, "cross-origin POST requests are forbidden")
+		isAPI := strings.HasPrefix(r.URL.Path, "/api/")
+		setSecurityHeaders(w, isAPI)
+		if !validateHost(r, s.bindHost, s.loopbackOnly, s.isWildcard) {
+			writeJSONError(w, http.StatusForbidden, "forbidden Host header (DNS rebinding protection)")
+			return
+		}
+		if status, msg := validatePOSTSecurity(r, s.bindHost, s.loopbackOnly, s.isWildcard); status != 0 {
+			writeJSONError(w, status, msg)
 			return
 		}
 		s.mux.ServeHTTP(w, r)
@@ -114,6 +153,8 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 
 // ServeListener serves HTTP on an existing net.Listener with hardened timeouts and graceful shutdown.
 func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
+	defer s.Close()
+
 	srv := &http.Server{
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -124,6 +165,9 @@ func (s *Server) ServeListener(ctx context.Context, ln net.Listener) error {
 	}
 
 	fmt.Fprintf(s.cfg.LogOut, "KinetoDiff Studio (%s) listening on http://%s\n", version.Version, ln.Addr().String())
+	if !s.loopbackOnly {
+		fmt.Fprintf(s.cfg.LogOut, "[WARNING] Bound to non-loopback address (%s) without authentication — expose only on trusted networks!\n", ln.Addr().String())
+	}
 	fmt.Fprintf(s.cfg.LogOut, "Workspace: %s (read-only .json/.json.gz)\n", filepath.Base(s.workspaceRoot))
 	fmt.Fprintf(s.cfg.LogOut, "Press Ctrl+C to stop.\n")
 
@@ -158,17 +202,39 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/demo", s.handleDemo)
 }
 
-func (s *Server) acquireSlot(ctx context.Context) bool {
+// acquireSlot acquires a compute semaphore slot AFTER request body decoding with a bounded timeout,
+// preventing slow-POST TCP sockets from starving the server.
+func (s *Server) acquireSlot(ctx context.Context) (ok bool, saturated bool) {
 	select {
 	case s.sem <- struct{}{}:
-		return true
+		return true, false
+	default:
+	}
+	timer := time.NewTimer(s.cfg.SlotTimeout)
+	defer timer.Stop()
+	select {
+	case s.sem <- struct{}{}:
+		return true, false
+	case <-timer.C:
+		return false, true
 	case <-ctx.Done():
-		return false
+		return false, false
 	}
 }
 
 func (s *Server) releaseSlot() {
 	<-s.sem
+}
+
+func (s *Server) innerWorkers() int {
+	w := runtime.NumCPU() / s.cfg.MaxConcurrent
+	if w < 1 {
+		w = 1
+	}
+	if w > 4 {
+		w = 4
+	}
+	return w
 }
 
 func (s *Server) parseOpts() parser.ParseOptions {
@@ -191,12 +257,28 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 	})
 }
 
+func (s *Server) writeSanitizedError(w http.ResponseWriter, status int, err error, tmpDir string) {
+	msg := sanitizeErrorMessage(err.Error(), s.workspaceRoot, tmpDir)
+	writeJSONError(w, status, msg)
+}
+
+func writeSlotBusy(w http.ResponseWriter, saturated bool) {
+	if saturated {
+		w.Header().Set("Retry-After", "1")
+		writeJSONError(w, http.StatusTooManyRequests, "server busy: too many concurrent analyses, please retry")
+		return
+	}
+	writeJSONError(w, http.StatusServiceUnavailable, "request canceled")
+}
+
 func mapPathErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, errPathEscape), errors.Is(err, errUnsupported):
 		writeJSONError(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, errNotFound):
 		writeJSONError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, errTooMany):
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 	default:
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 	}
@@ -205,6 +287,19 @@ func mapPathErr(w http.ResponseWriter, err error) {
 func isMaxBytesErr(err error) bool {
 	var mbe *http.MaxBytesError
 	return errors.As(err, &mbe)
+}
+
+// ctxReader aborts trace streaming promptly when an HTTP client disconnects.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (cr *ctxReader) Read(p []byte) (int, error) {
+	if err := cr.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return cr.r.Read(p)
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -237,11 +332,31 @@ func (s *Server) handleWorkspace(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	listing, err := discoverWorkspace(s.workspaceRoot, defaultMaxWorkspaceEntries)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("scan workspace: %v", err))
+	forceRefresh := r.URL.Query().Get("refresh") == "1"
+	now := time.Now()
+	s.wsMu.Lock()
+	if !forceRefresh && now.Before(s.wsExpires) {
+		cached := s.wsCached
+		s.wsMu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"workspace": cached,
+		})
 		return
 	}
+	s.wsMu.Unlock()
+
+	listing, err := discoverWorkspace(r.Context(), s.root, s.workspaceRoot, defaultMaxWorkspaceEntries, defaultMaxVisitedEntries)
+	if err != nil {
+		s.writeSanitizedError(w, http.StatusInternalServerError, fmt.Errorf("scan workspace: %w", err), "")
+		return
+	}
+
+	s.wsMu.Lock()
+	s.wsCached = listing
+	s.wsExpires = time.Now().Add(workspaceCacheTTL)
+	s.wsMu.Unlock()
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":        true,
 		"workspace": listing,
@@ -255,13 +370,24 @@ func isMultipart(r *http.Request) bool {
 	return strings.HasPrefix(ct, "multipart/form-data")
 }
 
+// decodeJSONBody strictly decodes a JSON request body (<= maxBytes), rejecting unknown fields
+// and trailing tokens so typo gate keys never silently disable CI thresholds.
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any) error {
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	raw, err := io.ReadAll(r.Body)
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(raw, dst)
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return fmt.Errorf("unexpected trailing data after JSON object")
+	}
+	return nil
 }
 
 func parseMultipartSafe(w http.ResponseWriter, r *http.Request, maxBytes int64) error {
@@ -271,6 +397,12 @@ func parseMultipartSafe(w http.ResponseWriter, r *http.Request, maxBytes int64) 
 		memLimit = maxBytes
 	}
 	return r.ParseMultipartForm(memLimit)
+}
+
+func cleanupMultipart(r *http.Request) {
+	if r != nil && r.MultipartForm != nil {
+		_ = r.MultipartForm.RemoveAll()
+	}
 }
 
 func sanitizeUploadFilename(name, fallback string) string {
@@ -290,7 +422,9 @@ func sanitizeUploadFilename(name, fallback string) string {
 	return base
 }
 
-func saveUploadToTempDir(dir string, fh *multipart.FileHeader, fallback string) (string, string, error) {
+// saveUploadToTempDir writes an uploaded file with a deterministic 0-padded index prefix
+// so duplicate basenames never collide or reorder (avoiding time.Now().UnixNano()).
+func saveUploadToTempDir(dir string, idx int, fh *multipart.FileHeader, fallback string) (string, string, error) {
 	src, err := fh.Open()
 	if err != nil {
 		return "", "", fmt.Errorf("open upload %q: %w", fh.Filename, err)
@@ -298,11 +432,7 @@ func saveUploadToTempDir(dir string, fh *multipart.FileHeader, fallback string) 
 	defer src.Close()
 
 	cleanName := sanitizeUploadFilename(fh.Filename, fallback)
-	dstPath := filepath.Join(dir, cleanName)
-	// Avoid collisions if multiple uploaded files have the same basename.
-	if _, err := os.Stat(dstPath); err == nil {
-		dstPath = filepath.Join(dir, fmt.Sprintf("%d_%s", time.Now().UnixNano(), cleanName))
-	}
+	dstPath := filepath.Join(dir, fmt.Sprintf("%04d_%s", idx, cleanName))
 	dst, err := os.Create(dstPath)
 	if err != nil {
 		return "", "", fmt.Errorf("create temp upload: %w", err)
@@ -331,18 +461,6 @@ func formInt(r *http.Request, key string, def int) (int, error) {
 		return def, nil
 	}
 	return strconv.Atoi(raw)
-}
-
-func formFloat(r *http.Request, key string, def float64) (float64, error) {
-	raw := strings.TrimSpace(r.FormValue(key))
-	if raw == "" {
-		return def, nil
-	}
-	v, err := strconv.ParseFloat(raw, 64)
-	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0, fmt.Errorf("invalid finite number for %s", key)
-	}
-	return v, nil
 }
 
 func formOptFloat(r *http.Request, key string) (*float64, error) {
@@ -389,13 +507,14 @@ func (s *Server) sanitizeTrendReport(tr *trend.TrendReport) {
 	}
 }
 
-func buildAnalyzeOpts(kernelWaitUs float64, clipToSteps bool, skipWarmup int) (analyze.Options, error) {
+func buildAnalyzeOpts(kernelWaitUs *float64, clipToSteps bool, skipWarmup int) (analyze.Options, error) {
 	opts := analyze.DefaultOptions()
-	if kernelWaitUs != 0 {
-		if math.IsNaN(kernelWaitUs) || math.IsInf(kernelWaitUs, 0) || kernelWaitUs <= 0 {
-			return opts, fmt.Errorf("kernel_wait_us must be > 0")
+	if kernelWaitUs != nil {
+		v := *kernelWaitUs
+		if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+			return opts, fmt.Errorf("kernel_wait_us must be a finite number > 0")
 		}
-		opts.KernelWaitThresholdUs = kernelWaitUs
+		opts.KernelWaitThresholdUs = v
 	}
 	if skipWarmup < 0 {
 		return opts, fmt.Errorf("skip_warmup_steps must be >= 0")
@@ -408,10 +527,10 @@ func buildAnalyzeOpts(kernelWaitUs float64, clipToSteps bool, skipWarmup int) (a
 // --- /api/analyze ---
 
 type analyzeRequest struct {
-	Path            string  `json:"path"`
-	ClipToSteps     bool    `json:"clip_to_steps"`
-	SkipWarmupSteps int     `json:"skip_warmup_steps"`
-	KernelWaitUs    float64 `json:"kernel_wait_us"`
+	Path            string   `json:"path"`
+	ClipToSteps     bool     `json:"clip_to_steps"`
+	SkipWarmupSteps int      `json:"skip_warmup_steps"`
+	KernelWaitUs    *float64 `json:"kernel_wait_us"`
 }
 
 func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
@@ -419,25 +538,17 @@ func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if !s.acquireSlot(r.Context()) {
-		writeJSONError(w, http.StatusServiceUnavailable, "request canceled")
-		return
-	}
-	defer s.releaseSlot()
 
 	var (
-		tracePath string
-		label     string
-		aOpts     analyze.Options
-		tmpDir    string
+		label      string
+		aOpts      analyze.Options
+		uploadFH   *multipart.FileHeader
+		wsRelPath  string
+		isUploadOp bool
 	)
-	defer func() {
-		if tmpDir != "" {
-			_ = os.RemoveAll(tmpDir)
-		}
-	}()
 
 	if isMultipart(r) {
+		defer cleanupMultipart(r)
 		if err := parseMultipartSafe(w, r, s.cfg.MaxUploadBytes); err != nil {
 			if isMaxBytesErr(err) {
 				writeJSONError(w, http.StatusRequestEntityTooLarge, "upload exceeds --max-upload-mb limit")
@@ -446,7 +557,7 @@ func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid multipart form: %v", err))
 			return
 		}
-		kw, err := formFloat(r, "kernel_wait_us", 30.0)
+		kw, err := formOptFloat(r, "kernel_wait_us")
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -461,30 +572,16 @@ func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-
-		fhs := r.MultipartForm.File["file"]
-		if len(fhs) > 0 {
-			tmpDir, err = os.MkdirTemp("", "kinetodiff-serve-analyze-*")
-			if err != nil {
-				writeJSONError(w, http.StatusInternalServerError, "create temp dir failed")
-				return
-			}
-			tracePath, label, err = saveUploadToTempDir(tmpDir, fhs[0], "uploaded_trace.json")
-			if err != nil {
-				writeJSONError(w, http.StatusBadRequest, err.Error())
-				return
-			}
+		if fhs := r.MultipartForm.File["file"]; len(fhs) > 0 {
+			uploadFH = fhs[0]
+			label = sanitizeUploadFilename(uploadFH.Filename, "uploaded_trace.json")
+			isUploadOp = true
 		} else {
-			rel := r.FormValue("path")
-			tracePath, label, err = resolveWorkspaceFile(s.workspaceRoot, rel)
-			if err != nil {
-				mapPathErr(w, err)
-				return
-			}
+			wsRelPath = r.FormValue("path")
 		}
 	} else {
 		var req analyzeRequest
-		if err := decodeJSONBody(w, r, s.cfg.MaxUploadBytes, &req); err != nil {
+		if err := decodeJSONBody(w, r, min(s.cfg.MaxUploadBytes, maxJSONConfigBytes), &req); err != nil {
 			if isMaxBytesErr(err) {
 				writeJSONError(w, http.StatusRequestEntityTooLarge, "request body exceeds limit")
 				return
@@ -498,23 +595,50 @@ func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		tracePath, label, err = resolveWorkspaceFile(s.workspaceRoot, req.Path)
+		wsRelPath = req.Path
+	}
+
+	// Open stream via *os.Root or multipart directly (zero double disk copy) BEFORE compute slot if workspace check fails fast.
+	var (
+		reader io.ReadCloser
+		err    error
+	)
+	if isUploadOp {
+		reader, err = uploadFH.Open()
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "failed to open uploaded file")
+			return
+		}
+	} else {
+		var f *os.File
+		f, label, err = openWorkspaceFile(s.root, s.workspaceRoot, wsRelPath)
 		if err != nil {
 			mapPathErr(w, err)
 			return
 		}
+		reader = f
 	}
+	defer reader.Close()
 
-	tr, err := parser.ParseFileWithOptions(tracePath, s.parseOpts())
+	// Acquire compute slot ONLY after body read and input validation succeed!
+	if ok, sat := s.acquireSlot(r.Context()); !ok {
+		writeSlotBusy(w, sat)
+		return
+	}
+	defer s.releaseSlot()
+
+	tr, err := parser.ParseReaderWithOptions(&ctxReader{ctx: r.Context(), r: reader}, 0, s.parseOpts())
+	_ = reader.Close()
+	cleanupMultipart(r)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("parse trace: %v", err))
+		s.writeSanitizedError(w, http.StatusBadRequest, fmt.Errorf("parse trace %q: %w", label, err), "")
 		return
 	}
 	rep := analyze.Analyze(tr, aOpts)
 	rep.TraceName = label
 	payload, err := renderAnalyzePayload(rep, label)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.writeSanitizedError(w, http.StatusInternalServerError, err, "")
 		return
 	}
 	writeJSON(w, http.StatusOK, payload)
@@ -531,19 +655,24 @@ func renderAnalyzePayload(rep *analyze.Report, label string) (map[string]any, er
 	if err := report.WriteAnalyzeJSON(&jsonBuf, rep); err != nil {
 		return nil, fmt.Errorf("render json: %w", err)
 	}
-	_ = report.WriteFoldedStacks(&foldedBuf, rep, "gpu")
-	_ = report.WriteSpeedscopeJSON(&ssBuf, rep, "gpu")
+	exportMetric := "gpu"
+	if rep.GPUWindowUs <= 0 {
+		exportMetric = "cpu"
+	}
+	_ = report.WriteFoldedStacks(&foldedBuf, rep, exportMetric)
+	_ = report.WriteSpeedscopeJSON(&ssBuf, rep, exportMetric)
 
 	return map[string]any{
-		"ok":          true,
-		"mode":        "analyze",
-		"label":       label,
-		"findings":    rep.Findings,
-		"html":        htmlBuf.String(),
-		"markdown":    mdBuf.String(),
-		"json_report": jsonBuf.String(),
-		"folded":      foldedBuf.String(),
-		"speedscope":  ssBuf.String(),
+		"ok":            true,
+		"mode":          "analyze",
+		"label":         label,
+		"export_metric": exportMetric,
+		"findings":      rep.Findings,
+		"html":          htmlBuf.String(),
+		"markdown":      mdBuf.String(),
+		"json_report":   jsonBuf.String(),
+		"folded":        foldedBuf.String(),
+		"speedscope":    ssBuf.String(),
 	}, nil
 }
 
@@ -554,7 +683,7 @@ type diffRequest struct {
 	CandidatePath          string   `json:"candidate_path"`
 	ClipToSteps            bool     `json:"clip_to_steps"`
 	SkipWarmupSteps        int      `json:"skip_warmup_steps"`
-	KernelWaitUs           float64  `json:"kernel_wait_us"`
+	KernelWaitUs           *float64 `json:"kernel_wait_us"`
 	NormalizeKernels       *bool    `json:"normalize_kernels"`
 	MaxWallRegressionPct   *float64 `json:"max_wall_regression_pct"`
 	MaxBubbleIncreasePct   *float64 `json:"max_bubble_increase_pct"`
@@ -572,27 +701,25 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if !s.acquireSlot(r.Context()) {
-		writeJSONError(w, http.StatusServiceUnavailable, "request canceled")
-		return
-	}
-	defer s.releaseSlot()
 
 	var (
-		basePath, baseLabel string
-		candPath, candLabel string
-		aOpts               analyze.Options
-		normKernels         = true
-		pol                 gate.Policy
-		tmpDir              string
+		baseReader, candReader io.ReadCloser
+		baseLabel, candLabel   string
+		aOpts                  analyze.Options
+		normKernels            = true
+		pol                    gate.Policy
 	)
 	defer func() {
-		if tmpDir != "" {
-			_ = os.RemoveAll(tmpDir)
+		if baseReader != nil {
+			_ = baseReader.Close()
+		}
+		if candReader != nil {
+			_ = candReader.Close()
 		}
 	}()
 
 	if isMultipart(r) {
+		defer cleanupMultipart(r)
 		if err := parseMultipartSafe(w, r, s.cfg.MaxUploadBytes); err != nil {
 			if isMaxBytesErr(err) {
 				writeJSONError(w, http.StatusRequestEntityTooLarge, "upload exceeds --max-upload-mb limit")
@@ -601,7 +728,7 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid multipart form: %v", err))
 			return
 		}
-		kw, err := formFloat(r, "kernel_wait_us", 30.0)
+		kw, err := formOptFloat(r, "kernel_wait_us")
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -656,43 +783,29 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		ensureTmp := func() error {
-			if tmpDir != "" {
-				return nil
-			}
-			var e error
-			tmpDir, e = os.MkdirTemp("", "kinetodiff-serve-diff-*")
-			return e
-		}
 		if fhs := r.MultipartForm.File["baseline_file"]; len(fhs) > 0 {
-			if err := ensureTmp(); err != nil {
-				writeJSONError(w, http.StatusInternalServerError, "create temp dir failed")
-				return
-			}
-			basePath, baseLabel, err = saveUploadToTempDir(tmpDir, fhs[0], "baseline.json")
+			baseReader, err = fhs[0].Open()
 			if err != nil {
-				writeJSONError(w, http.StatusBadRequest, err.Error())
+				writeJSONError(w, http.StatusBadRequest, "failed to open baseline upload")
 				return
 			}
+			baseLabel = sanitizeUploadFilename(fhs[0].Filename, "baseline.json")
 		} else {
-			basePath, baseLabel, err = resolveWorkspaceFile(s.workspaceRoot, r.FormValue("baseline_path"))
+			baseReader, baseLabel, err = openWorkspaceFile(s.root, s.workspaceRoot, r.FormValue("baseline_path"))
 			if err != nil {
 				mapPathErr(w, err)
 				return
 			}
 		}
 		if fhs := r.MultipartForm.File["candidate_file"]; len(fhs) > 0 {
-			if err := ensureTmp(); err != nil {
-				writeJSONError(w, http.StatusInternalServerError, "create temp dir failed")
-				return
-			}
-			candPath, candLabel, err = saveUploadToTempDir(tmpDir, fhs[0], "candidate.json")
+			candReader, err = fhs[0].Open()
 			if err != nil {
-				writeJSONError(w, http.StatusBadRequest, err.Error())
+				writeJSONError(w, http.StatusBadRequest, "failed to open candidate upload")
 				return
 			}
+			candLabel = sanitizeUploadFilename(fhs[0].Filename, "candidate.json")
 		} else {
-			candPath, candLabel, err = resolveWorkspaceFile(s.workspaceRoot, r.FormValue("candidate_path"))
+			candReader, candLabel, err = openWorkspaceFile(s.root, s.workspaceRoot, r.FormValue("candidate_path"))
 			if err != nil {
 				mapPathErr(w, err)
 				return
@@ -700,7 +813,7 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		var req diffRequest
-		if err := decodeJSONBody(w, r, s.cfg.MaxUploadBytes, &req); err != nil {
+		if err := decodeJSONBody(w, r, min(s.cfg.MaxUploadBytes, maxJSONConfigBytes), &req); err != nil {
 			if isMaxBytesErr(err) {
 				writeJSONError(w, http.StatusRequestEntityTooLarge, "request body exceeds limit")
 				return
@@ -728,12 +841,12 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 			MaxAddedKernelMs:       req.MaxAddedKernelMs,
 			MinOverlapPct:          req.MinOverlapPct,
 		}
-		basePath, baseLabel, err = resolveWorkspaceFile(s.workspaceRoot, req.BaselinePath)
+		baseReader, baseLabel, err = openWorkspaceFile(s.root, s.workspaceRoot, req.BaselinePath)
 		if err != nil {
 			mapPathErr(w, err)
 			return
 		}
-		candPath, candLabel, err = resolveWorkspaceFile(s.workspaceRoot, req.CandidatePath)
+		candReader, candLabel, err = openWorkspaceFile(s.root, s.workspaceRoot, req.CandidatePath)
 		if err != nil {
 			mapPathErr(w, err)
 			return
@@ -745,20 +858,35 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dr, err := s.runDiffPair(basePath, baseLabel, candPath, candLabel, aOpts, normKernels, pol)
+	if ok, sat := s.acquireSlot(r.Context()); !ok {
+		writeSlotBusy(w, sat)
+		return
+	}
+	defer s.releaseSlot()
+
+	dr, err := s.runDiffReaders(r.Context(), baseReader, baseLabel, candReader, candLabel, aOpts, normKernels, pol)
+	if baseReader != nil {
+		_ = baseReader.Close()
+		baseReader = nil
+	}
+	if candReader != nil {
+		_ = candReader.Close()
+		candReader = nil
+	}
+	cleanupMultipart(r)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
+		s.writeSanitizedError(w, http.StatusBadRequest, err, "")
 		return
 	}
 	payload, err := renderDiffPayload(dr, pol)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.writeSanitizedError(w, http.StatusInternalServerError, err, "")
 		return
 	}
 	writeJSON(w, http.StatusOK, payload)
 }
 
-func (s *Server) runDiffPair(basePath, baseLabel, candPath, candLabel string, aOpts analyze.Options, normKernels bool, pol gate.Policy) (*diff.DiffReport, error) {
+func (s *Server) runDiffReaders(ctx context.Context, baseR io.Reader, baseLabel string, candR io.Reader, candLabel string, aOpts analyze.Options, normKernels bool, pol gate.Policy) (*diff.DiffReport, error) {
 	pOpts := s.parseOpts()
 	var (
 		baseRep, candRep *analyze.Report
@@ -769,7 +897,7 @@ func (s *Server) runDiffPair(basePath, baseLabel, candPath, candLabel string, aO
 	go func() {
 		defer wg.Done()
 		var tr *trace.Trace
-		tr, baseErr = parser.ParseFileWithOptions(basePath, pOpts)
+		tr, baseErr = parser.ParseReaderWithOptions(&ctxReader{ctx: ctx, r: baseR}, 0, pOpts)
 		if baseErr == nil {
 			baseRep = analyze.Analyze(tr, aOpts)
 			baseRep.TraceName = baseLabel
@@ -778,7 +906,7 @@ func (s *Server) runDiffPair(basePath, baseLabel, candPath, candLabel string, aO
 	go func() {
 		defer wg.Done()
 		var tr *trace.Trace
-		tr, candErr = parser.ParseFileWithOptions(candPath, pOpts)
+		tr, candErr = parser.ParseReaderWithOptions(&ctxReader{ctx: ctx, r: candR}, 0, pOpts)
 		if candErr == nil {
 			candRep = analyze.Analyze(tr, aOpts)
 			candRep.TraceName = candLabel
@@ -786,10 +914,10 @@ func (s *Server) runDiffPair(basePath, baseLabel, candPath, candLabel string, aO
 	}()
 	wg.Wait()
 	if baseErr != nil {
-		return nil, fmt.Errorf("parse baseline: %w", baseErr)
+		return nil, fmt.Errorf("parse baseline %q: %w", baseLabel, baseErr)
 	}
 	if candErr != nil {
-		return nil, fmt.Errorf("parse candidate: %w", candErr)
+		return nil, fmt.Errorf("parse candidate %q: %w", candLabel, candErr)
 	}
 	dOpts := diff.DefaultOptions()
 	dOpts.NormalizeKernels = normKernels
@@ -811,16 +939,20 @@ func renderDiffPayload(dr *diff.DiffReport, pol gate.Policy) (map[string]any, er
 	if err := report.WriteDiffJSON(&jsonBuf, dr); err != nil {
 		return nil, fmt.Errorf("render diff json: %w", err)
 	}
-	polBytes, _ := json.MarshalIndent(pol, "", "  ")
-	return map[string]any{
+	resp := map[string]any{
 		"ok":          true,
 		"mode":        "diff",
 		"gate":        dr.Gate,
-		"policy_json": string(polBytes),
 		"html":        htmlBuf.String(),
 		"markdown":    mdBuf.String(),
 		"json_report": jsonBuf.String(),
-	}, nil
+	}
+	// Only export policy_json when at least one gate rule is active (so downloaded policy is valid for CLI --policy).
+	if pol.HasRules() {
+		polBytes, _ := json.MarshalIndent(pol, "", "  ")
+		resp["policy_json"] = string(polBytes)
+	}
+	return resp, nil
 }
 
 // --- /api/cluster ---
@@ -830,7 +962,7 @@ type clusterRequest struct {
 	Paths               []string `json:"paths"`
 	ClipToSteps         bool     `json:"clip_to_steps"`
 	SkipWarmupSteps     int      `json:"skip_warmup_steps"`
-	KernelWaitUs        float64  `json:"kernel_wait_us"`
+	KernelWaitUs        *float64 `json:"kernel_wait_us"`
 	MaxComputeSkewPct   *float64 `json:"max_compute_skew_pct"`
 	MaxCommSkewPct      *float64 `json:"max_comm_skew_pct"`
 	MaxMemImbalancePct  *float64 `json:"max_mem_imbalance_pct"`
@@ -842,11 +974,6 @@ func (s *Server) handleCluster(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if !s.acquireSlot(r.Context()) {
-		writeJSONError(w, http.StatusServiceUnavailable, "request canceled")
-		return
-	}
-	defer s.releaseSlot()
 
 	var (
 		inputs      []string
@@ -862,6 +989,7 @@ func (s *Server) handleCluster(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	if isMultipart(r) {
+		defer cleanupMultipart(r)
 		if err := parseMultipartSafe(w, r, s.cfg.MaxUploadBytes); err != nil {
 			if isMaxBytesErr(err) {
 				writeJSONError(w, http.StatusRequestEntityTooLarge, "upload exceeds --max-upload-mb limit")
@@ -870,7 +998,7 @@ func (s *Server) handleCluster(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid multipart form: %v", err))
 			return
 		}
-		kw, err := formFloat(r, "kernel_wait_us", 30.0)
+		kw, err := formOptFloat(r, "kernel_wait_us")
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -903,6 +1031,10 @@ func (s *Server) handleCluster(w http.ResponseWriter, r *http.Request) {
 		}
 
 		fhs := r.MultipartForm.File["files"]
+		if len(fhs) > defaultMaxRequestFiles {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("too many uploaded files (%d, max %d)", len(fhs), defaultMaxRequestFiles))
+			return
+		}
 		if len(fhs) > 0 {
 			tmpDir, err = os.MkdirTemp("", "kinetodiff-serve-cluster-*")
 			if err != nil {
@@ -910,32 +1042,29 @@ func (s *Server) handleCluster(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			for i, fh := range fhs {
-				p, _, err := saveUploadToTempDir(tmpDir, fh, fmt.Sprintf("rank_%d.json", i))
+				p, _, err := saveUploadToTempDir(tmpDir, i, fh, fmt.Sprintf("rank_%d.json", i))
 				if err != nil {
-					writeJSONError(w, http.StatusBadRequest, err.Error())
+					s.writeSanitizedError(w, http.StatusBadRequest, err, tmpDir)
 					return
 				}
 				inputs = append(inputs, p)
 			}
 			displayName = fmt.Sprintf("uploaded-cluster (%d files)", len(inputs))
-		} else {
-			dir := strings.TrimSpace(r.FormValue("dir"))
-			if dir != "" {
-				absDir, cleanDir, err := resolveWorkspaceDir(s.workspaceRoot, dir)
-				if err != nil {
-					mapPathErr(w, err)
-					return
-				}
-				inputs = []string{absDir}
-				displayName = cleanDir
-			} else {
-				writeJSONError(w, http.StatusBadRequest, "provide uploaded files or a workspace dir")
+			cleanupMultipart(r)
+		} else if dir := strings.TrimSpace(r.FormValue("dir")); dir != "" {
+			var err error
+			inputs, displayName, err = enumerateWorkspaceDirFiles(s.root, s.workspaceRoot, dir, defaultMaxRequestFiles)
+			if err != nil {
+				mapPathErr(w, err)
 				return
 			}
+		} else {
+			writeJSONError(w, http.StatusBadRequest, "provide uploaded files or a workspace dir")
+			return
 		}
 	} else {
 		var req clusterRequest
-		if err := decodeJSONBody(w, r, s.cfg.MaxUploadBytes, &req); err != nil {
+		if err := decodeJSONBody(w, r, min(s.cfg.MaxUploadBytes, maxJSONConfigBytes), &req); err != nil {
 			if isMaxBytesErr(err) {
 				writeJSONError(w, http.StatusRequestEntityTooLarge, "request body exceeds limit")
 				return
@@ -955,9 +1084,13 @@ func (s *Server) handleCluster(w http.ResponseWriter, r *http.Request) {
 			MaxMemImbalancePct:  req.MaxMemImbalancePct,
 			MinClusterActivePct: req.MinClusterActivePct,
 		}
+		if len(req.Paths) > defaultMaxRequestFiles {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("too many paths (%d, max %d)", len(req.Paths), defaultMaxRequestFiles))
+			return
+		}
 		if len(req.Paths) > 0 {
 			for _, rel := range req.Paths {
-				absP, _, err := resolveWorkspaceFile(s.workspaceRoot, rel)
+				absP, _, err := resolveWorkspaceRegularFile(s.root, s.workspaceRoot, rel)
 				if err != nil {
 					mapPathErr(w, err)
 					return
@@ -966,13 +1099,11 @@ func (s *Server) handleCluster(w http.ResponseWriter, r *http.Request) {
 			}
 			displayName = fmt.Sprintf("cluster (%d ranks)", len(inputs))
 		} else if strings.TrimSpace(req.Dir) != "" {
-			absDir, cleanDir, err := resolveWorkspaceDir(s.workspaceRoot, req.Dir)
+			inputs, displayName, err = enumerateWorkspaceDirFiles(s.root, s.workspaceRoot, req.Dir, defaultMaxRequestFiles)
 			if err != nil {
 				mapPathErr(w, err)
 				return
 			}
-			inputs = []string{absDir}
-			displayName = cleanDir
 		} else {
 			writeJSONError(w, http.StatusBadRequest, "provide workspace dir or paths")
 			return
@@ -984,12 +1115,19 @@ func (s *Server) handleCluster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if ok, sat := s.acquireSlot(r.Context()); !ok {
+		writeSlotBusy(w, sat)
+		return
+	}
+	defer s.releaseSlot()
+
 	cOpts := cluster.DefaultOptions()
 	cOpts.ParseOptions = s.parseOpts()
 	cOpts.AnalyzeOptions = aOpts
+	cOpts.MaxWorkers = s.innerWorkers()
 	cr, err := cluster.LoadAndAnalyze(inputs, cOpts)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("analyze cluster: %v", err))
+		s.writeSanitizedError(w, http.StatusBadRequest, fmt.Errorf("analyze cluster: %w", err), tmpDir)
 		return
 	}
 	cr.ClusterName = displayName
@@ -999,7 +1137,7 @@ func (s *Server) handleCluster(w http.ResponseWriter, r *http.Request) {
 	}
 	payload, err := renderClusterPayload(cr)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.writeSanitizedError(w, http.StatusInternalServerError, err, tmpDir)
 		return
 	}
 	writeJSON(w, http.StatusOK, payload)
@@ -1035,7 +1173,7 @@ type trendRequest struct {
 	Labels                     []string `json:"labels"`
 	ClipToSteps                bool     `json:"clip_to_steps"`
 	SkipWarmupSteps            int      `json:"skip_warmup_steps"`
-	KernelWaitUs               float64  `json:"kernel_wait_us"`
+	KernelWaitUs               *float64 `json:"kernel_wait_us"`
 	NormalizeKernels           *bool    `json:"normalize_kernels"`
 	MaxCumulativeRegressionPct *float64 `json:"max_cumulative_regression_pct"`
 	MaxSlopePctPerRun          *float64 `json:"max_slope_pct_per_run"`
@@ -1048,11 +1186,6 @@ func (s *Server) handleTrend(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if !s.acquireSlot(r.Context()) {
-		writeJSONError(w, http.StatusServiceUnavailable, "request canceled")
-		return
-	}
-	defer s.releaseSlot()
 
 	var (
 		inputs      []string
@@ -1070,6 +1203,7 @@ func (s *Server) handleTrend(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	if isMultipart(r) {
+		defer cleanupMultipart(r)
 		if err := parseMultipartSafe(w, r, s.cfg.MaxUploadBytes); err != nil {
 			if isMaxBytesErr(err) {
 				writeJSONError(w, http.StatusRequestEntityTooLarge, "upload exceeds --max-upload-mb limit")
@@ -1078,7 +1212,7 @@ func (s *Server) handleTrend(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid multipart form: %v", err))
 			return
 		}
-		kw, err := formFloat(r, "kernel_wait_us", 30.0)
+		kw, err := formOptFloat(r, "kernel_wait_us")
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -1117,6 +1251,10 @@ func (s *Server) handleTrend(w http.ResponseWriter, r *http.Request) {
 		}
 
 		fhs := r.MultipartForm.File["files"]
+		if len(fhs) > defaultMaxRequestFiles {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("too many uploaded files (%d, max %d)", len(fhs), defaultMaxRequestFiles))
+			return
+		}
 		if len(fhs) > 0 {
 			tmpDir, err = os.MkdirTemp("", "kinetodiff-serve-trend-*")
 			if err != nil {
@@ -1124,29 +1262,28 @@ func (s *Server) handleTrend(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			for i, fh := range fhs {
-				p, _, err := saveUploadToTempDir(tmpDir, fh, fmt.Sprintf("run_%02d.json", i+1))
+				p, _, err := saveUploadToTempDir(tmpDir, i, fh, fmt.Sprintf("run_%02d.json", i+1))
 				if err != nil {
-					writeJSONError(w, http.StatusBadRequest, err.Error())
+					s.writeSanitizedError(w, http.StatusBadRequest, err, tmpDir)
 					return
 				}
 				inputs = append(inputs, p)
 			}
 			displayName = fmt.Sprintf("uploaded-series (%d runs)", len(inputs))
+			cleanupMultipart(r)
 		} else if dir := strings.TrimSpace(r.FormValue("dir")); dir != "" {
-			absDir, cleanDir, err := resolveWorkspaceDir(s.workspaceRoot, dir)
+			inputs, displayName, err = enumerateWorkspaceDirFiles(s.root, s.workspaceRoot, dir, defaultMaxRequestFiles)
 			if err != nil {
 				mapPathErr(w, err)
 				return
 			}
-			inputs = []string{absDir}
-			displayName = cleanDir
 		} else {
 			writeJSONError(w, http.StatusBadRequest, "provide >= 2 uploaded files or a workspace dir")
 			return
 		}
 	} else {
 		var req trendRequest
-		if err := decodeJSONBody(w, r, s.cfg.MaxUploadBytes, &req); err != nil {
+		if err := decodeJSONBody(w, r, min(s.cfg.MaxUploadBytes, maxJSONConfigBytes), &req); err != nil {
 			if isMaxBytesErr(err) {
 				writeJSONError(w, http.StatusRequestEntityTooLarge, "request body exceeds limit")
 				return
@@ -1170,9 +1307,13 @@ func (s *Server) handleTrend(w http.ResponseWriter, r *http.Request) {
 			MaxBubbleDriftPct:          req.MaxBubbleDriftPct,
 			MaxVRAMDriftPct:            req.MaxVRAMDriftPct,
 		}
+		if len(req.Paths) > defaultMaxRequestFiles {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("too many paths (%d, max %d)", len(req.Paths), defaultMaxRequestFiles))
+			return
+		}
 		if len(req.Paths) > 0 {
 			for _, rel := range req.Paths {
-				absP, _, err := resolveWorkspaceFile(s.workspaceRoot, rel)
+				absP, _, err := resolveWorkspaceRegularFile(s.root, s.workspaceRoot, rel)
 				if err != nil {
 					mapPathErr(w, err)
 					return
@@ -1181,13 +1322,11 @@ func (s *Server) handleTrend(w http.ResponseWriter, r *http.Request) {
 			}
 			displayName = fmt.Sprintf("trend (%d runs)", len(inputs))
 		} else if strings.TrimSpace(req.Dir) != "" {
-			absDir, cleanDir, err := resolveWorkspaceDir(s.workspaceRoot, req.Dir)
+			inputs, displayName, err = enumerateWorkspaceDirFiles(s.root, s.workspaceRoot, req.Dir, defaultMaxRequestFiles)
 			if err != nil {
 				mapPathErr(w, err)
 				return
 			}
-			inputs = []string{absDir}
-			displayName = cleanDir
 		} else {
 			writeJSONError(w, http.StatusBadRequest, "provide workspace dir or >= 2 paths")
 			return
@@ -1199,14 +1338,21 @@ func (s *Server) handleTrend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if ok, sat := s.acquireSlot(r.Context()); !ok {
+		writeSlotBusy(w, sat)
+		return
+	}
+	defer s.releaseSlot()
+
 	tOpts := trend.DefaultOptions()
 	tOpts.ParseOptions = s.parseOpts()
 	tOpts.AnalyzeOptions = aOpts
 	tOpts.NormalizeKernels = normKernels
 	tOpts.Labels = labels
+	tOpts.MaxWorkers = s.innerWorkers()
 	tr, err := trend.LoadSeries(inputs, tOpts)
 	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("analyze trend: %v", err))
+		s.writeSanitizedError(w, http.StatusBadRequest, fmt.Errorf("analyze trend: %w", err), tmpDir)
 		return
 	}
 	tr.SeriesName = displayName
@@ -1216,7 +1362,7 @@ func (s *Server) handleTrend(w http.ResponseWriter, r *http.Request) {
 	}
 	payload, err := renderTrendPayload(tr)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		s.writeSanitizedError(w, http.StatusInternalServerError, err, tmpDir)
 		return
 	}
 	writeJSON(w, http.StatusOK, payload)
@@ -1255,14 +1401,9 @@ func (s *Server) handleDemo(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	if !s.acquireSlot(r.Context()) {
-		writeJSONError(w, http.StatusServiceUnavailable, "request canceled")
-		return
-	}
-	defer s.releaseSlot()
 
 	var req demoRequest
-	if err := decodeJSONBody(w, r, 1<<20, &req); err != nil {
+	if err := decodeJSONBody(w, r, min(s.cfg.MaxUploadBytes, maxJSONConfigBytes), &req); err != nil {
 		if isMaxBytesErr(err) {
 			writeJSONError(w, http.StatusRequestEntityTooLarge, "request body too large")
 			return
@@ -1270,6 +1411,12 @@ func (s *Server) handleDemo(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
 		return
 	}
+
+	if ok, sat := s.acquireSlot(r.Context()); !ok {
+		writeSlotBusy(w, sat)
+		return
+	}
+	defer s.releaseSlot()
 
 	tmpDir, err := os.MkdirTemp("", "kinetodiff-serve-demo-*")
 	if err != nil {
@@ -1292,19 +1439,19 @@ func (s *Server) handleDemo(w http.ResponseWriter, r *http.Request) {
 			Gzip:     true,
 		})
 		if err != nil || len(paths) == 0 {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("generate demo: %v", err))
+			s.writeSanitizedError(w, http.StatusInternalServerError, fmt.Errorf("generate demo: %w", err), tmpDir)
 			return
 		}
 		tr, err := parser.ParseFileWithOptions(paths[0], s.parseOpts())
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			s.writeSanitizedError(w, http.StatusInternalServerError, err, tmpDir)
 			return
 		}
 		rep := analyze.Analyze(tr, analyze.DefaultOptions())
 		rep.TraceName = "demo/baseline.pt.trace.json.gz"
 		payload, err := renderAnalyzePayload(rep, "demo/baseline.pt.trace.json.gz")
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			s.writeSanitizedError(w, http.StatusInternalServerError, err, tmpDir)
 			return
 		}
 		writeJSON(w, http.StatusOK, payload)
@@ -1319,7 +1466,7 @@ func (s *Server) handleDemo(w http.ResponseWriter, r *http.Request) {
 			Gzip:     true,
 		})
 		if err != nil || len(basePaths) == 0 {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("generate baseline demo: %v", err))
+			s.writeSanitizedError(w, http.StatusInternalServerError, fmt.Errorf("generate baseline demo: %w", err), tmpDir)
 			return
 		}
 		candPaths, err := synth.GenerateDir(candDir, synth.Config{
@@ -1329,21 +1476,34 @@ func (s *Server) handleDemo(w http.ResponseWriter, r *http.Request) {
 			Gzip:     true,
 		})
 		if err != nil || len(candPaths) == 0 {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("generate sync-leak demo: %v", err))
+			s.writeSanitizedError(w, http.StatusInternalServerError, fmt.Errorf("generate sync-leak demo: %w", err), tmpDir)
 			return
 		}
+		bf, err := os.Open(basePaths[0])
+		if err != nil {
+			s.writeSanitizedError(w, http.StatusInternalServerError, err, tmpDir)
+			return
+		}
+		defer bf.Close()
+		cf, err := os.Open(candPaths[0])
+		if err != nil {
+			s.writeSanitizedError(w, http.StatusInternalServerError, err, tmpDir)
+			return
+		}
+		defer cf.Close()
+
 		pol := gate.Policy{
 			MaxBubbleIncreasePct: trend.Float64Ptr(2.0),
 			MaxSyncIncreaseMs:    trend.Float64Ptr(0.5),
 		}
-		dr, err := s.runDiffPair(basePaths[0], "demo/baseline.pt.trace.json.gz", candPaths[0], "demo/sync_leak.pt.trace.json.gz", analyze.DefaultOptions(), true, pol)
+		dr, err := s.runDiffReaders(r.Context(), bf, "demo/baseline.pt.trace.json.gz", cf, "demo/sync_leak.pt.trace.json.gz", analyze.DefaultOptions(), true, pol)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			s.writeSanitizedError(w, http.StatusInternalServerError, err, tmpDir)
 			return
 		}
 		payload, err := renderDiffPayload(dr, pol)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			s.writeSanitizedError(w, http.StatusInternalServerError, err, tmpDir)
 			return
 		}
 		writeJSON(w, http.StatusOK, payload)
@@ -1356,14 +1516,15 @@ func (s *Server) handleDemo(w http.ResponseWriter, r *http.Request) {
 			Gzip:     true,
 			Ranks:    4,
 		}); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("generate cluster demo: %v", err))
+			s.writeSanitizedError(w, http.StatusInternalServerError, fmt.Errorf("generate cluster demo: %w", err), tmpDir)
 			return
 		}
 		cOpts := cluster.DefaultOptions()
 		cOpts.ParseOptions = s.parseOpts()
+		cOpts.MaxWorkers = s.innerWorkers()
 		cr, err := cluster.LoadAndAnalyze([]string{tmpDir}, cOpts)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			s.writeSanitizedError(w, http.StatusInternalServerError, err, tmpDir)
 			return
 		}
 		cr.ClusterName = "demo/cluster-4rank"
@@ -1375,7 +1536,7 @@ func (s *Server) handleDemo(w http.ResponseWriter, r *http.Request) {
 		cluster.EvaluateGate(cr, pol)
 		payload, err := renderClusterPayload(cr)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			s.writeSanitizedError(w, http.StatusInternalServerError, err, tmpDir)
 			return
 		}
 		writeJSON(w, http.StatusOK, payload)
@@ -1388,14 +1549,15 @@ func (s *Server) handleDemo(w http.ResponseWriter, r *http.Request) {
 			Gzip:     true,
 			Runs:     8,
 		}); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("generate trend demo: %v", err))
+			s.writeSanitizedError(w, http.StatusInternalServerError, fmt.Errorf("generate trend demo: %w", err), tmpDir)
 			return
 		}
 		tOpts := trend.DefaultOptions()
 		tOpts.ParseOptions = s.parseOpts()
+		tOpts.MaxWorkers = s.innerWorkers()
 		tr, err := trend.LoadSeries([]string{tmpDir}, tOpts)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			s.writeSanitizedError(w, http.StatusInternalServerError, err, tmpDir)
 			return
 		}
 		tr.SeriesName = "demo/trend-8runs"
@@ -1409,7 +1571,7 @@ func (s *Server) handleDemo(w http.ResponseWriter, r *http.Request) {
 		trend.EvaluateGate(tr, pol)
 		payload, err := renderTrendPayload(tr)
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
+			s.writeSanitizedError(w, http.StatusInternalServerError, err, tmpDir)
 			return
 		}
 		writeJSON(w, http.StatusOK, payload)
