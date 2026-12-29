@@ -2,10 +2,12 @@ package synth
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 
 	"github.com/LynPtl/pt-go-kinetodiff/internal/analyze"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/parser"
+	"github.com/LynPtl/pt-go-kinetodiff/internal/trace"
 )
 
 func TestAllSyntheticScenariosTriggerExpectedPathologies(t *testing.T) {
@@ -48,6 +50,40 @@ func TestAllSyntheticScenariosTriggerExpectedPathologies(t *testing.T) {
 	}
 	if comm.Temporal.CommComputeOverlapPct >= 15.0 {
 		t.Errorf("comm-overlap CommComputeOverlapPct = %.1f%%, expected < 15%%", comm.Temporal.CommComputeOverlapPct)
+	}
+}
+
+func TestGenerateWriterCustomStepsAndLayers(t *testing.T) {
+	var buf bytes.Buffer
+	if err := GenerateWriter(&buf, Config{
+		Scenario: ScenarioBaseline,
+		Scale:    ScaleSmall,
+		Seed:     42,
+		Steps:    2,
+		Layers:   3,
+	}); err != nil {
+		t.Fatalf("GenerateWriter(custom size): %v", err)
+	}
+	tr, err := parser.ParseReader(&buf)
+	if err != nil {
+		t.Fatalf("parse custom-size trace: %v", err)
+	}
+	steps, kernels := 0, 0
+	for _, ev := range tr.Events {
+		name := tr.EventName(ev)
+		if strings.HasPrefix(name, "ProfilerStep#") {
+			steps++
+		}
+		if ev.Kind == trace.KindKernel {
+			kernels++
+		}
+	}
+	if steps != 2 {
+		t.Fatalf("ProfilerStep count = %d, want 2", steps)
+	}
+	// Per step with 3 layers: 4 fwd kernels/layer + 3 bwd mm kernels + 1 AllReduce (l=1) + AdamW.
+	if want := 2 * (4*3 + 3 + 1 + 1); kernels != want {
+		t.Fatalf("kernel count = %d, want %d", kernels, want)
 	}
 }
 

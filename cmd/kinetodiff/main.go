@@ -1050,6 +1050,8 @@ func runGenDemo(args []string, stdout, stderr io.Writer) int {
 	gz := fs.Bool("gzip", false, "Write gzip-compressed .json.gz traces")
 	ranks := fs.Int("ranks", 4, "Number of distributed ranks for cluster-straggler scenario (2..64)")
 	runs := fs.Int("runs", 8, "Number of chronological runs for trend-creep scenario (2..64)")
+	steps := fs.Int("steps", 0, "Override ProfilerStep count for baseline/pathology scenarios (0 = scale default)")
+	layers := fs.Int("layers", 0, "Override layer count for baseline/pathology scenarios (0 = scale default)")
 
 	reordered := reorderFlags(args, map[string]bool{"gzip": true})
 	if err := fs.Parse(reordered); err != nil {
@@ -1072,6 +1074,14 @@ func runGenDemo(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return exitErr
 	}
+	if *steps < 0 {
+		fmt.Fprintf(stderr, "error: --steps must be >= 0 (got %d)\n", *steps)
+		return exitErr
+	}
+	if *layers < 0 {
+		fmt.Fprintf(stderr, "error: --layers must be >= 0 (got %d)\n", *layers)
+		return exitErr
+	}
 
 	paths, err := synth.GenerateDir(*outDir, synth.Config{
 		Scenario: sc,
@@ -1080,6 +1090,8 @@ func runGenDemo(args []string, stdout, stderr io.Writer) int {
 		Gzip:     *gz,
 		Ranks:    *ranks,
 		Runs:     *runs,
+		Steps:    *steps,
+		Layers:   *layers,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
