@@ -2,6 +2,7 @@ package synth
 
 import (
 	"bytes"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -84,6 +85,41 @@ func TestGenerateWriterCustomStepsAndLayers(t *testing.T) {
 	// Per step with 3 layers: 4 fwd kernels/layer + 3 bwd mm kernels + 1 AllReduce (l=1) + AdamW.
 	if want := 2 * (4*3 + 3 + 1 + 1); kernels != want {
 		t.Fatalf("kernel count = %d, want %d", kernels, want)
+	}
+	if wantName := "synth-baseline-custom-steps2-layers3"; tr.TraceName != wantName {
+		t.Fatalf("TraceName = %q, want %q", tr.TraceName, wantName)
+	}
+	if strings.Contains(tr.TraceName, "small") {
+		t.Fatalf("custom TraceName should not contain misleading scale token 'small': %q", tr.TraceName)
+	}
+
+	// Verify GenerateDir also uses clean custom naming without misleading "small" token.
+	dir := t.TempDir()
+	paths, err := GenerateDir(dir, Config{
+		Scenario: ScenarioBaseline,
+		Scale:    ScaleSmall,
+		Seed:     42,
+		Steps:    2,
+		Layers:   3,
+	})
+	if err != nil {
+		t.Fatalf("GenerateDir(custom size): %v", err)
+	}
+	if len(paths) != 1 {
+		t.Fatalf("expected 1 path, got %d", len(paths))
+	}
+	if base := filepath.Base(paths[0]); base != "baseline_custom_steps2_layers3.json" {
+		t.Fatalf("custom filename = %q, want %q", base, "baseline_custom_steps2_layers3.json")
+	}
+
+	// Verify cluster-straggler and trend-creep reject Steps/Layers overrides.
+	for _, sc := range []Scenario{ScenarioClusterStraggler, ScenarioTrendCreep} {
+		if _, err := GenerateDir(t.TempDir(), Config{Scenario: sc, Steps: 10}); err == nil {
+			t.Fatalf("expected error for %s with Steps override, got nil", sc)
+		}
+		if _, err := GenerateDir(t.TempDir(), Config{Scenario: sc, Layers: 4}); err == nil {
+			t.Fatalf("expected error for %s with Layers override, got nil", sc)
+		}
 	}
 }
 

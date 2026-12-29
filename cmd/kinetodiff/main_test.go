@@ -420,3 +420,40 @@ func TestCLIServeFlagValidation(t *testing.T) {
 		t.Fatalf("serve nonexistent workspace expected exit 2, got %d", code)
 	}
 }
+
+func TestCLIGenDemoCustomStepsLayersValidationAndNaming(t *testing.T) {
+	var out, errBuf bytes.Buffer
+
+	// Reject --steps / --layers on cluster-straggler and trend-creep.
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"cluster-steps", []string{"gen-demo", "--out-dir", filepath.Join(t.TempDir(), "c1"), "--scenario", "cluster-straggler", "--steps", "10"}},
+		{"cluster-layers", []string{"gen-demo", "--out-dir", filepath.Join(t.TempDir(), "c2"), "--scenario", "cluster-straggler", "--layers", "4"}},
+		{"trend-steps", []string{"gen-demo", "--out-dir", filepath.Join(t.TempDir(), "t1"), "--scenario", "trend-creep", "--steps", "10"}},
+		{"trend-layers", []string{"gen-demo", "--out-dir", filepath.Join(t.TempDir(), "t2"), "--scenario", "trend-creep", "--layers", "4"}},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if code := run(tc.args, &out, &errBuf); code != exitErr {
+			t.Fatalf("%s: expected exitErr (2), got %d (stderr=%s)", tc.name, code, errBuf.String())
+		}
+		if !strings.Contains(errBuf.String(), "not supported") {
+			t.Fatalf("%s: expected clear error message, got stderr=%q", tc.name, errBuf.String())
+		}
+	}
+
+	// Custom --steps/--layers on baseline produces clean custom filename without "small".
+	dir := t.TempDir()
+	out.Reset()
+	errBuf.Reset()
+	code := run([]string{"gen-demo", "--out-dir", dir, "--scenario", "baseline", "--steps", "2", "--layers", "3"}, &out, &errBuf)
+	if code != exitOK {
+		t.Fatalf("gen-demo custom failed (code=%d): %s", code, errBuf.String())
+	}
+	wantPath := filepath.Join(dir, "baseline_custom_steps2_layers3.json")
+	if _, err := os.Stat(wantPath); err != nil {
+		t.Fatalf("expected custom output file %s: %v (stdout=%s)", wantPath, err, out.String())
+	}
+}

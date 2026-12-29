@@ -82,18 +82,23 @@ func ParseScale(s string) (Scale, error) {
 
 // GenerateDir writes one or all synthetic demo traces into outDir and returns created file paths.
 func GenerateDir(outDir string, cfg Config) ([]string, error) {
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create output dir %q: %w", outDir, err)
-	}
 	if cfg.Scenario == ScenarioClusterStraggler {
 		return GenerateClusterDir(outDir, cfg)
 	}
 	if cfg.Scenario == ScenarioTrendCreep {
 		return GenerateTrendDir(outDir, cfg)
 	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create output dir %q: %w", outDir, err)
+	}
 	scenarios := []Scenario{cfg.Scenario}
 	if cfg.Scenario == ScenarioAll {
 		scenarios = AllScenarios()
+	}
+
+	scale := cfg.Scale
+	if scale == "" {
+		scale = ScaleSmall
 	}
 
 	var paths []string
@@ -104,10 +109,10 @@ func GenerateDir(outDir string, cfg Config) ([]string, error) {
 	for _, sc := range scenarios {
 		c := cfg
 		c.Scenario = sc
-		name := fmt.Sprintf("%s_%s", sc, cfg.Scale)
+		name := fmt.Sprintf("%s_%s", sc, scale)
 		if cfg.Steps > 0 || cfg.Layers > 0 {
 			steps, layers := effectiveSize(c)
-			name = fmt.Sprintf("%s_%s_steps%d_layers%d", sc, cfg.Scale, steps, layers)
+			name = fmt.Sprintf("%s_custom_steps%d_layers%d", sc, steps, layers)
 		}
 		outPath := filepath.Join(outDir, name+ext)
 		if err := GenerateFile(outPath, c); err != nil {
@@ -138,6 +143,9 @@ func effectiveSize(cfg Config) (steps, layers int) {
 // (run_01_c1a2b3..run_N) exhibiting both gradual +1.8%/commit GEMM/VRAM creep and a
 // sharp .item() sync-stall + attention step-change at run 6 (or 5/8 of N).
 func GenerateTrendDir(outDir string, cfg Config) ([]string, error) {
+	if cfg.Steps > 0 || cfg.Layers > 0 {
+		return nil, fmt.Errorf("--steps and --layers overrides are not supported for scenario %q", ScenarioTrendCreep)
+	}
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create output dir %q: %w", outDir, err)
 	}
@@ -369,6 +377,9 @@ func generateTrendRunWriter(w io.Writer, runIdx, totalRuns int, tag string, cfg 
 // compute straggler on Rank N-1 (+28% compute slowdown causing peer NCCL barrier waits)
 // and a Rank-0 peak VRAM checkpoint/gather spike.
 func GenerateClusterDir(outDir string, cfg Config) ([]string, error) {
+	if cfg.Steps > 0 || cfg.Layers > 0 {
+		return nil, fmt.Errorf("--steps and --layers overrides are not supported for scenario %q", ScenarioClusterStraggler)
+	}
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create output dir %q: %w", outDir, err)
 	}
@@ -710,7 +721,7 @@ func GenerateWriter(w io.Writer, cfg Config) error {
 
 	traceName := fmt.Sprintf("synth-%s-%s", cfg.Scenario, cfg.Scale)
 	if cfg.Steps > 0 || cfg.Layers > 0 {
-		traceName = fmt.Sprintf("synth-%s-%s-steps%d-layers%d", cfg.Scenario, cfg.Scale, steps, layers)
+		traceName = fmt.Sprintf("synth-%s-custom-steps%d-layers%d", cfg.Scenario, steps, layers)
 	}
 	header := fmt.Sprintf(`{"schemaVersion":1,"displayTimeUnit":"ms","baseTimeNanoseconds":1735000000000000000,"traceName":%q,"deviceProperties":[{"id":0,"name":"NVIDIA A100-SXM4-80GB","totalGlobalMem":85899345920,"computeMajor":8,"computeMinor":0,"numSms":108}],"distributedInfo":{"backend":"nccl","rank":0,"world_size":8},"traceEvents":[`,
 		traceName)

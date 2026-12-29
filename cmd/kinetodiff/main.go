@@ -1082,6 +1082,10 @@ func runGenDemo(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: --layers must be >= 0 (got %d)\n", *layers)
 		return exitErr
 	}
+	if (*steps > 0 || *layers > 0) && (sc == synth.ScenarioClusterStraggler || sc == synth.ScenarioTrendCreep) {
+		fmt.Fprintf(stderr, "error: --steps and --layers are not supported for scenario %q\n", sc)
+		return exitErr
+	}
 
 	paths, err := synth.GenerateDir(*outDir, synth.Config{
 		Scenario: sc,
