@@ -2,7 +2,7 @@
 
 **Zero-dependency, high-speed Go streaming analyzer, GPU hardware roofline engine, semantic Before/After `TraceDiff`, multi-rank distributed DDP/FSDP straggler analyzer (`kinetodiff cluster`), longitudinal CI trend & change-point detector (`kinetodiff trend`), local interactive Web Studio (`kinetodiff serve`), flamegraph exporter (`kinetodiff export`), CI performance regression gate, and air-gapped interactive HTML report generator for PyTorch Kineto / Chrome traces (`*.json`, `*.json.gz`).**
 
-Validated head-to-head against **Meta Holistic Trace Analysis (HTA)** on real **NVIDIA Tesla T4 PyTorch 2.14.1+cu130** traces (including real **`torch.compile` Inductor/Triton** and **`torch.cuda.CUDAGraph`** captures) — delivering **23x–69x faster execution**, **17x–61x lower Peak RSS**, **477 MB/s streaming JSON parse throughput**, deterministic CI regression gating, and single-file interactive visualizations.
+Validated head-to-head against **Meta Holistic Trace Analysis (HTA)** on real **NVIDIA Tesla T4 PyTorch 2.14.1+cu130** traces (including real **`torch.compile` Inductor/Triton**, **`torch.cuda.CUDAGraph`**, and full-feature **1.13 GiB** captures) — delivering **23x–69x faster execution** (**17x–61x lower Peak RSS**) on 10–85 MiB traces and **14.35x faster execution** (**7.64x lower Peak RSS**) at **1.13 GiB** full-feature scale, **477 MB/s streaming JSON parse throughput**, deterministic CI regression gating, and single-file interactive visualizations.
 
 ---
 
@@ -38,6 +38,20 @@ Measured on **Google Colab NVIDIA Tesla T4** (`PyTorch 2.14.1+cu130`, `HolisticT
 | `real_large_bench` (20 steps, 8L) | **84.49 MiB** | **0.542 s** | 12.545 s | **23.1x** | **60.6 MiB** | **1,011.6 MiB** | **16.7x less** | **95.4% / 94.3%** | **3.2% / 4.5%** |
 
 > **Methodology note on small (~1 pp) boundary deltas:** Meta HTA trims incomplete boundary iterations around `ProfilerStep#*`, whereas `kinetodiff` analyzes the full profiled GPU window by default *and* supports `--clip-to-steps` (with optional `--skip-warmup-steps N`) for HTA-exact iteration-window alignment alongside exact per-step `ProfilerStep#*` breakdowns (`Mean`, `P50`, `P95`, `Max`, `Jitter CV%`). On `real_host_starve`, `--clip-to-steps` reduces the idle delta vs Meta HTA from `4.05 pp` down to **`1.41 pp`**, and idle root-cause share aligns within **0.8 pp** (`kinetodiff` Host+Sync = `95.2%` vs Meta HTA `host_wait` = `96.0%`).
+
+### GB-Scale Real Trace Head-to-Head (`kinetodiff v1.0.0` vs Meta HTA `0.5.0` on Colab T4)
+
+Measured on **Google Colab NVIDIA Tesla T4** (`PyTorch 2.14.1+cu130`, `HolisticTraceAnalysis 0.5.0`, official released `kinetodiff v1.0.0` `linux/amd64` binary) on a full-feature **`1.13 GiB`** (`1,153.87 MiB`, `19` steps, `3.10M` raw events, `record_shapes=True`, `profile_memory=True`, `438,862` `[memory]` events, `1,288,903` `Input Dims`) real Transformer AMP trace under verified **99% single-core CPU** and **warm page-cache** parity (`/usr/bin/time -v`, zero-poll `proc.wait()`):
+
+| Tool / Mode | Wall Time (GNU Subprocess) | Peak RSS | RSS / Input | Speedup (vs HTA) | RAM Savings | Temporal Breakdown (`Compute` / `Non-Comp` / `Idle`) |
+|---|---:|---:|---:|---:|---:|---:|
+| **`kinetodiff v1.0.0`** (`analyze --format json`, 2 runs) | **7.72–9.47 s** (**8.60 s** mean) | **710.5 MiB** mean | **0.62×** | **14.35×** (`13.95×` inner; `12.66×–15.98×`) | **7.64× less** | `65.26%` / `0.94%` / `33.80%` |
+| **`kinetodiff v1.0.0`** (single-pass HTML + JSON + Text) | **8.59 s** | **708.8 MiB** | **0.61×** | **14.36×** (`13.96×` inner) | **7.66× less** | `65.26%` / `0.94%` / `33.80%` |
+| **Meta HTA `0.5.0`** (5-stage `compare_hta.py` runner) | `123.38 s` (`119.88 s` inner `run_hta()`) | `5,428.8 MiB` (`5.30 GiB`) | `4.70×` | `1.00×` | `1.00×` | `63.76%` / `0.79%` / `35.44%` |
+
+- **Full-feature outputs in the same pass:** Alongside temporal & idle analysis, `kinetodiff` computed full **Hardware Roofline** (`20` kernels, **`18.33 TFLOPS` / `28.29% MFU`**) and **exact 0-byte-error VRAM peak attribution** (`3,192.64 MiB`, matching `torch.cuda.max_memory_allocated()`).
+- **Metric parity (`<1.65 pp`, all 3 temporal metrics PASS):** `Compute +1.50 pp`, `Non-Compute +0.15 pp`, `GPU Idle -1.64 pp`. The `1.5–1.6 pp` residual stems from HTA `v0.5.0`'s `ceil(ts)/floor(end)` nanosecond rounding (`-206.4 ms` compute / `+234.1 ms` idle across `212.7k` GPU events).
+- **Long-step scaling note (archived v1 runs):** On `1.13 GiB` traces with `record_shapes=False, profile_memory=False`, HTA's `O(events × steps)` `add_iteration()` degrades to `356 s` at `110` steps (`37.5×` speedup, `6.09×` RSS) and times out (`>900 s`) at `415` steps while `kinetodiff` finishes in `8.5 s` / `859.5 MiB`.
 
 ### Real Tesla T4 Roofline, `torch.compile` (Triton) & `CUDAGraph` Validation
 
@@ -143,8 +157,9 @@ kinetodiff analyze testdata/real/real_host_starve.pt.trace.json.gz
 # Self-contained interactive HTML report (works 100% offline)
 kinetodiff analyze testdata/real/real_host_starve.pt.trace.json.gz --format html --out analyze_report.html
 
-# Or generate synthetic demos across all 5 scenarios
+# Or generate synthetic demos across all 5 scenarios (or custom-size traces via --steps/--layers)
 kinetodiff gen-demo --out-dir ./demo-traces --scenario all --scale small
+kinetodiff gen-demo --out-dir ./stress-traces --scenario baseline --steps 10100 --layers 28
 ```
 
 ### 2. Before / After TraceDiff & CI Performance Gate
@@ -311,6 +326,19 @@ python scripts/compare_hta.py \
   --tolerance-pp 2.5 \
   --json-out hta_validation.json
 ```
+
+---
+
+## GB-Scale Local CLI Scaling (`60 MiB → 1 GiB` + Gzip + `--max-trace-bytes`)
+
+Measured with the same compiled `kinetodiff` CLI binary across all tiers on **12th Gen Intel Core i7-12650H** (Windows 11 amd64, Go 1.27.5) using zero-poll `Stopwatch` wall time and exact OS-tracked `PeakWorkingSetSize` (`K32GetProcessMemoryInfo`, Windows RSS analogue — kept strictly separate from Go `testing.B` micro-benchmarks below):
+
+| Tier / Mode | Input Size (Uncompressed) | Median Wall Time | Throughput (MB/s / MiB/s) | Median Peak Working Set | WS / Input | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| **`60 MiB`** (`analyze --format json`, 3 runs) | `59.87 MiB` (`316.8k` events) | **0.549 s** | **114.4 / 109.1** | **98.6 MiB** | **1.65×** | Full HTML+JSON+Text: **0.576 s** (`+5.0%`), `98.8 MiB` |
+| **`1 GiB`** (`analyze --format json`, 2 runs) | `1,024.00 MiB` (`5.33M` events) | **12.24 s** | **87.8 / 83.7** | **1,674.0 MiB** | **1.63×** | Exact **`16.98×`** RSS scaling for **`17.10×`** input bytes; full multi-format: **12.58 s** (`+2.8%`) |
+| **`1 GiB .json.gz`** (`analyze --format json`) | `1,024.00 MiB` (`73.26 MiB` gz, `13.98×`) | **14.10 s** | **76.1 / 72.6** | **1,675.0 MiB** | **1.64×** | `+15.3%` time, **`+0.06%`** RSS vs uncompressed (proves streaming decompression) |
+| **`1 GiB` + `--max-trace-bytes 100MiB`** | `1,024.00 MiB` (capped at `100 MiB`) | **0.715 s** | — | **74.7 MiB** | **0.07×** | Fail-fast exit code **`2`**, **`22.4×`** lower Peak WS, zero panic |
 
 ---
 
