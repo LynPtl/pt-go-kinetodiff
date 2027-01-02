@@ -154,7 +154,7 @@ Download the pre-built zero-dependency static binary (`linux/amd64`, `linux/arm6
 Every GitHub Release ships zero-dependency, self-contained **PEP 427 binary wheels** (`py3-none-<platform>`) wrapping the static Go binary (using `os.execv` on Linux/macOS so zero Python RSS stays resident). Install directly from the `v1.1.0` GitHub Release (or via PyPI once published — see [`packaging/pypi/README.md`](packaging/pypi/README.md)):
 
 ```bash
-# Linux x86_64 example (replace wheel tag for aarch64 / macosx_11_0_arm64 / macosx_10_9_x86_64 / win_amd64)
+# Linux x86_64 example (replace wheel tag for aarch64 / macosx_11_0_arm64 / macosx_11_0_x86_64 / win_amd64)
 pip install https://github.com/LynPtl/pt-go-kinetodiff/releases/download/v1.1.0/kinetodiff-1.1.0-py3-none-manylinux2014_x86_64.whl
 
 kinetodiff version

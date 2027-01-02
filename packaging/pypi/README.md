@@ -1,6 +1,6 @@
 # PyPI Binary-Wrapping Wheel Packaging (`packaging/pypi`)
 
-`kinetodiff` distributes zero-dependency, self-contained **PEP 427 binary wheels** (`py3-none-<platform>`) that bundle the precompiled static Go binary for each platform (`manylinux2014_x86_64`, `manylinux2014_aarch64`, `macosx_10_9_x86_64`, `macosx_11_0_arm64`, `win_amd64`).
+`kinetodiff` distributes zero-dependency, self-contained **PEP 427 binary wheels** (`py3-none-<platform>`) that bundle the precompiled static Go binary for each platform (`manylinux2014_x86_64`, `manylinux2014_aarch64`, `macosx_11_0_x86_64`, `macosx_11_0_arm64`, `win_amd64`).
 
 On Linux and macOS, the `kinetodiff` console script uses `os.execv` to replace the Python process directly with the native Go binary so zero Python RSS stays resident during GB-scale trace analysis. On Windows, it forwards exact arguments, signals, and exit codes (`0` pass, `1` regression gate failed, `2` error) via `subprocess`.
 
@@ -24,7 +24,7 @@ python3 packaging/pypi/test_wheel.py --binary ./kinetodiff --version v1.1.0
 Supported `--plat-tag` values:
 - `manylinux2014_x86_64` (Linux amd64)
 - `manylinux2014_aarch64` (Linux arm64)
-- `macosx_10_9_x86_64` (macOS Intel)
+- `macosx_11_0_x86_64` (macOS Intel, macOS 11+)
 - `macosx_11_0_arm64` (macOS Apple Silicon)
 - `win_amd64` (Windows amd64)
 

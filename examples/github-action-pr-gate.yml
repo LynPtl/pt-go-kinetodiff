@@ -15,7 +15,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # Replace this step with your own trace collection / artifact download.
+      # Replace the placeholder step below with your own PyTorch profiling / trace artifact download step.
+      # - name: Collect or download baseline & candidate traces
+      #   run: ./scripts/collect_traces.sh --out artifacts/
+
       - name: Run kinetodiff TraceDiff Gate & Upsert PR Comment
         id: kd
         uses: LynPtl/pt-go-kinetodiff@v1.1.0

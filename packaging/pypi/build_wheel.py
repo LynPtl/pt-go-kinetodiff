@@ -17,18 +17,17 @@ import base64
 import csv
 import hashlib
 import io
-import os
 import re
 import stat
-import sys
 import zipfile
 from pathlib import Path
 
 PACKAGE_NAME = "kinetodiff"
+REPO_SLUG = "LynPtl/pt-go-kinetodiff"
 SUPPORTED_PLAT_TAGS = (
     "manylinux2014_x86_64",
     "manylinux2014_aarch64",
-    "macosx_10_9_x86_64",
+    "macosx_11_0_x86_64",
     "macosx_11_0_arm64",
     "win_amd64",
 )
@@ -45,9 +44,9 @@ def normalize_pep440_version(raw: str) -> str:
     if not v:
         raise ValueError(f"Empty version string: {raw!r}")
 
-    # Common git tag suffixes -> PEP 440 equivalents
+    # Common git tag suffixes -> PEP 440 equivalents (supports e.g. v1.1.0-rc1, v1.1.0-rc.1, v1.2.0-beta.2, v0.0.0-dev)
     m = re.fullmatch(
-        r"(\d+(?:\.\d+){1,3})(?:[-.]?(a|alpha|b|beta|rc|dev|post)(\d*))?(?:\+([A-Za-z0-9.]+))?",
+        r"(\d+(?:\.\d+){1,3})(?:[-.]?(a|alpha|b|beta|rc|dev|post)(?:[.]?(\d+))?)?(?:\+([A-Za-z0-9.]+))?",
         v,
         flags=re.IGNORECASE,
     )
@@ -183,8 +182,31 @@ if __name__ == "__main__":
     return content.encode("utf-8")
 
 
+def rewrite_readme_urls(readme_text: str, version: str) -> str:
+    """Rewrite relative Markdown images and doc links to absolute GitHub URLs for PyPI rendering."""
+    raw_base = f"https://raw.githubusercontent.com/{REPO_SLUG}/v{version}/"
+    blob_base = f"https://github.com/{REPO_SLUG}/blob/v{version}/"
+
+    def _clean_rel(path: str) -> str:
+        return path[2:] if path.startswith("./") else path
+
+    # Rewrite relative image links: ![alt](docs/assets/...) -> raw.githubusercontent.com
+    text = re.sub(
+        r"!\[([^\]]*)\]\((?!https?://|data:|#)([^)\s]+)\)",
+        lambda m: f"![{m.group(1)}]({raw_base}{_clean_rel(m.group(2))})",
+        readme_text,
+    )
+    # Rewrite relative doc/file links: [text](examples/...) -> github.com/.../blob/v<ver>/...
+    text = re.sub(
+        r"(?<!!)\[([^\]]+)\]\((?!https?://|mailto:|#)([^)\s]+)\)",
+        lambda m: f"[{m.group(1)}]({blob_base}{_clean_rel(m.group(2))})",
+        text,
+    )
+    return text
+
+
 def make_metadata(version: str, readme_text: str) -> bytes:
-    readme_norm = readme_text.replace("\r\n", "\n").replace("\r", "\n")
+    readme_norm = rewrite_readme_urls(readme_text.replace("\r\n", "\n").replace("\r", "\n"), version)
     headers = [
         "Metadata-Version: 2.1",
         f"Name: {PACKAGE_NAME}",

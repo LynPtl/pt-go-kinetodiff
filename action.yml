@@ -104,11 +104,16 @@ runs:
             echo "::error::binary-path input is required when version is 'local'"
             exit 2
           fi
-          if [ ! -f "$INPUT_BINARY_PATH" ]; then
-            echo "::error::Local kinetodiff binary not found at: $INPUT_BINARY_PATH"
+          BIN_LOCAL="$INPUT_BINARY_PATH"
+          case "$BIN_LOCAL" in
+            */*|*\\*) ;;
+            *) BIN_LOCAL="./${BIN_LOCAL}" ;;
+          esac
+          if [ ! -f "$BIN_LOCAL" ]; then
+            echo "::error::Local kinetodiff binary not found at: $BIN_LOCAL"
             exit 2
           fi
-          echo "bin=${INPUT_BINARY_PATH}" >> "$GITHUB_OUTPUT"
+          echo "bin=${BIN_LOCAL}" >> "$GITHUB_OUTPUT"
           exit 0
         fi
 
@@ -134,6 +139,11 @@ runs:
             ;;
         esac
 
+        if [ "$GOOS" = "windows" ] && [ "$GOARCH" = "arm64" ]; then
+          echo "::error::unsupported platform: windows/arm64 (prebuilt Windows releases target amd64)"
+          exit 2
+        fi
+
         # 2. Build from action repository source
         if [ "$INPUT_VERSION" = "source" ]; then
           BIN_OUT="${TMP_ROOT}/kinetodiff${EXT}"
@@ -154,7 +164,7 @@ runs:
           if [ -n "${GH_TOKEN:-}" ]; then
             AUTH_HEADER=(-H "Authorization: Bearer ${GH_TOKEN}")
           fi
-          REL_JSON="$(curl -fsSL --retry 3 -H "Accept: application/vnd.github+json" "${AUTH_HEADER[@]}" "$API_URL")"
+          REL_JSON="$(curl -fsSL --retry 3 -H "Accept: application/vnd.github+json" ${AUTH_HEADER[@]+"${AUTH_HEADER[@]}"} "$API_URL")"
           if command -v jq >/dev/null 2>&1; then
             TAG="$(printf '%s' "$REL_JSON" | jq -r '.tag_name // empty' | tr -d '\r')"
           elif PY_BIN="$(find_python)"; then
@@ -189,9 +199,9 @@ runs:
         fi
 
         if command -v sha256sum >/dev/null 2>&1; then
-          ACTUAL_SHA="$(sha256sum "$ARCHIVE_PATH" | awk '{print tolower($1)}')"
+          ACTUAL_SHA="$(sha256sum < "$ARCHIVE_PATH" | awk '{print tolower($1)}')"
         elif command -v shasum >/dev/null 2>&1; then
-          ACTUAL_SHA="$(shasum -a 256 "$ARCHIVE_PATH" | awk '{print tolower($1)}')"
+          ACTUAL_SHA="$(shasum -a 256 < "$ARCHIVE_PATH" | awk '{print tolower($1)}')"
         else
           echo "::error::Neither sha256sum nor shasum is available to verify binary integrity"
           exit 2
@@ -209,7 +219,7 @@ runs:
           elif PY_BIN="$(find_python)"; then
             "$PY_BIN" -m zipfile -e "$ARCHIVE_PATH" "$WORK_DIR"
           else
-            powershell.exe -NoProfile -Command "Expand-Archive -Force -Path '$ARCHIVE_PATH' -DestinationPath '$WORK_DIR'"
+            ARCHIVE_PATH="$ARCHIVE_PATH" WORK_DIR="$WORK_DIR" powershell.exe -NoProfile -Command 'Expand-Archive -Force -Path $env:ARCHIVE_PATH -DestinationPath $env:WORK_DIR'
           fi
         else
           tar -xzf "$ARCHIVE_PATH" -C "$WORK_DIR"
@@ -248,20 +258,54 @@ runs:
           return 1
         }
 
-        # Safely tokenize extra-args without eval or globbing.
-        EXTRA_TOKENS=()
-        if [ -n "${INPUT_EXTRA_ARGS// }" ]; then
+        # Fail-closed safe tokenizer (no eval or globbing; preserves Windows backslashes).
+        tokenize_env_var() {
+          local var_name="$1"
+          local raw_val="${!var_name:-}"
+          PARSED_TOKENS=()
+          if [ -z "${raw_val// }" ]; then
+            return 0
+          fi
           if PY_BIN="$(find_python)"; then
+            local tok_file
+            tok_file="$(mktemp "${RUNNER_TEMP:-/tmp}/kinetodiff-tok-XXXXXX")"
+            if ! "$PY_BIN" -c '
+        import os, shlex, sys
+        raw = os.environ.get(sys.argv[1], "")
+        is_win = os.environ.get("RUNNER_OS") == "Windows"
+        toks = shlex.split(raw, posix=not is_win)
+        if is_win:
+            cleaned = []
+            for t in toks:
+                if len(t) >= 2 and t[0] == t[-1] and t[0] in ("'\''", "\""):
+                    t = t[1:-1]
+                elif "=" in t:
+                    k, v = t.split("=", 1)
+                    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'\''", "\""):
+                        t = k + "=" + v[1:-1]
+                cleaned.append(t)
+            toks = cleaned
+        for item in toks:
+            sys.stdout.buffer.write(item.encode("utf-8") + b"\0")
+        ' "$var_name" > "$tok_file"; then
+              rm -f "$tok_file"
+              echo "::error::Failed to parse ${var_name}: invalid shell quoting"
+              exit 2
+            fi
             while IFS= read -r -d '' tok; do
-              EXTRA_TOKENS+=("$tok")
-            done < <("$PY_BIN" -c 'import os, shlex, sys; [sys.stdout.buffer.write(item.encode("utf-8") + b"\0") for item in shlex.split(os.environ.get("INPUT_EXTRA_ARGS", ""))]')
+              PARSED_TOKENS+=("$tok")
+            done < "$tok_file"
+            rm -f "$tok_file"
           else
             # Strict fallback without python: disable globbing and split whitespace only.
             set -f
-            read -r -a EXTRA_TOKENS <<< "$INPUT_EXTRA_ARGS"
+            read -r -a PARSED_TOKENS <<< "$raw_val"
             set +f
           fi
-        fi
+        }
+
+        tokenize_env_var INPUT_EXTRA_ARGS
+        EXTRA_TOKENS=(${PARSED_TOKENS[@]+"${PARSED_TOKENS[@]}"})
 
         MODE="$INPUT_MODE"
         case "$MODE" in
@@ -302,23 +346,15 @@ runs:
             CMD+=("$INPUT_TARGET")
           else
             # Support multiple newline- or space-separated targets for cluster/trend.
-            TARGET_TOKENS=()
-            if PY_BIN="$(find_python)"; then
-              while IFS= read -r -d '' tok; do
-                TARGET_TOKENS+=("$tok")
-              done < <("$PY_BIN" -c 'import os, shlex, sys; [sys.stdout.buffer.write(item.encode("utf-8") + b"\0") for item in shlex.split(os.environ.get("INPUT_TARGET", ""))]')
-            else
-              set -f
-              read -r -a TARGET_TOKENS <<< "$INPUT_TARGET"
-              set +f
-            fi
-            CMD+=("${TARGET_TOKENS[@]}")
+            tokenize_env_var INPUT_TARGET
+            TARGET_TOKENS=(${PARSED_TOKENS[@]+"${PARSED_TOKENS[@]}"})
+            CMD+=(${TARGET_TOKENS[@]+"${TARGET_TOKENS[@]}"})
           fi
         fi
 
         CMD+=(--out-md "$MD_PATH" --out-json "$JSON_PATH" --out-html "$HTML_PATH")
         if [ "${#EXTRA_TOKENS[@]}" -gt 0 ]; then
-          CMD+=("${EXTRA_TOKENS[@]}")
+          CMD+=(${EXTRA_TOKENS[@]+"${EXTRA_TOKENS[@]}"})
         fi
 
         rc=0
@@ -336,7 +372,7 @@ runs:
         fi
 
     - name: Upsert Pull Request comment
-      if: always() && steps.run.outputs.markdown-path != ''
+      if: always() && inputs.comment-pr == 'true' && steps.run.outputs.markdown-path != ''
       shell: bash
       env:
         INPUT_COMMENT_PR: ${{ inputs.comment-pr }}
@@ -412,7 +448,7 @@ runs:
         fi
 
         EXISTING_ID="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100" \
-          --jq ".[] | select(.body | contains(\"${MARKER}\")) | .id" 2>/dev/null | head -n 1 | tr -d '\r' || true)"
+          --jq ".[] | select((.body // \"\") | contains(\"${MARKER}\")) | .id" 2>/dev/null | head -n 1 | tr -d '\r' || true)"
 
         if [[ "$EXISTING_ID" =~ ^[0-9]+$ ]]; then
           if ! gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${EXISTING_ID}" --input "$PAYLOAD_FILE" >/dev/null; then

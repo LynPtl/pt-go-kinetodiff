@@ -18,7 +18,6 @@ import io
 import json
 import os
 import platform
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,7 +25,7 @@ import venv
 import zipfile
 from pathlib import Path
 
-from build_wheel import build_wheel, normalize_pep440_version
+from build_wheel import SUPPORTED_PLAT_TAGS, build_wheel, normalize_pep440_version
 
 
 def detect_host_plat_tag() -> str:
@@ -35,7 +34,7 @@ def detect_host_plat_tag() -> str:
     if sys_name == "windows":
         return "win_amd64"
     if sys_name == "darwin":
-        return "macosx_11_0_arm64" if machine in ("arm64", "aarch64") else "macosx_10_9_x86_64"
+        return "macosx_11_0_arm64" if machine in ("arm64", "aarch64") else "macosx_11_0_x86_64"
     if sys_name == "linux":
         return "manylinux2014_aarch64" if machine in ("arm64", "aarch64") else "manylinux2014_x86_64"
     raise RuntimeError(f"Unsupported host platform: {sys_name}/{machine}")
@@ -82,6 +81,23 @@ def verify_wheel_contents(wheel_path: Path, expected_version: str, expected_plat
         assert "Requires-Python: >=3.9\n" in metadata
         assert "Description-Content-Type: text/markdown\n" in metadata
         assert "# kinetodiff" in metadata
+        # Verify relative README images and doc links were rewritten for PyPI rendering
+        assert (
+            f"https://raw.githubusercontent.com/LynPtl/pt-go-kinetodiff/v{expected_version}/docs/assets/studio-demo.gif"
+            in metadata
+        )
+        assert (
+            f"https://github.com/LynPtl/pt-go-kinetodiff/blob/v{expected_version}/examples/github-action-pr-gate.yml"
+            in metadata
+        )
+        assert (
+            f"https://github.com/LynPtl/pt-go-kinetodiff/blob/v{expected_version}/CHANGELOG.md"
+            in metadata
+        )
+        assert "](docs/assets/" not in metadata
+        assert "](examples/" not in metadata
+        assert "](packaging/" not in metadata
+        assert "](CHANGELOG.md)" not in metadata
 
         # Validate WHEEL
         wheel_meta = zf.read(f"{dist_info}/WHEEL").decode("utf-8")
@@ -244,25 +260,29 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = Path(__file__).resolve().parents[2]
     norm_ver = normalize_pep440_version(args.version)
 
-    # Sanity-check version normalization edge cases
+    # Sanity-check version normalization edge cases (including dotted pre-releases)
     assert normalize_pep440_version("v1.1.0") == "1.1.0"
     assert normalize_pep440_version("v0.0.0-dev") == "0.0.0.dev0"
     assert normalize_pep440_version("v1.2.0-rc2") == "1.2.0rc2"
+    assert normalize_pep440_version("v1.1.0-rc.1") == "1.1.0rc1"
+    assert normalize_pep440_version("v1.2.0-beta.2") == "1.2.0b2"
 
     host_plat = detect_host_plat_tag()
     with tempfile.TemporaryDirectory(prefix="kd-wheel-build-") as dist_tmp:
         dist_dir = Path(dist_tmp)
 
-        # Build & verify host wheel
-        host_wheel = build_wheel(args.version, args.binary, host_plat, dist_dir)
-        verify_wheel_contents(host_wheel, norm_ver, host_plat)
-        print(f"[PASS] Host wheel structure & RECORD hashes verified: {host_wheel.name} ({host_wheel.stat().st_size:,} bytes)")
-
-        # Cross-platform packaging check (ensure POSIX wheel omits .exe and preserves 0755)
-        cross_plat = "manylinux2014_x86_64" if host_plat == "win_amd64" else "win_amd64"
-        cross_wheel = build_wheel(args.version, args.binary, cross_plat, dist_dir)
-        verify_wheel_contents(cross_wheel, norm_ver, cross_plat)
-        print(f"[PASS] Cross-platform wheel structure verified: {cross_wheel.name}")
+        # Build & verify all 5 supported platform wheels (structure, tags, 0755 bits, METADATA URLs, RECORD hashes)
+        host_wheel = None
+        for plat in SUPPORTED_PLAT_TAGS:
+            whl = build_wheel(args.version, args.binary, plat, dist_dir)
+            verify_wheel_contents(whl, norm_ver, plat)
+            if plat == host_plat:
+                host_wheel = whl
+        assert host_wheel is not None
+        print(
+            f"[PASS] All {len(SUPPORTED_PLAT_TAGS)} platform wheels verified "
+            f"(host={host_wheel.name}, {host_wheel.stat().st_size:,} bytes)"
+        )
 
         # Install/execute host wheel against real Tesla T4 fixtures
         verify_installed_wheel(host_wheel, repo_root, norm_ver)

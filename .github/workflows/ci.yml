@@ -122,6 +122,16 @@ jobs:
           grep -q "CI GATE FAILED" "$DIFF_MD"
           grep -q "persistent_straggler" "$CLUSTER_JSON"
 
+          # Regression check: stdin redirection avoids GNU sha256sum leading '\' on Windows backslash paths.
+          SHA_TEST_FILE="${RUNNER_TEMP}/kinetodiff-sha-test.json"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            SHA_TEST_FILE="${RUNNER_TEMP}\\kinetodiff-sha-test.json"
+          fi
+          cp "$DIFF_JSON" "$SHA_TEST_FILE"
+          SUM_HEX="$(sha256sum < "$SHA_TEST_FILE" | awk '{print tolower($1)}')"
+          rm -f "$SHA_TEST_FILE"
+          [[ "$SUM_HEX" =~ ^[0-9a-f]{64}$ ]]
+
       - name: Verify PEP 427 Python wheel packaging
         shell: bash
         env:
