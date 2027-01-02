@@ -21,7 +21,9 @@ Validated head-to-head against **Meta Holistic Trace Analysis (HTA)** on real **
 ![Longitudinal CI Performance Creep & Step Change-Point Dashboard](docs/assets/trend-creep.png)
 
 ### 5. Local Interactive Performance Studio (`kinetodiff serve`)
-![KinetoDiff Local Web Studio](docs/assets/serve-studio.png)
+![KinetoDiff Local Web Studio Walkthrough](docs/assets/studio-demo.gif)
+
+*Live capture of `kinetodiff serve` stepping through real Tesla T4 Analyze KPIs & Hardware Roofline, TraceDiff + Live CI Regression Gate failure, real 2×T4 DDP straggler + Step×Rank heatmap, and 8-commit Longitudinal Trend change-point detection.*
 
 ---
 
@@ -143,11 +145,23 @@ flowchart LR
 
 ## Installation & Build
 
-### Pre-Built Static Binaries (GitHub Releases)
+### Option 1: Pre-Built Static Binaries (GitHub Releases)
 
 Download the pre-built zero-dependency static binary (`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`) and verify against `SHA256SUMS.txt` from [GitHub Releases](https://github.com/LynPtl/pt-go-kinetodiff/releases).
 
-### Build From Source
+### Option 2: Prebuilt Python Wheel (`pip install`)
+
+Every GitHub Release ships zero-dependency, self-contained **PEP 427 binary wheels** (`py3-none-<platform>`) wrapping the static Go binary (using `os.execv` on Linux/macOS so zero Python RSS stays resident). Install directly from the `v1.1.0` GitHub Release (or via PyPI once published — see [`packaging/pypi/README.md`](packaging/pypi/README.md)):
+
+```bash
+# Linux x86_64 example (replace wheel tag for aarch64 / macosx_11_0_arm64 / macosx_10_9_x86_64 / win_amd64)
+pip install https://github.com/LynPtl/pt-go-kinetodiff/releases/download/v1.1.0/kinetodiff-1.1.0-py3-none-manylinux2014_x86_64.whl
+
+kinetodiff version
+python -m kinetodiff analyze testdata/real/real_baseline.pt.trace.json.gz
+```
+
+### Option 3: Build From Source
 
 Requires Go 1.24+ (zero third-party dependencies — builds cleanly offline):
 
@@ -283,47 +297,46 @@ kinetodiff export testdata/real/real_baseline.pt.trace.json.gz --format folded -
 kinetodiff export testdata/real/real_baseline.pt.trace.json.gz --format speedscope --metric cpu --out trace.speedscope.json
 ```
 
-### 7. GitHub Actions CI Regression Gate
+### 7. Reusable GitHub Action (`action.yml`) & PR Auto-Comment
 
-See ready-to-use templates in [`examples/policy.json`](examples/policy.json) and [`examples/github-actions-kinetodiff.yml`](examples/github-actions-kinetodiff.yml). Single-pass multi-output (`--out-md` + `--out-html`) parses both traces once in parallel, always uploads the interactive HTML report even when the gate fails, and captures the exit code safely under `bash -eo pipefail`:
+Use the official composite action (`uses: LynPtl/pt-go-kinetodiff@v1.1.0`) to download the `SHA256SUMS.txt`-verified release binary on Linux, macOS, or Windows runners, run `diff`, `analyze`, `cluster`, or `trend` in a single pass, append to `GITHUB_STEP_SUMMARY`, upsert a deduplicated PR comment (`<!-- kinetodiff-ci-report -->`), and enforce CI exit codes.
+
+See complete templates in [`examples/github-action-pr-gate.yml`](examples/github-action-pr-gate.yml), [`examples/policy.json`](examples/policy.json), and [`examples/github-actions-kinetodiff.yml`](examples/github-actions-kinetodiff.yml) (build-from-source variant):
 
 ```yaml
 name: GPU Performance Regression Gate
 on: [pull_request]
+
+permissions:
+  contents: read
+  pull-requests: write
 
 jobs:
   kinetodiff-gate:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - name: Run TraceDiff CI Gate & Upsert PR Comment
+        id: kd
+        uses: LynPtl/pt-go-kinetodiff@v1.1.0
         with:
-          go-version: '1.24'
-      - name: Build kinetodiff
-        run: CGO_ENABLED=0 go build -trimpath -o kinetodiff ./cmd/kinetodiff
-      - name: Run TraceDiff CI Gate (Single-Pass Markdown + HTML)
-        id: gate
-        run: |
-          rc=0
-          ./kinetodiff diff artifacts/baseline.json.gz artifacts/candidate.json.gz \
-            --policy .github/kinetodiff-policy.json \
-            --out-md diff_summary.md \
-            --out-html diff_report.html || rc=$?
-          echo "exit_code=${rc}" >> "$GITHUB_OUTPUT"
-          if [ -f diff_summary.md ]; then
-            cat diff_summary.md >> "$GITHUB_STEP_SUMMARY"
-          fi
-      - name: Upload Interactive HTML Report
+          mode: diff
+          before: artifacts/baseline.pt.trace.json.gz
+          after: artifacts/candidate.pt.trace.json.gz
+          policy: examples/policy.json
+          extra-args: '--clip-to-steps'
+          comment-pr: 'true'
+          fail-on-regression: 'true'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Upload Interactive HTML & JSON Reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: kinetodiff-html-report
-          path: diff_report.html
-      - name: Enforce Gate Verdict
-        if: steps.gate.outputs.exit_code != '0'
-        run: |
-          echo "kinetodiff gate exited with code ${{ steps.gate.outputs.exit_code }}"
-          exit "${{ steps.gate.outputs.exit_code }}"
+          name: kinetodiff-pr-reports
+          path: |
+            ${{ steps.kd.outputs.html-path }}
+            ${{ steps.kd.outputs.json-path }}
+            ${{ steps.kd.outputs.markdown-path }}
 ```
 
 ---
@@ -383,6 +396,7 @@ go test -fuzz=FuzzTrend -fuzztime=10s ./internal/trend
 
 ## Documentation & License
 
-- [CHANGELOG.md](CHANGELOG.md) — Release history & `v1.0.0` highlights
+- [CHANGELOG.md](CHANGELOG.md) — Release history & `v1.1.0` highlights
+- [packaging/pypi/README.md](packaging/pypi/README.md) — Python wheel build & PyPI Trusted Publishing (OIDC) guide
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Engineering standards, testing, fuzzing, and PR guidelines
 - [LICENSE](LICENSE) — MIT License (`Copyright (c) 2026 LynPtl`)

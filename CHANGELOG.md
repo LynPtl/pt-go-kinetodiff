@@ -3,6 +3,27 @@
 All notable changes to `kinetodiff` (`pt-go-kinetodiff`) are documented in this file.
 This project adheres to [Semantic Versioning](https://semver.org/) and [Conventional Commits](https://www.conventionalcommits.org/).
 
+## [1.1.0] - 2027-01-02
+
+### Added
+- **Reusable Composite GitHub Action (`action.yml`)**: Drop-in `uses: LynPtl/pt-go-kinetodiff@v1.1.0` action supporting `diff`, `analyze`, `cluster`, and `trend` modes across Linux (`amd64`/`arm64`), macOS (`amd64`/`arm64`), and Windows (`amd64`) runners with mandatory `SHA256SUMS.txt` binary verification, injection-safe `env:` input passing, `GITHUB_STEP_SUMMARY` output, deduplicated PR comment upserts (`<!-- kinetodiff-ci-report -->`, UTF-8 safe 60k-char truncation), and ready-to-use template [`examples/github-action-pr-gate.yml`](examples/github-action-pr-gate.yml).
+- **Prebuilt PEP 427 Python Wheel Packaging (`packaging/pypi/`)**: Zero-dependency wheel builder (`packaging/pypi/build_wheel.py`) and end-to-end verification suite (`packaging/pypi/test_wheel.py`) producing native platform wheels (`manylinux2014_x86_64`, `manylinux2014_aarch64`, `macosx_10_9_x86_64`, `macosx_11_0_arm64`, `win_amd64`) with `os.execv` zero-RSS forwarding on POSIX, preserved `0755` executable bits, GitHub Release `.whl` + `SHA256SUMS.txt` publishing, and OIDC PyPI Trusted Publishing job (`ENABLE_PYPI_PUBLISH=true`) in `.github/workflows/release.yml`.
+- **Interactive Web Studio Animated Demo GIF**: Added live-captured 6-frame `docs/assets/studio-demo.gif` showcasing real Tesla T4 Analyze KPIs & Hardware Roofline, TraceDiff + Live CI Gate failure, 2×T4 `ddp_straggler` Cluster diagnosis + Step×Rank heatmap, and 8-run Longitudinal Trend change-point detection.
+- **Meta HTA Idle Precedence Mode (`--hta-compat-idle`)**: Added opt-in `--hta-compat-idle` across `analyze`, `diff`, `cluster`, `trend`, Studio API (`hta_compat_idle`), and `scripts/compare_hta.py`, plus transparent `late_launch_short_gap_us` telemetry in `IdleBreakdown` across both modes.
+- **Host-Starvation Cluster Straggler Diagnosis (`HOST_STRAGGLER`) & Real 2×T4 Fixtures**: Added `HOST_STRAGGLER` classification when a rank's CPU/host wait forces peer ranks to stall at NCCL barriers, and committed gzip-9 real 2×T4 Kaggle DDP/FSDP+NCCL rank-pair fixtures (`testdata/real/ddp_straggler/`, `testdata/real/fsdp_balanced/`) verified in `go test`.
+- **Custom-Size Synthetic Generator Flags (`gen-demo --steps/--layers`)**: Added `--steps` and `--layers` overrides on `gen-demo` / `internal/synth` for reproducible multi-hundred-MiB and 1 GiB scaling benchmarks.
+- **Audited GB-Scale & 2×T4 Benchmarks**: Documented full-feature `1.13 GiB` Colab T4 HTA `0.5.0` head-to-head results (**14.35× speedup**, **7.64× lower Peak RSS**, `<1.65 pp` metric parity), local CLI `60 MiB → 1 GiB` scaling, and real 2×T4 DDP/FSDP+NCCL validation (**20×–30× speedup**, 100% NCCL collective classification parity).
+
+### Fixed
+- **Real 2×T4 DDP/FSDP+NCCL Validation Fixes (5 bugs)**:
+  - **Forward-Pass Step Correlation (`internal/analyze/steps.go`)**: Correlated GPU events to `ProfilerStep#N` via host runtime launch timestamps so PyTorch 2.11 forward passes are never truncated by incomplete `gpu_user_annotation` spans.
+  - **`--clip-to-steps` Warmup-Tail Window (`internal/analyze/analyze.go`)**: Advanced the clipped GPU base window past excluded pre-step warmup-tail kernels and filtered uncorrelated kernels against step bounds, eliminating `+12–20 pp` phantom `SyncStall` inflation and tightening HTA parity to `0.01–0.81 pp`.
+  - **Cluster Compute vs Host Straggler Attribution (`internal/cluster/cluster.go`)**: Gated compute `PERSISTENT_STRAGGLER` on matched-step aggregate compute skew (`>=5%`) and inverse NCCL barrier direction, preventing false compute-straggler alerts on balanced FSDP runs while surfacing Rank 0 `HOST_STRAGGLER`.
+  - **Roofline Scalar `double` Precision (`internal/parser/parser.go`, `internal/analyze/roofline.go`)**: Aligned `Input type` with `Input Dims` (ignoring `[]` scalar dims) and cross-checked CUDA kernel precision symbols so Python `double` scalars never misclassify FP32/FP16 ops as FP64.
+  - **Cluster Report & HTML Polish (`internal/report/cluster.go`, `cluster.html`)**: Rendered uniform Peak VRAM cleanly, fixed singular `"1 other rank"` wording, and stripped `(ncclDevKernelArgsStorage<...>)` template clutter from collective display names.
+- **Byte-for-Byte Roofline & Analyzer Determinism (`internal/analyze/roofline.go`, `analyze.go`)**: Eliminated 1-ULP floating-point summation drift by sorting `accMap` entries deterministically before accumulation and adding deterministic tie-breakers for `TopLaunchBoundOps` and `SyncCalls` (verified across 25-iteration byte-for-byte JSON determinism tests).
+- **CI Test Stability (`internal/server/server_test.go`, `internal/cluster/cluster.go`)**: Stabilized concurrent analysis test under `-race` and trimmed real-trace CI test runtime.
+
 ## [1.0.0] - 2026-12-29
 
 ### Added
