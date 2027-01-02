@@ -1,0 +1,448 @@
+name: 'kinetodiff GPU Performance Gate'
+description: 'Analyze PyTorch Kineto traces, run Before/After TraceDiff, Cluster straggler, or Trend regression gates, and upsert PR reports.'
+author: 'LynPtl'
+branding:
+  icon: 'activity'
+  color: 'blue'
+
+inputs:
+  version:
+    description: "Release tag to install (e.g. 'v1.1.0', 'latest', 'source' to build from action repo, or 'local' with binary-path)."
+    required: false
+    default: 'v1.1.0'
+  binary-path:
+    description: 'Optional path to a prebuilt local kinetodiff binary (skips release download; useful for CI testing).'
+    required: false
+    default: ''
+  mode:
+    description: "Command mode to run: 'diff', 'analyze', 'trend', or 'cluster'."
+    required: false
+    default: 'diff'
+  before:
+    description: "Path to baseline trace (.json / .json.gz) when mode is 'diff'."
+    required: false
+    default: ''
+  after:
+    description: "Path to candidate trace (.json / .json.gz) when mode is 'diff'."
+    required: false
+    default: ''
+  target:
+    description: "Path to trace file or directory (or space/newline-separated paths) when mode is 'analyze', 'trend', or 'cluster'."
+    required: false
+    default: ''
+  policy:
+    description: "Optional path to JSON CI regression policy file (supported in 'diff' mode)."
+    required: false
+    default: ''
+  extra-args:
+    description: 'Optional extra CLI flags safely tokenized (no shell eval), e.g. "--clip-to-steps --max-bubble-increase-pct 2.0".'
+    required: false
+    default: ''
+  comment-pr:
+    description: "Upsert a deduplicated Markdown report comment on pull_request events ('true' or 'false')."
+    required: false
+    default: 'true'
+  fail-on-regression:
+    description: "Fail the step when kinetodiff exits with code 1 (CI regression gate failure). Errors (exit code 2) always fail."
+    required: false
+    default: 'true'
+  github-token:
+    description: 'GitHub token used for release API lookup and PR comments.'
+    required: false
+    default: ${{ github.token }}
+  output-dir:
+    description: 'Directory where generated Markdown, JSON, and HTML reports are written.'
+    required: false
+    default: '.kinetodiff-ci'
+
+outputs:
+  exit-code:
+    description: 'CLI exit code (0 = pass, 1 = regression gate failed, 2 = error).'
+    value: ${{ steps.run.outputs.exit-code }}
+  markdown-path:
+    description: 'Path to the generated Markdown report.'
+    value: ${{ steps.run.outputs.markdown-path }}
+  json-path:
+    description: 'Path to the generated JSON report.'
+    value: ${{ steps.run.outputs.json-path }}
+  html-path:
+    description: 'Path to the generated HTML report.'
+    value: ${{ steps.run.outputs.html-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Resolve kinetodiff binary
+      id: install
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_BINARY_PATH: ${{ inputs.binary-path }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        ACTION_PATH: ${{ github.action_path }}
+        REPO_SLUG: 'LynPtl/pt-go-kinetodiff'
+      run: |
+        set -euo pipefail
+
+        # Helper to find a working Python interpreter (avoids Windows Store python3 stub).
+        find_python() {
+          for cand in python3 python; do
+            if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys" >/dev/null 2>&1; then
+              echo "$cand"
+              return 0
+            fi
+          done
+          return 1
+        }
+
+        TMP_ROOT="${RUNNER_TEMP:-/tmp}/kinetodiff-action"
+        mkdir -p "$TMP_ROOT"
+
+        # 1. Local prebuilt binary override (e.g. CI smoke tests)
+        if [ -n "$INPUT_BINARY_PATH" ] || [ "$INPUT_VERSION" = "local" ]; then
+          if [ -z "$INPUT_BINARY_PATH" ]; then
+            echo "::error::binary-path input is required when version is 'local'"
+            exit 2
+          fi
+          if [ ! -f "$INPUT_BINARY_PATH" ]; then
+            echo "::error::Local kinetodiff binary not found at: $INPUT_BINARY_PATH"
+            exit 2
+          fi
+          echo "bin=${INPUT_BINARY_PATH}" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        # Determine target OS/arch matching release.yml asset naming
+        OS_RAW="${RUNNER_OS:-$(uname -s)}"
+        case "$OS_RAW" in
+          Linux|linux) GOOS="linux"; EXT=""; ARCHIVE="tar.gz" ;;
+          macOS|Darwin|darwin) GOOS="darwin"; EXT=""; ARCHIVE="tar.gz" ;;
+          Windows|MINGW*|MSYS*|CYGWIN*|windows) GOOS="windows"; EXT=".exe"; ARCHIVE="zip" ;;
+          *)
+            echo "::error::Unsupported runner OS: $OS_RAW"
+            exit 2
+            ;;
+        esac
+
+        ARCH_RAW="${RUNNER_ARCH:-$(uname -m)}"
+        case "$ARCH_RAW" in
+          X64|x86_64|amd64) GOARCH="amd64" ;;
+          ARM64|aarch64|arm64) GOARCH="arm64" ;;
+          *)
+            echo "::error::Unsupported runner architecture: $ARCH_RAW"
+            exit 2
+            ;;
+        esac
+
+        # 2. Build from action repository source
+        if [ "$INPUT_VERSION" = "source" ]; then
+          BIN_OUT="${TMP_ROOT}/kinetodiff${EXT}"
+          (
+            cd "$ACTION_PATH"
+            CGO_ENABLED=0 go build -trimpath -o "$BIN_OUT" ./cmd/kinetodiff
+          )
+          chmod +x "$BIN_OUT" || true
+          echo "bin=${BIN_OUT}" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        # 3. Resolve release tag ('latest' or explicit tag)
+        TAG="$INPUT_VERSION"
+        if [ "$TAG" = "latest" ]; then
+          API_URL="https://api.github.com/repos/${REPO_SLUG}/releases/latest"
+          AUTH_HEADER=()
+          if [ -n "${GH_TOKEN:-}" ]; then
+            AUTH_HEADER=(-H "Authorization: Bearer ${GH_TOKEN}")
+          fi
+          REL_JSON="$(curl -fsSL --retry 3 -H "Accept: application/vnd.github+json" "${AUTH_HEADER[@]}" "$API_URL")"
+          if command -v jq >/dev/null 2>&1; then
+            TAG="$(printf '%s' "$REL_JSON" | jq -r '.tag_name // empty' | tr -d '\r')"
+          elif PY_BIN="$(find_python)"; then
+            TAG="$(printf '%s' "$REL_JSON" | "$PY_BIN" -c 'import json,sys; print(json.load(sys.stdin).get("tag_name",""))' | tr -d '\r')"
+          else
+            echo "::error::Neither jq nor python is available to resolve version='latest'"
+            exit 2
+          fi
+        fi
+
+        if [[ ! "$TAG" =~ ^v?[0-9A-Za-z._+-]+$ ]] || [[ "$TAG" == *".."* ]]; then
+          echo "::error::Invalid release version tag: $TAG"
+          exit 2
+        fi
+
+        ASSET="kinetodiff_${TAG}_${GOOS}_${GOARCH}.${ARCHIVE}"
+        BASE_URL="https://github.com/${REPO_SLUG}/releases/download/${TAG}"
+        WORK_DIR="${TMP_ROOT}/${TAG}_${GOOS}_${GOARCH}"
+        mkdir -p "$WORK_DIR"
+
+        ARCHIVE_PATH="${WORK_DIR}/${ASSET}"
+        SUMS_PATH="${WORK_DIR}/SHA256SUMS.txt"
+
+        echo "Downloading ${ASSET} and SHA256SUMS.txt from ${REPO_SLUG}@${TAG}..."
+        curl -fsSL --retry 3 -o "$ARCHIVE_PATH" "${BASE_URL}/${ASSET}"
+        curl -fsSL --retry 3 -o "$SUMS_PATH" "${BASE_URL}/SHA256SUMS.txt"
+
+        EXPECTED_SHA="$(tr -d '\r' < "$SUMS_PATH" | awk -v target="$ASSET" '$2 == target || $2 == "*" target {print tolower($1); exit}')"
+        if [ -z "$EXPECTED_SHA" ]; then
+          echo "::error::Checksum entry for ${ASSET} not found in SHA256SUMS.txt"
+          exit 2
+        fi
+
+        if command -v sha256sum >/dev/null 2>&1; then
+          ACTUAL_SHA="$(sha256sum "$ARCHIVE_PATH" | awk '{print tolower($1)}')"
+        elif command -v shasum >/dev/null 2>&1; then
+          ACTUAL_SHA="$(shasum -a 256 "$ARCHIVE_PATH" | awk '{print tolower($1)}')"
+        else
+          echo "::error::Neither sha256sum nor shasum is available to verify binary integrity"
+          exit 2
+        fi
+
+        if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+          echo "::error::SHA256 checksum mismatch for ${ASSET}! expected=${EXPECTED_SHA} actual=${ACTUAL_SHA}"
+          exit 2
+        fi
+        echo "SHA256 verified: ${ACTUAL_SHA}"
+
+        if [ "$ARCHIVE" = "zip" ]; then
+          if command -v unzip >/dev/null 2>&1; then
+            unzip -qo "$ARCHIVE_PATH" -d "$WORK_DIR"
+          elif PY_BIN="$(find_python)"; then
+            "$PY_BIN" -m zipfile -e "$ARCHIVE_PATH" "$WORK_DIR"
+          else
+            powershell.exe -NoProfile -Command "Expand-Archive -Force -Path '$ARCHIVE_PATH' -DestinationPath '$WORK_DIR'"
+          fi
+        else
+          tar -xzf "$ARCHIVE_PATH" -C "$WORK_DIR"
+        fi
+
+        BIN_OUT="${WORK_DIR}/kinetodiff${EXT}"
+        if [ ! -f "$BIN_OUT" ]; then
+          echo "::error::Extracted binary not found at: $BIN_OUT"
+          exit 2
+        fi
+        chmod +x "$BIN_OUT" || true
+        echo "bin=${BIN_OUT}" >> "$GITHUB_OUTPUT"
+
+    - name: Run kinetodiff
+      id: run
+      shell: bash
+      env:
+        KINETODIFF_BIN: ${{ steps.install.outputs.bin }}
+        INPUT_MODE: ${{ inputs.mode }}
+        INPUT_BEFORE: ${{ inputs.before }}
+        INPUT_AFTER: ${{ inputs.after }}
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_POLICY: ${{ inputs.policy }}
+        INPUT_EXTRA_ARGS: ${{ inputs.extra-args }}
+        INPUT_OUTPUT_DIR: ${{ inputs.output-dir }}
+      run: |
+        set -euo pipefail
+
+        find_python() {
+          for cand in python3 python; do
+            if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys" >/dev/null 2>&1; then
+              echo "$cand"
+              return 0
+            fi
+          done
+          return 1
+        }
+
+        # Safely tokenize extra-args without eval or globbing.
+        EXTRA_TOKENS=()
+        if [ -n "${INPUT_EXTRA_ARGS// }" ]; then
+          if PY_BIN="$(find_python)"; then
+            while IFS= read -r -d '' tok; do
+              EXTRA_TOKENS+=("$tok")
+            done < <("$PY_BIN" -c 'import os, shlex, sys; [sys.stdout.buffer.write(item.encode("utf-8") + b"\0") for item in shlex.split(os.environ.get("INPUT_EXTRA_ARGS", ""))]')
+          else
+            # Strict fallback without python: disable globbing and split whitespace only.
+            set -f
+            read -r -a EXTRA_TOKENS <<< "$INPUT_EXTRA_ARGS"
+            set +f
+          fi
+        fi
+
+        MODE="$INPUT_MODE"
+        case "$MODE" in
+          diff|analyze|trend|cluster) ;;
+          *)
+            echo "::error::Invalid mode '$MODE' (expected: diff, analyze, trend, or cluster)"
+            exit 2
+            ;;
+        esac
+
+        OUT_DIR="${INPUT_OUTPUT_DIR:-.kinetodiff-ci}"
+        mkdir -p "$OUT_DIR"
+
+        MD_PATH="${OUT_DIR}/${MODE}_summary.md"
+        JSON_PATH="${OUT_DIR}/${MODE}_report.json"
+        HTML_PATH="${OUT_DIR}/${MODE}_report.html"
+
+        CMD=("$MODE")
+        if [ "$MODE" = "diff" ]; then
+          if [ -z "$INPUT_BEFORE" ] || [ -z "$INPUT_AFTER" ]; then
+            echo "::error::Both 'before' and 'after' inputs are required when mode is 'diff'"
+            exit 2
+          fi
+          CMD+=("$INPUT_BEFORE" "$INPUT_AFTER")
+          if [ -n "$INPUT_POLICY" ]; then
+            CMD+=(--policy "$INPUT_POLICY")
+          fi
+        else
+          if [ -n "$INPUT_POLICY" ]; then
+            echo "::error::'policy' input is only supported when mode is 'diff'"
+            exit 2
+          fi
+          if [ -z "$INPUT_TARGET" ]; then
+            echo "::error::'target' input is required when mode is '${MODE}'"
+            exit 2
+          fi
+          if [ "$MODE" = "analyze" ] || [ -e "$INPUT_TARGET" ]; then
+            CMD+=("$INPUT_TARGET")
+          else
+            # Support multiple newline- or space-separated targets for cluster/trend.
+            TARGET_TOKENS=()
+            if PY_BIN="$(find_python)"; then
+              while IFS= read -r -d '' tok; do
+                TARGET_TOKENS+=("$tok")
+              done < <("$PY_BIN" -c 'import os, shlex, sys; [sys.stdout.buffer.write(item.encode("utf-8") + b"\0") for item in shlex.split(os.environ.get("INPUT_TARGET", ""))]')
+            else
+              set -f
+              read -r -a TARGET_TOKENS <<< "$INPUT_TARGET"
+              set +f
+            fi
+            CMD+=("${TARGET_TOKENS[@]}")
+          fi
+        fi
+
+        CMD+=(--out-md "$MD_PATH" --out-json "$JSON_PATH" --out-html "$HTML_PATH")
+        if [ "${#EXTRA_TOKENS[@]}" -gt 0 ]; then
+          CMD+=("${EXTRA_TOKENS[@]}")
+        fi
+
+        rc=0
+        "$KINETODIFF_BIN" "${CMD[@]}" || rc=$?
+
+        {
+          echo "exit-code=${rc}"
+          echo "markdown-path=$([ -f "$MD_PATH" ] && printf '%s' "$MD_PATH" || true)"
+          echo "json-path=$([ -f "$JSON_PATH" ] && printf '%s' "$JSON_PATH" || true)"
+          echo "html-path=$([ -f "$HTML_PATH" ] && printf '%s' "$HTML_PATH" || true)"
+        } >> "$GITHUB_OUTPUT"
+
+        if [ -f "$MD_PATH" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "$MD_PATH" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+    - name: Upsert Pull Request comment
+      if: always() && steps.run.outputs.markdown-path != ''
+      shell: bash
+      env:
+        INPUT_COMMENT_PR: ${{ inputs.comment-pr }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        MD_PATH: ${{ steps.run.outputs.markdown-path }}
+      run: |
+        set -euo pipefail
+
+        if [ "${INPUT_COMMENT_PR}" != "true" ]; then
+          exit 0
+        fi
+        if [ "${GITHUB_EVENT_NAME:-}" != "pull_request" ] && [ "${GITHUB_EVENT_NAME:-}" != "pull_request_target" ]; then
+          exit 0
+        fi
+        if [ -z "${GH_TOKEN:-}" ] || [ -z "${GITHUB_EVENT_PATH:-}" ] || [ ! -f "${GITHUB_EVENT_PATH}" ]; then
+          echo "::warning::Skipping PR comment: missing github-token or GITHUB_EVENT_PATH"
+          exit 0
+        fi
+        if ! command -v gh >/dev/null 2>&1; then
+          echo "::warning::Skipping PR comment: gh CLI is not installed on runner"
+          exit 0
+        fi
+
+        find_python() {
+          for cand in python3 python; do
+            if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys" >/dev/null 2>&1; then
+              echo "$cand"
+              return 0
+            fi
+          done
+          return 1
+        }
+
+        PR_NUMBER=""
+        if command -v jq >/dev/null 2>&1; then
+          PR_NUMBER="$(jq -r '.pull_request.number // empty' "$GITHUB_EVENT_PATH" | tr -d '\r')"
+        elif PY_BIN="$(find_python)"; then
+          PR_NUMBER="$("$PY_BIN" -c 'import json,os; d=json.load(open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8")); print(d.get("pull_request",{}).get("number",""))' | tr -d '\r')"
+        fi
+
+        if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+          echo "::warning::Skipping PR comment: could not determine pull request number"
+          exit 0
+        fi
+
+        MARKER="<!-- kinetodiff-ci-report -->"
+        PAYLOAD_FILE="${RUNNER_TEMP:-/tmp}/kinetodiff-pr-comment-${PR_NUMBER}.json"
+
+        # Build JSON payload with UTF-8 safe 60,000-char truncation (GitHub limit is 65,536).
+        if PY_BIN="$(find_python)"; then
+          MARKER="$MARKER" PAYLOAD_FILE="$PAYLOAD_FILE" "$PY_BIN" -c '
+        import json, os
+        marker = os.environ["MARKER"]
+        with open(os.environ["MD_PATH"], "r", encoding="utf-8", errors="replace") as f:
+            md = f.read()
+        body = marker + "\n" + md
+        limit = 60000
+        suffix = "\n\n> _Report truncated to fit GitHub PR comment limits. Download the full HTML/JSON report artifact for complete details._\n"
+        if len(body) > limit:
+            body = body[: limit - len(suffix)] + suffix
+        with open(os.environ["PAYLOAD_FILE"], "w", encoding="utf-8") as out:
+            json.dump({"body": body}, out)
+        '
+        elif command -v jq >/dev/null 2>&1; then
+          BODY_TXT="${MARKER}"$'\n'"$(cat "$MD_PATH")"
+          if [ "${#BODY_TXT}" -gt 60000 ]; then
+            BODY_TXT="${BODY_TXT:0:59800}"$'\n\n> _Report truncated to fit GitHub PR comment limits. Download the full HTML/JSON report artifact for complete details._\n'
+          fi
+          printf '%s' "$BODY_TXT" | jq -Rs '{body: .}' > "$PAYLOAD_FILE"
+        else
+          echo "::warning::Skipping PR comment: neither python nor jq available to build JSON payload"
+          exit 0
+        fi
+
+        EXISTING_ID="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments?per_page=100" \
+          --jq ".[] | select(.body | contains(\"${MARKER}\")) | .id" 2>/dev/null | head -n 1 | tr -d '\r' || true)"
+
+        if [[ "$EXISTING_ID" =~ ^[0-9]+$ ]]; then
+          if ! gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${EXISTING_ID}" --input "$PAYLOAD_FILE" >/dev/null; then
+            echo "::warning::Failed to update existing PR comment #${EXISTING_ID} (check pull-requests: write permission)"
+          fi
+        else
+          if ! gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --input "$PAYLOAD_FILE" >/dev/null; then
+            echo "::warning::Failed to create PR comment on PR #${PR_NUMBER} (check pull-requests: write permission)"
+          fi
+        fi
+
+    - name: Enforce exit code
+      if: steps.run.outcome == 'success'
+      shell: bash
+      env:
+        EXIT_CODE: ${{ steps.run.outputs.exit-code }}
+        INPUT_FAIL_ON_REGRESSION: ${{ inputs.fail-on-regression }}
+      run: |
+        set -euo pipefail
+        RC="${EXIT_CODE:-2}"
+        if [ "$RC" = "0" ]; then
+          exit 0
+        fi
+        if [ "$RC" = "1" ]; then
+          if [ "$INPUT_FAIL_ON_REGRESSION" = "false" ]; then
+            echo "::warning::kinetodiff regression gate failed (exit code 1), continuing because fail-on-regression is false."
+            exit 0
+          fi
+          echo "::error::kinetodiff CI performance regression gate failed (exit code 1)."
+          exit 1
+        fi
+        echo "::error::kinetodiff failed with error exit code ${RC}."
+        exit "$RC"

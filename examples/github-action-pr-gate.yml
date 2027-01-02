@@ -1,0 +1,41 @@
+name: GPU Performance Regression Gate
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  kinetodiff-pr-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Replace this step with your own trace collection / artifact download.
+      - name: Run kinetodiff TraceDiff Gate & Upsert PR Comment
+        id: kd
+        uses: LynPtl/pt-go-kinetodiff@v1.1.0
+        with:
+          version: v1.1.0
+          mode: diff
+          before: artifacts/baseline.pt.trace.json.gz
+          after: artifacts/candidate.pt.trace.json.gz
+          policy: examples/policy.json
+          extra-args: '--clip-to-steps'
+          comment-pr: 'true'
+          fail-on-regression: 'true'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload Interactive HTML & JSON Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kinetodiff-pr-reports
+          path: |
+            ${{ steps.kd.outputs.html-path }}
+            ${{ steps.kd.outputs.json-path }}
+            ${{ steps.kd.outputs.markdown-path }}

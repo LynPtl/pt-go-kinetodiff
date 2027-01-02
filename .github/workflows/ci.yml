@@ -55,6 +55,7 @@ jobs:
           go test -run=^$ -fuzz=FuzzTrend -fuzztime=5s ./internal/trend
 
       - name: Build static binary
+        id: build_bin
         shell: bash
         env:
           CGO_ENABLED: "0"
@@ -69,3 +70,66 @@ jobs:
           LDFLAGS="-s -w -X github.com/LynPtl/pt-go-kinetodiff/internal/version.Version=${VERSION} -X github.com/LynPtl/pt-go-kinetodiff/internal/version.Commit=${COMMIT} -X github.com/LynPtl/pt-go-kinetodiff/internal/version.Date=${DATE}"
           go build -trimpath -ldflags "${LDFLAGS}" -o "kinetodiff${EXT}" ./cmd/kinetodiff
           "./kinetodiff${EXT}" version
+          echo "bin=./kinetodiff${EXT}" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke-test composite action (diff regression gate)
+        id: action_diff
+        uses: ./
+        with:
+          version: local
+          binary-path: ${{ steps.build_bin.outputs.bin }}
+          mode: diff
+          before: testdata/real/real_baseline.pt.trace.json.gz
+          after: testdata/real/real_sync_leak.pt.trace.json.gz
+          extra-args: '--max-bubble-increase-pct 2.0 --max-sync-increase-ms 0.5'
+          comment-pr: 'false'
+          fail-on-regression: 'false'
+          output-dir: .kinetodiff-ci-diff
+
+      - name: Smoke-test composite action (cluster)
+        id: action_cluster
+        uses: ./
+        with:
+          version: local
+          binary-path: ${{ steps.build_bin.outputs.bin }}
+          mode: cluster
+          target: testdata/real/ddp_straggler
+          extra-args: '--clip-to-steps'
+          comment-pr: 'false'
+          output-dir: .kinetodiff-ci-cluster
+
+      - name: Verify composite action outputs
+        shell: bash
+        env:
+          DIFF_EXIT: ${{ steps.action_diff.outputs.exit-code }}
+          DIFF_MD: ${{ steps.action_diff.outputs.markdown-path }}
+          DIFF_JSON: ${{ steps.action_diff.outputs.json-path }}
+          DIFF_HTML: ${{ steps.action_diff.outputs.html-path }}
+          CLUSTER_EXIT: ${{ steps.action_cluster.outputs.exit-code }}
+          CLUSTER_MD: ${{ steps.action_cluster.outputs.markdown-path }}
+          CLUSTER_JSON: ${{ steps.action_cluster.outputs.json-path }}
+          CLUSTER_HTML: ${{ steps.action_cluster.outputs.html-path }}
+        run: |
+          set -euo pipefail
+          test "$DIFF_EXIT" = "1"
+          test -s "$DIFF_MD"
+          test -s "$DIFF_JSON"
+          test -s "$DIFF_HTML"
+          test "$CLUSTER_EXIT" = "0"
+          test -s "$CLUSTER_MD"
+          test -s "$CLUSTER_JSON"
+          test -s "$CLUSTER_HTML"
+          grep -q "CI GATE FAILED" "$DIFF_MD"
+          grep -q "persistent_straggler" "$CLUSTER_JSON"
+
+      - name: Verify PEP 427 Python wheel packaging
+        shell: bash
+        env:
+          BIN_PATH: ${{ steps.build_bin.outputs.bin }}
+        run: |
+          set -euo pipefail
+          PY_BIN="python3"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            PY_BIN="python"
+          fi
+          "$PY_BIN" packaging/pypi/test_wheel.py --binary "$BIN_PATH" --version v1.1.0
