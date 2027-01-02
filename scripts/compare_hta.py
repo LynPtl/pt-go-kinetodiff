@@ -43,6 +43,7 @@ def run_kinetodiff(
     trace_path: str,
     kernel_wait_us: float,
     clip_to_steps: bool = False,
+    hta_compat_idle: bool = False,
 ) -> Tuple[Dict[str, Any], float]:
     cmd = [
         kinetodiff_bin,
@@ -55,6 +56,8 @@ def run_kinetodiff(
     ]
     if clip_to_steps:
         cmd.append("--clip-to-steps")
+    if hta_compat_idle:
+        cmd.append("--hta-compat-idle")
     t0 = time.perf_counter()
     proc = subprocess.run(
         cmd,
@@ -169,6 +172,7 @@ def main() -> int:
     ap.add_argument("--kinetodiff", default="kinetodiff", help="Path to kinetodiff binary")
     ap.add_argument("--kernel-wait-us", type=float, default=30.0, help="Kernel wait threshold in us (default 30)")
     ap.add_argument("--clip-to-steps", action="store_true", help="Pass --clip-to-steps to kinetodiff for HTA-exact iteration bounds")
+    ap.add_argument("--hta-compat-idle", action="store_true", help="Pass --hta-compat-idle to kinetodiff for Meta HTA 0.5.0 idle precedence")
     ap.add_argument("--tolerance-pp", type=float, default=2.5, help="Max allowed percentage-point delta (default 2.5 pp)")
     ap.add_argument("--json-out", default="", help="Optional path to save comparison JSON")
     args = ap.parse_args()
@@ -176,7 +180,13 @@ def main() -> int:
     trace_path = find_trace_file(args.trace_dir)
     print(f"Trace file: {trace_path} ({os.path.getsize(trace_path) / (1024 * 1024):.2f} MiB)")
 
-    kd_rep, kd_sec = run_kinetodiff(args.kinetodiff, trace_path, args.kernel_wait_us, args.clip_to_steps)
+    kd_rep, kd_sec = run_kinetodiff(
+        args.kinetodiff,
+        trace_path,
+        args.kernel_wait_us,
+        args.clip_to_steps,
+        args.hta_compat_idle,
+    )
     hta_rep, hta_sec = run_hta(trace_path, args.kernel_wait_us)
 
     speedup = hta_sec / max(kd_sec, 1e-6)

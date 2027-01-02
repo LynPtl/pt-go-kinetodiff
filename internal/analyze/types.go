@@ -23,6 +23,11 @@ type Options struct {
 	// SkipWarmupSteps skips the first N ProfilerStep#* iterations when ClipToSteps is enabled
 	// (or when computing step summary statistics if > 0).
 	SkipWarmupSteps int
+	// HTACompatIdle aligns non-sync idle gap classification precedence with Meta HTA 0.5.0:
+	// gaps where the host launched the next kernel after the previous kernel ended
+	// (nextLaunchTS > gap.Start, excluding negative clock skew) are classified as Host Wait
+	// even when gapDur <= KernelWaitThresholdUs.
+	HTACompatIdle bool
 }
 
 // DefaultOptions returns industry-standard HTA-aligned defaults.
@@ -97,19 +102,21 @@ type BubbleEvent struct {
 
 // IdleBreakdown decomposes GPU idle time into Host Wait, Kernel Wait, and Sync Stall.
 type IdleBreakdown struct {
-	TotalIdleUs     float64       `json:"total_idle_us"`
-	TotalIdlePct    float64       `json:"total_idle_pct"`
-	GapCount        int           `json:"gap_count"`
-	HostWaitUs      float64       `json:"host_wait_us"`
-	HostWaitPct     float64       `json:"host_wait_pct"` // % of GPU window
-	HostWaitShare   float64       `json:"host_wait_share_pct"`
-	KernelWaitUs    float64       `json:"kernel_wait_us"`
-	KernelWaitPct   float64       `json:"kernel_wait_pct"`
-	KernelWaitShare float64       `json:"kernel_wait_share_pct"`
-	SyncStallUs     float64       `json:"sync_stall_us"`
-	SyncStallPct    float64       `json:"sync_stall_pct"`
-	SyncStallShare  float64       `json:"sync_stall_share_pct"`
-	TopBubbles      []BubbleEvent `json:"top_bubbles,omitempty"`
+	TotalIdleUs          float64       `json:"total_idle_us"`
+	TotalIdlePct         float64       `json:"total_idle_pct"`
+	GapCount             int           `json:"gap_count"`
+	HostWaitUs           float64       `json:"host_wait_us"`
+	HostWaitPct          float64       `json:"host_wait_pct"` // % of GPU window
+	HostWaitShare        float64       `json:"host_wait_share_pct"`
+	KernelWaitUs         float64       `json:"kernel_wait_us"`
+	KernelWaitPct        float64       `json:"kernel_wait_pct"`
+	KernelWaitShare      float64       `json:"kernel_wait_share_pct"`
+	SyncStallUs          float64       `json:"sync_stall_us"`
+	SyncStallPct         float64       `json:"sync_stall_pct"`
+	SyncStallShare       float64       `json:"sync_stall_share_pct"`
+	LateLaunchShortGapUs float64       `json:"late_launch_short_gap_us,omitempty"`
+	HTACompatIdle        bool          `json:"hta_compat_idle,omitempty"`
+	TopBubbles           []BubbleEvent `json:"top_bubbles,omitempty"`
 }
 
 // LaunchBoundOp identifies a CPU operator launching excessive tiny kernels.

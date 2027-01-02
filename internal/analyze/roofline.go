@@ -495,11 +495,28 @@ func buildRooflineSummary(tr *trace.Trace, idx *correlate.Index, devPropsByID ma
 		}
 	}
 
-	points := make([]RooflinePoint, 0, len(accMap))
+	accs := make([]*pointAcc, 0, len(accMap))
+	for _, a := range accMap {
+		accs = append(accs, a)
+	}
+	slices.SortFunc(accs, func(a, b *pointAcc) int {
+		if c := cmp.Compare(tr.Strings.Get(a.key.kernNameID), tr.Strings.Get(b.key.kernNameID)); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(tr.Strings.Get(a.key.opNameID), tr.Strings.Get(b.key.opNameID)); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.key.precision, b.key.precision); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.key.devID, b.key.devID)
+	})
+
+	points := make([]RooflinePoint, 0, len(accs))
 	var totalFLOPs, totalUs, totalBytes, mfuWeightSum float64
 	var compBound, memBound int
 
-	for _, a := range accMap {
+	for _, a := range accs {
 		spec := primarySpec
 		if ds, hasDS := devSpecs[a.key.devID]; hasDS {
 			spec = ds
@@ -583,7 +600,7 @@ func buildRooflineSummary(tr *trace.Trace, idx *correlate.Index, devPropsByID ma
 		})
 	}
 
-	slices.SortFunc(points, func(a, b RooflinePoint) int {
+	slices.SortStableFunc(points, func(a, b RooflinePoint) int {
 		if c := cmp.Compare(b.TotalUs, a.TotalUs); c != 0 {
 			return c
 		}

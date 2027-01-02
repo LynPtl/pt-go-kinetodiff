@@ -1,8 +1,12 @@
 package analyze
 
 import (
+	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -726,5 +730,351 @@ func TestWave6BSDPABackwardLayoutAndDeterminism(t *testing.T) {
 				t.Fatalf("P2-1 iter %d: non-deterministic Roofline.Points[%d]: %+v != %+v", iter, j, cur[j], firstRL[j])
 			}
 		}
+	}
+}
+
+func TestAnalyzeByteForByteDeterministic(t *testing.T) {
+	// 1. Multi-kernel synthetic trace exercising Roofline (multiple kernels/ops/precisions with
+	// non-power-of-two float durations that expose 1-ULP map-iteration accumulation drift),
+	// Memory events, Idle gaps, tied SyncCalls (same API, different OwnerOp, equal TotalUs),
+	// and tied LaunchBoundOps (same SmallCount >= 10, equal HostLaunchUs).
+	var sb strings.Builder
+	sb.WriteString(`{
+		"deviceProperties":[{
+			"id":0,"name":"Tesla T4","computeMajor":7,"computeMinor":5,"numSms":40,
+			"maxThreadsPerMultiprocessor":1024,"regsPerMultiprocessor":65536,
+			"sharedMemPerMultiprocessor":65536,"warpSize":32
+		}],
+		"traceEvents":[
+			{"ph":"X","cat":"user_annotation","name":"ProfilerStep#1","pid":1,"tid":1,"ts":0,"dur":50000},`)
+
+	corr := 1
+	ts := 100.0
+	roofOps := []struct {
+		op   string
+		kern string
+		dims string
+		dt   string
+		dur  float64
+	}{
+		{"aten::mm", "turing_fp16_s1688gemm_128x256_nt", "[[512,512],[512,1024]]", `"c10::Half","c10::Half"`, 137.3},
+		{"aten::addmm", "turing_fp16_s1688gemm_128x128_tn", "[[1024],[512,512],[512,1024]]", `"c10::Half","c10::Half","c10::Half"`, 211.7},
+		{"aten::bmm", "turing_fp16_s1688gemm_bmm_nn", "[[8,256,64],[8,64,256]]", `"c10::Half","c10::Half"`, 89.1},
+		{"aten::native_layer_norm", "vectorized_layer_norm_kernel_fp16", "[[512,512]]", `"c10::Half"`, 43.9},
+		{"aten::gelu", "vectorized_elementwise_gelu_fp32", "[[512,1024]]", `"float"`, 61.3},
+		{"aten::add", "vectorized_elementwise_add_fp32", "[[512,1024],[512,1024]]", `"float","float"`, 52.7},
+		{"aten::_softmax", "softmax_warp_forward_fp16", "[[8,256,256]]", `"c10::Half"`, 33.1},
+		{"aten::mul", "vectorized_elementwise_mul_fp16", "[[512,1024],[512,1024]]", `"c10::Half","c10::Half"`, 27.9},
+		{"aten::mm", "ampere_sgemm_fp32_nn", "[[256,512],[512,256]]", `"float","float"`, 193.3},
+	}
+	for repIdx := 0; repIdx < 3; repIdx++ {
+		for _, ro := range roofOps {
+			sb.WriteString(`{"ph":"X","cat":"cpu_op","name":"` + ro.op + `","pid":1,"tid":1,"ts":`)
+			sb.WriteString(strconvFloat(ts))
+			sb.WriteString(`,"dur":20,"args":{"Input Dims":` + ro.dims + `,"Input type":[` + ro.dt + `]}},`)
+			sb.WriteString(`{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":`)
+			sb.WriteString(strconvFloat(ts + 5))
+			sb.WriteString(`,"dur":5,"args":{"correlation":` + strconvItoa(corr) + `}},`)
+			sb.WriteString(`{"ph":"X","cat":"kernel","name":"` + ro.kern + `","pid":0,"tid":7,"ts":`)
+			sb.WriteString(strconvFloat(ts + 15))
+			sb.WriteString(`,"dur":`)
+			sb.WriteString(strconvFloat(ro.dur))
+			sb.WriteString(`,"args":{"device":0,"stream":7,"correlation":` + strconvItoa(corr) + `}},`)
+			corr++
+			ts += ro.dur + 25.0
+		}
+	}
+
+	// Tied SyncCalls: same API ("cudaStreamSynchronize"), different OwnerOps, identical TotalUs = 300.
+	for _, ownerOp := range []string{"aten::item", "aten::nonzero", "aten::cpu"} {
+		sb.WriteString(`{"ph":"X","cat":"cpu_op","name":"` + ownerOp + `","pid":1,"tid":1,"ts":`)
+		sb.WriteString(strconvFloat(ts))
+		sb.WriteString(`,"dur":320},`)
+		sb.WriteString(`{"ph":"X","cat":"cuda_runtime","name":"cudaStreamSynchronize","pid":1,"tid":1,"ts":`)
+		sb.WriteString(strconvFloat(ts + 10))
+		sb.WriteString(`,"dur":300,"args":{"correlation":` + strconvItoa(corr) + `}},`)
+		corr++
+		ts += 400.0
+	}
+
+	// Tied LaunchBoundOps: 3 ops each launching 10 tiny (<20us) kernels with identical HostLaunchUs.
+	for _, opName := range []string{"aten::tiny_a", "aten::tiny_b", "aten::tiny_c"} {
+		for k := 0; k < 10; k++ {
+			sb.WriteString(`{"ph":"X","cat":"cpu_op","name":"` + opName + `","pid":1,"tid":1,"ts":`)
+			sb.WriteString(strconvFloat(ts))
+			sb.WriteString(`,"dur":10},`)
+			sb.WriteString(`{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":`)
+			sb.WriteString(strconvFloat(ts + 1))
+			sb.WriteString(`,"dur":5,"args":{"correlation":` + strconvItoa(corr) + `}},`)
+			sb.WriteString(`{"ph":"X","cat":"kernel","name":"tiny_k_` + opName + `","pid":0,"tid":7,"ts":`)
+			sb.WriteString(strconvFloat(ts + 10))
+			sb.WriteString(`,"dur":5,"args":{"device":0,"stream":7,"correlation":` + strconvItoa(corr) + `}},`)
+			corr++
+			ts += 30.0
+		}
+	}
+
+	// Memory event to exercise MemorySummary alongside Roofline & Idle.
+	sb.WriteString(`{"ph":"i","cat":"cpu_instant_event","name":"[memory]","pid":1,"tid":1,"ts":200,"args":{"Device Id":0,"Device Type":1,"Bytes":67108864,"Total Allocated":268435456,"Total Reserved":536870912}}`)
+	sb.WriteString(`]}`)
+
+	synthTr, err := parser.ParseReader(strings.NewReader(sb.String()))
+	if err != nil {
+		t.Fatalf("ParseReader synthetic: %v", err)
+	}
+
+	assertDeterministic := func(name string, tr *trace.Trace, opts Options) {
+		t.Helper()
+		var first []byte
+		for iter := 0; iter < 25; iter++ {
+			rep := Analyze(tr, opts)
+			raw, err := json.Marshal(rep)
+			if err != nil {
+				t.Fatalf("%s iter %d: json.Marshal: %v", name, iter, err)
+			}
+			if iter == 0 {
+				first = raw
+				continue
+			}
+			if !bytes.Equal(raw, first) {
+				// Find first differing offset for clear diagnostics.
+				diffPos := 0
+				for diffPos < len(first) && diffPos < len(raw) && first[diffPos] == raw[diffPos] {
+					diffPos++
+				}
+				lo := max(0, diffPos-80)
+				hi1 := min(len(first), diffPos+80)
+				hi2 := min(len(raw), diffPos+80)
+				t.Fatalf("%s iter %d: JSON output differs at byte %d (len %d vs %d):\nfirst: %s\ncurr:  %s",
+					name, iter, diffPos, len(first), len(raw), string(first[lo:hi1]), string(raw[lo:hi2]))
+			}
+		}
+	}
+
+	assertDeterministic("synthetic_default", synthTr, DefaultOptions())
+	htaOpts := DefaultOptions()
+	htaOpts.HTACompatIdle = true
+	assertDeterministic("synthetic_hta_compat", synthTr, htaOpts)
+
+	// 2. Real Tesla T4 fixtures (with Roofline + Memory + Idle) if present.
+	for _, fixture := range []string{"real_baseline.pt.trace.json.gz", "real_host_starve.pt.trace.json.gz"} {
+		path := filepath.Join("..", "..", "testdata", "real", fixture)
+		if _, err := os.Stat(path); err != nil {
+			continue
+		}
+		tr, err := parser.ParseFile(path)
+		if err != nil {
+			t.Fatalf("ParseFile(%s): %v", fixture, err)
+		}
+		assertDeterministic(fixture+"_default", tr, DefaultOptions())
+		assertDeterministic(fixture+"_hta_compat", tr, htaOpts)
+	}
+}
+
+func strconvFloat(v float64) string {
+	// Format simple positive floats cleanly with 1 decimal place for JSON test fixtures.
+	tenths := int(math.Round(v * 10.0))
+	whole := tenths / 10
+	frac := tenths % 10
+	return strconvItoa(whole) + "." + strconvItoa(frac)
+}
+
+func TestHTACompatIdleAndLateLaunchShortGap(t *testing.T) {
+	// Helper to parse and run both default and HTACompatIdle modes.
+	runBoth := func(raw string) (*Report, *Report) {
+		t.Helper()
+		tr, err := parser.ParseReader(strings.NewReader(raw))
+		if err != nil {
+			t.Fatalf("ParseReader: %v", err)
+		}
+		defRep := Analyze(tr, DefaultOptions())
+		htaOpts := DefaultOptions()
+		htaOpts.HTACompatIdle = true
+		htaRep := Analyze(tr, htaOpts)
+		return defRep, htaRep
+	}
+
+	// Case 1: Late-launch short gap (gap=[1100, 1115], gapDur=15us <= 30us, nextLaunchTS=1105 = gap.Start+5us).
+	// Default: KernelWait=15us, HostWait=0, LateLaunchShortGapUs=15us, HTACompatIdle=false (omitted in JSON).
+	// HTA-compat: HostWait=15us, KernelWait=0, LateLaunchShortGapUs=15us, HTACompatIdle=true.
+	lateShortJSON := `{"traceEvents":[
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":990,"dur":5,"args":{"correlation":1}},
+		{"ph":"X","cat":"kernel","name":"k1","pid":0,"tid":7,"ts":1000,"dur":100,"args":{"correlation":1,"device":0,"stream":7}},
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":1105,"dur":5,"args":{"correlation":2}},
+		{"ph":"X","cat":"kernel","name":"k2","pid":0,"tid":7,"ts":1115,"dur":100,"args":{"correlation":2,"device":0,"stream":7}}
+	]}`
+	def1, hta1 := runBoth(lateShortJSON)
+	if math.Abs(def1.Idle.KernelWaitUs-15.0) > 1e-6 || def1.Idle.HostWaitUs != 0 || def1.Idle.SyncStallUs != 0 {
+		t.Fatalf("Case 1 default: got KernelWait=%v HostWait=%v Sync=%v, want 15/0/0",
+			def1.Idle.KernelWaitUs, def1.Idle.HostWaitUs, def1.Idle.SyncStallUs)
+	}
+	if math.Abs(def1.Idle.LateLaunchShortGapUs-15.0) > 1e-6 || def1.Idle.HTACompatIdle {
+		t.Fatalf("Case 1 default: got LateLaunchShortGapUs=%v HTACompatIdle=%v, want 15/false",
+			def1.Idle.LateLaunchShortGapUs, def1.Idle.HTACompatIdle)
+	}
+	if len(def1.Idle.TopBubbles) != 1 || def1.Idle.TopBubbles[0].Kind != BubbleKernelWait {
+		t.Fatalf("Case 1 default TopBubbles: got %+v, want 1 kernel_wait bubble", def1.Idle.TopBubbles)
+	}
+	if math.Abs(hta1.Idle.HostWaitUs-15.0) > 1e-6 || hta1.Idle.KernelWaitUs != 0 || hta1.Idle.SyncStallUs != 0 {
+		t.Fatalf("Case 1 hta-compat: got HostWait=%v KernelWait=%v Sync=%v, want 15/0/0",
+			hta1.Idle.HostWaitUs, hta1.Idle.KernelWaitUs, hta1.Idle.SyncStallUs)
+	}
+	if math.Abs(hta1.Idle.LateLaunchShortGapUs-15.0) > 1e-6 || !hta1.Idle.HTACompatIdle {
+		t.Fatalf("Case 1 hta-compat: got LateLaunchShortGapUs=%v HTACompatIdle=%v, want 15/true",
+			hta1.Idle.LateLaunchShortGapUs, hta1.Idle.HTACompatIdle)
+	}
+	if len(hta1.Idle.TopBubbles) != 1 || hta1.Idle.TopBubbles[0].Kind != BubbleHostWait {
+		t.Fatalf("Case 1 hta-compat TopBubbles: got %+v, want 1 host_wait bubble", hta1.Idle.TopBubbles)
+	}
+	// Verify JSON omitempty behavior for hta_compat_idle in default mode.
+	defBytes, _ := json.Marshal(def1.Idle)
+	if strings.Contains(string(defBytes), `"hta_compat_idle"`) {
+		t.Fatalf("Case 1 default JSON should omit hta_compat_idle when false: %s", string(defBytes))
+	}
+	if !strings.Contains(string(defBytes), `"late_launch_short_gap_us":15`) {
+		t.Fatalf("Case 1 default JSON should include late_launch_short_gap_us=15: %s", string(defBytes))
+	}
+	htaBytes, _ := json.Marshal(hta1.Idle)
+	if !strings.Contains(string(htaBytes), `"hta_compat_idle":true`) {
+		t.Fatalf("Case 1 hta-compat JSON should include hta_compat_idle=true: %s", string(htaBytes))
+	}
+
+	// Case 2: Queued short gap (gap=[1100, 1115], gapDur=15us, nextLaunchTS=1050 = gap.Start-50us).
+	// BOTH modes classify as KernelWait=15us and LateLaunchShortGapUs=0.
+	queuedShortJSON := `{"traceEvents":[
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":990,"dur":5,"args":{"correlation":1}},
+		{"ph":"X","cat":"kernel","name":"k1","pid":0,"tid":7,"ts":1000,"dur":100,"args":{"correlation":1,"device":0,"stream":7}},
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":1050,"dur":5,"args":{"correlation":2}},
+		{"ph":"X","cat":"kernel","name":"k2","pid":0,"tid":7,"ts":1115,"dur":100,"args":{"correlation":2,"device":0,"stream":7}}
+	]}`
+	def2, hta2 := runBoth(queuedShortJSON)
+	for label, rep := range map[string]*Report{"default": def2, "hta-compat": hta2} {
+		if math.Abs(rep.Idle.KernelWaitUs-15.0) > 1e-6 || rep.Idle.HostWaitUs != 0 || rep.Idle.LateLaunchShortGapUs != 0 {
+			t.Fatalf("Case 2 (%s): got KernelWait=%v HostWait=%v LateShort=%v, want 15/0/0",
+				label, rep.Idle.KernelWaitUs, rep.Idle.HostWaitUs, rep.Idle.LateLaunchShortGapUs)
+		}
+	}
+	def2Bytes, _ := json.Marshal(def2.Idle)
+	if strings.Contains(string(def2Bytes), `"late_launch_short_gap_us"`) {
+		t.Fatalf("Case 2 JSON should omit late_launch_short_gap_us when 0: %s", string(def2Bytes))
+	}
+
+	// Case 3: Long late-launch gap (gap=[1100, 1200], gapDur=100us > 30us, nextLaunchTS=1150 = gap.Start+50us).
+	// BOTH modes classify as HostWait=100us and LateLaunchShortGapUs=0.
+	longLateJSON := `{"traceEvents":[
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":990,"dur":5,"args":{"correlation":1}},
+		{"ph":"X","cat":"kernel","name":"k1","pid":0,"tid":7,"ts":1000,"dur":100,"args":{"correlation":1,"device":0,"stream":7}},
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":1150,"dur":5,"args":{"correlation":2}},
+		{"ph":"X","cat":"kernel","name":"k2","pid":0,"tid":7,"ts":1200,"dur":100,"args":{"correlation":2,"device":0,"stream":7}}
+	]}`
+	def3, hta3 := runBoth(longLateJSON)
+	for label, rep := range map[string]*Report{"default": def3, "hta-compat": hta3} {
+		if math.Abs(rep.Idle.HostWaitUs-100.0) > 1e-6 || rep.Idle.KernelWaitUs != 0 || rep.Idle.LateLaunchShortGapUs != 0 {
+			t.Fatalf("Case 3 (%s): got HostWait=%v KernelWait=%v LateShort=%v, want 100/0/0",
+				label, rep.Idle.HostWaitUs, rep.Idle.KernelWaitUs, rep.Idle.LateLaunchShortGapUs)
+		}
+	}
+
+	// Case 4: Sync-attributed gap (long 350us sync gap + short 20us sync-draining gap).
+	// BOTH modes classify cleanly as SyncStall and do NOT attribute sync gaps to LateLaunchShortGapUs.
+	syncJSON := `{"traceEvents":[
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":990,"dur":5,"args":{"correlation":1}},
+		{"ph":"X","cat":"kernel","name":"k1","pid":0,"tid":7,"ts":1000,"dur":100,"args":{"correlation":1,"device":0,"stream":7}},
+		{"ph":"X","cat":"cpu_op","name":"aten::item","pid":1,"tid":1,"ts":1080,"dur":350},
+		{"ph":"X","cat":"cuda_runtime","name":"cudaStreamSynchronize","pid":1,"tid":1,"ts":1090,"dur":330,"args":{"correlation":2}},
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":1430,"dur":5,"args":{"correlation":3}},
+		{"ph":"X","cat":"kernel","name":"k2","pid":0,"tid":7,"ts":1450,"dur":100,"args":{"correlation":3,"device":0,"stream":7}},
+		{"ph":"X","cat":"cpu_op","name":"aten::item","pid":1,"tid":1,"ts":1530,"dur":30},
+		{"ph":"X","cat":"cuda_runtime","name":"cudaStreamSynchronize","pid":1,"tid":1,"ts":1535,"dur":20,"args":{"correlation":4}},
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":1560,"dur":5,"args":{"correlation":5}},
+		{"ph":"X","cat":"kernel","name":"k3","pid":0,"tid":7,"ts":1570,"dur":100,"args":{"correlation":5,"device":0,"stream":7}}
+	]}`
+	def4, hta4 := runBoth(syncJSON)
+	for label, rep := range map[string]*Report{"default": def4, "hta-compat": hta4} {
+		if math.Abs(rep.Idle.SyncStallUs-370.0) > 1e-6 || rep.Idle.HostWaitUs != 0 || rep.Idle.KernelWaitUs != 0 || rep.Idle.LateLaunchShortGapUs != 0 {
+			t.Fatalf("Case 4 (%s): got Sync=%v Host=%v Kern=%v LateShort=%v, want 370/0/0/0",
+				label, rep.Idle.SyncStallUs, rep.Idle.HostWaitUs, rep.Idle.KernelWaitUs, rep.Idle.LateLaunchShortGapUs)
+		}
+	}
+
+	// Case 5: Negative clock skew on a 10us gap (rt.ts=1060 > kernel.ts=1010) stays KernelWait in BOTH modes.
+	negSkewJSON := `{"traceEvents":[
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":1050,"dur":5,"args":{"correlation":1}},
+		{"ph":"X","cat":"kernel","name":"k1","pid":0,"tid":7,"ts":900,"dur":100,"args":{"correlation":1,"device":0,"stream":7}},
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":1060,"dur":5,"args":{"correlation":2}},
+		{"ph":"X","cat":"kernel","name":"k2","pid":0,"tid":7,"ts":1010,"dur":100,"args":{"correlation":2,"device":0,"stream":7}}
+	]}`
+	def5, hta5 := runBoth(negSkewJSON)
+	for label, rep := range map[string]*Report{"default": def5, "hta-compat": hta5} {
+		if math.Abs(rep.Idle.KernelWaitUs-10.0) > 1e-6 || rep.Idle.HostWaitUs != 0 || rep.Idle.LateLaunchShortGapUs != 0 {
+			t.Fatalf("Case 5 (%s): got KernelWait=%v HostWait=%v LateShort=%v, want 10/0/0",
+				label, rep.Idle.KernelWaitUs, rep.Idle.HostWaitUs, rep.Idle.LateLaunchShortGapUs)
+		}
+	}
+
+	// Case 6: Multi-GPU averaging of LateLaunchShortGapUs & HTACompatIdle propagation.
+	multiGPUJSON := `{"traceEvents":[
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":990,"dur":5,"args":{"correlation":1}},
+		{"ph":"X","cat":"kernel","name":"k0a","pid":0,"tid":7,"ts":1000,"dur":100,"args":{"correlation":1,"device":0,"stream":7}},
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":1105,"dur":5,"args":{"correlation":2}},
+		{"ph":"X","cat":"kernel","name":"k0b","pid":0,"tid":7,"ts":1115,"dur":100,"args":{"correlation":2,"device":0,"stream":7}},
+
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":2,"tid":1,"ts":990,"dur":5,"args":{"correlation":3}},
+		{"ph":"X","cat":"kernel","name":"k1a","pid":1,"tid":7,"ts":1000,"dur":100,"args":{"correlation":3,"device":1,"stream":7}},
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":2,"tid":1,"ts":1105,"dur":5,"args":{"correlation":4}},
+		{"ph":"X","cat":"kernel","name":"k1b","pid":1,"tid":7,"ts":1125,"dur":100,"args":{"correlation":4,"device":1,"stream":7}}
+	]}`
+	def6, hta6 := runBoth(multiGPUJSON)
+	// Device 0 late-launch short gap = 15us, Device 1 = 25us -> global mean = 20us.
+	if math.Abs(def6.Idle.LateLaunchShortGapUs-20.0) > 1e-6 || math.Abs(hta6.Idle.LateLaunchShortGapUs-20.0) > 1e-6 {
+		t.Fatalf("Case 6 multi-GPU LateLaunchShortGapUs: def=%v hta=%v, want 20.0",
+			def6.Idle.LateLaunchShortGapUs, hta6.Idle.LateLaunchShortGapUs)
+	}
+	if def6.Idle.HTACompatIdle || !hta6.Idle.HTACompatIdle {
+		t.Fatalf("Case 6 multi-GPU HTACompatIdle: def=%v hta=%v, want false/true",
+			def6.Idle.HTACompatIdle, hta6.Idle.HTACompatIdle)
+	}
+	if math.Abs(hta6.Idle.HostWaitUs-20.0) > 1e-6 || hta6.Idle.KernelWaitUs != 0 {
+		t.Fatalf("Case 6 multi-GPU hta-compat: HostWait=%v KernelWait=%v, want 20/0",
+			hta6.Idle.HostWaitUs, hta6.Idle.KernelWaitUs)
+	}
+
+	// Case 7: Exact conservation & shift identity on real host-starved fixture if present.
+	starvePath := filepath.Join("..", "..", "testdata", "real", "real_host_starve.pt.trace.json.gz")
+	if _, err := os.Stat(starvePath); err == nil {
+		trStarve, err := parser.ParseFile(starvePath)
+		if err != nil {
+			t.Fatalf("ParseFile(real_host_starve): %v", err)
+		}
+		defS := Analyze(trStarve, DefaultOptions())
+		htaSOpts := DefaultOptions()
+		htaSOpts.HTACompatIdle = true
+		htaS := Analyze(trStarve, htaSOpts)
+
+		if math.Abs(defS.Idle.LateLaunchShortGapUs-htaS.Idle.LateLaunchShortGapUs) > 1e-6 {
+			t.Fatalf("real_host_starve: LateLaunchShortGapUs mismatch def=%v vs hta=%v",
+				defS.Idle.LateLaunchShortGapUs, htaS.Idle.LateLaunchShortGapUs)
+		}
+		if math.Abs((htaS.Idle.HostWaitUs-defS.Idle.HostWaitUs)-defS.Idle.LateLaunchShortGapUs) > 1e-6 {
+			t.Fatalf("real_host_starve: HostWait shift=%v != LateLaunchShortGapUs=%v",
+				htaS.Idle.HostWaitUs-defS.Idle.HostWaitUs, defS.Idle.LateLaunchShortGapUs)
+		}
+		if math.Abs((defS.Idle.KernelWaitUs-htaS.Idle.KernelWaitUs)-defS.Idle.LateLaunchShortGapUs) > 1e-6 {
+			t.Fatalf("real_host_starve: KernelWait shift=%v != LateLaunchShortGapUs=%v",
+				defS.Idle.KernelWaitUs-htaS.Idle.KernelWaitUs, defS.Idle.LateLaunchShortGapUs)
+		}
+		if math.Abs(defS.Idle.SyncStallUs-htaS.Idle.SyncStallUs) > 1e-6 {
+			t.Fatalf("real_host_starve: SyncStallUs changed def=%v vs hta=%v",
+				defS.Idle.SyncStallUs, htaS.Idle.SyncStallUs)
+		}
+		for label, r := range map[string]*Report{"default": defS, "hta-compat": htaS} {
+			tot := r.Idle.HostWaitUs + r.Idle.KernelWaitUs + r.Idle.SyncStallUs
+			if math.Abs(tot-r.Idle.TotalIdleUs) > 1e-3 {
+				t.Fatalf("real_host_starve (%s): idle bucket sum %v != TotalIdleUs %v", label, tot, r.Idle.TotalIdleUs)
+			}
+		}
+		t.Logf("real_host_starve idle shift: LateLaunchShortGapUs=%.2f us | HostWaitShare %.2f%% -> %.2f%% | KernelWaitShare %.2f%% -> %.2f%%",
+			defS.Idle.LateLaunchShortGapUs, defS.Idle.HostWaitShare, htaS.Idle.HostWaitShare,
+			defS.Idle.KernelWaitShare, htaS.Idle.KernelWaitShare)
 	}
 }

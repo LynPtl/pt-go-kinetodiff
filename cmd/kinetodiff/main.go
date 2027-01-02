@@ -175,13 +175,15 @@ func runAnalyze(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	outJSON := fs.String("out-json", "", "Write JSON report to file in the same pass")
 	outText := fs.String("out-text", "", "Write text report to file in the same pass")
 	kernelWaitUs := fs.Float64("kernel-wait-us", 30.0, "Max inter-kernel gap (us) classified as Kernel Wait")
+	htaCompatIdle := fs.Bool("hta-compat-idle", false, "Use Meta HTA 0.5.0 idle precedence (classify late-launch short gaps <= kernel-wait-us as Host Wait)")
 	topN := fs.Int("top", 20, "Max rows in summary tables (0 = default/all)")
 	clipToSteps := fs.Bool("clip-to-steps", false, "Clip GPU temporal/idle analysis strictly to ProfilerStep#* bounds (HTA parity)")
 	skipWarmup := fs.Int("skip-warmup-steps", 0, "Number of initial ProfilerStep#* iterations to skip as warmup")
 	maxTraceBytes := fs.Int64("max-trace-bytes", parser.DefaultMaxDecompressedBytes, "Max decompressed trace bytes safety cap")
 
 	boolFlags := map[string]bool{
-		"clip-to-steps": true,
+		"clip-to-steps":   true,
+		"hta-compat-idle": true,
 	}
 	reordered := reorderFlags(args, boolFlags)
 	if err := fs.Parse(reordered); err != nil {
@@ -241,6 +243,7 @@ func runAnalyze(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	opts.TopN = *topN
 	opts.ClipToSteps = *clipToSteps
 	opts.SkipWarmupSteps = *skipWarmup
+	opts.HTACompatIdle = *htaCompatIdle
 	rep := analyze.Analyze(tr, opts)
 
 	htmlLimit := report.DefaultHTMLMaxTableRows
@@ -321,6 +324,7 @@ func runDiff(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	outText := fs.String("out-text", "", "Write text diff report to file in the same pass")
 	policyPath := fs.String("policy", "", "Path to JSON CI gate policy file")
 	kernelWaitUs := fs.Float64("kernel-wait-us", 30.0, "Max inter-kernel gap (us) classified as Kernel Wait")
+	htaCompatIdle := fs.Bool("hta-compat-idle", false, "Use Meta HTA 0.5.0 idle precedence (classify late-launch short gaps <= kernel-wait-us as Host Wait)")
 	topN := fs.Int("top", 25, "Max rows in summary tables (0 = default/all)")
 	clipToSteps := fs.Bool("clip-to-steps", false, "Clip GPU temporal/idle analysis strictly to ProfilerStep#* bounds")
 	skipWarmup := fs.Int("skip-warmup-steps", 0, "Number of initial ProfilerStep#* iterations to skip as warmup")
@@ -351,6 +355,7 @@ func runDiff(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	boolFlags := map[string]bool{
 		"clip-to-steps":        true,
+		"hta-compat-idle":      true,
 		"normalize-kernels":    true,
 		"no-normalize-kernels": true,
 	}
@@ -452,6 +457,7 @@ func runDiff(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	aOpts.TopN = *topN
 	aOpts.ClipToSteps = *clipToSteps
 	aOpts.SkipWarmupSteps = *skipWarmup
+	aOpts.HTACompatIdle = *htaCompatIdle
 
 	// Load and analyze baseline and candidate in parallel (except when either reads from stdin).
 	var baseRep, candRep *analyze.Report
@@ -581,6 +587,7 @@ func runCluster(args []string, stdout, stderr io.Writer) int {
 	outJSON := fs.String("out-json", "", "Write JSON cluster report to file in the same pass")
 	outText := fs.String("out-text", "", "Write text cluster summary to file in the same pass")
 	kernelWaitUs := fs.Float64("kernel-wait-us", 30.0, "Max inter-kernel gap (us) classified as Kernel Wait")
+	htaCompatIdle := fs.Bool("hta-compat-idle", false, "Use Meta HTA 0.5.0 idle precedence (classify late-launch short gaps <= kernel-wait-us as Host Wait)")
 	clipToSteps := fs.Bool("clip-to-steps", false, "Clip GPU temporal/idle analysis strictly to ProfilerStep#* bounds")
 	skipWarmup := fs.Int("skip-warmup-steps", 0, "Number of initial ProfilerStep#* iterations to skip as warmup")
 	maxTraceBytes := fs.Int64("max-trace-bytes", parser.DefaultMaxDecompressedBytes, "Max decompressed bytes safety cap per rank trace")
@@ -597,7 +604,7 @@ func runCluster(args []string, stdout, stderr io.Writer) int {
 	fs.Var(&maxMemImbalance, "max-mem-imbalance-pct", "Fail if cross-rank peak VRAM imbalance exceeds X%")
 	fs.Var(&minClusterActive, "min-cluster-active-pct", "Fail if mean cluster GPU active % drops below X%")
 
-	reordered := reorderFlags(args, map[string]bool{"clip-to-steps": true})
+	reordered := reorderFlags(args, map[string]bool{"clip-to-steps": true, "hta-compat-idle": true})
 	if err := fs.Parse(reordered); err != nil {
 		if err == flag.ErrHelp {
 			return exitOK
@@ -660,6 +667,7 @@ func runCluster(args []string, stdout, stderr io.Writer) int {
 	cOpts.AnalyzeOptions.KernelWaitThresholdUs = *kernelWaitUs
 	cOpts.AnalyzeOptions.ClipToSteps = *clipToSteps
 	cOpts.AnalyzeOptions.SkipWarmupSteps = *skipWarmup
+	cOpts.AnalyzeOptions.HTACompatIdle = *htaCompatIdle
 	cOpts.ParseOptions.MaxDecompressedBytes = *maxTraceBytes
 	if *workers > 0 {
 		cOpts.MaxWorkers = *workers
@@ -752,6 +760,7 @@ func runTrend(args []string, stdout, stderr io.Writer) int {
 	labelsStr := fs.String("labels", "", "Optional comma-separated run/commit labels matching input order (e.g. c1,c2,c3)")
 	topN := fs.Int("top", 15, "Max drifting kernel rows in text/markdown tables")
 	kernelWaitUs := fs.Float64("kernel-wait-us", 30.0, "Max inter-kernel gap (us) classified as Kernel Wait")
+	htaCompatIdle := fs.Bool("hta-compat-idle", false, "Use Meta HTA 0.5.0 idle precedence (classify late-launch short gaps <= kernel-wait-us as Host Wait)")
 	clipToSteps := fs.Bool("clip-to-steps", false, "Clip GPU temporal/idle analysis strictly to ProfilerStep#* bounds")
 	skipWarmup := fs.Int("skip-warmup-steps", 0, "Number of initial ProfilerStep#* iterations to skip as warmup")
 	normalizeKernels := fs.Bool("normalize-kernels", true, "Normalize Triton/Inductor/CUDA JIT suffixes & hex addresses across runs")
@@ -772,6 +781,7 @@ func runTrend(args []string, stdout, stderr io.Writer) int {
 
 	reordered := reorderFlags(args, map[string]bool{
 		"clip-to-steps":        true,
+		"hta-compat-idle":      true,
 		"normalize-kernels":    true,
 		"no-normalize-kernels": true,
 	})
@@ -841,6 +851,7 @@ func runTrend(args []string, stdout, stderr io.Writer) int {
 	tOpts.AnalyzeOptions.KernelWaitThresholdUs = *kernelWaitUs
 	tOpts.AnalyzeOptions.ClipToSteps = *clipToSteps
 	tOpts.AnalyzeOptions.SkipWarmupSteps = *skipWarmup
+	tOpts.AnalyzeOptions.HTACompatIdle = *htaCompatIdle
 	tOpts.ParseOptions.MaxDecompressedBytes = *maxTraceBytes
 	tOpts.NormalizeKernels = *normalizeKernels && !*noNormalizeKernels
 	if *workers > 0 {

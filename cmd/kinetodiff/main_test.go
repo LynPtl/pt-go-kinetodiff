@@ -457,3 +457,76 @@ func TestCLIGenDemoCustomStepsLayersValidationAndNaming(t *testing.T) {
 		t.Fatalf("expected custom output file %s: %v (stdout=%s)", wantPath, err, out.String())
 	}
 }
+
+func TestCLIHTACompatIdleFlagParsing(t *testing.T) {
+	dir := t.TempDir()
+	tracePath := filepath.Join(dir, "late_short_gap.json")
+	// 15us gap [1100, 1115] with nextLaunchTS=1105 (gap.Start + 5us).
+	raw := `{"traceEvents":[
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":990,"dur":5,"args":{"correlation":1}},
+		{"ph":"X","cat":"kernel","name":"k1","pid":0,"tid":7,"ts":1000,"dur":100,"args":{"correlation":1,"device":0,"stream":7}},
+		{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":1105,"dur":5,"args":{"correlation":2}},
+		{"ph":"X","cat":"kernel","name":"k2","pid":0,"tid":7,"ts":1115,"dur":100,"args":{"correlation":2,"device":0,"stream":7}}
+	]}`
+	if err := os.WriteFile(tracePath, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	type idleJSON struct {
+		Idle struct {
+			HostWaitUs           float64 `json:"host_wait_us"`
+			KernelWaitUs         float64 `json:"kernel_wait_us"`
+			LateLaunchShortGapUs float64 `json:"late_launch_short_gap_us"`
+			HTACompatIdle        bool    `json:"hta_compat_idle"`
+		} `json:"idle"`
+	}
+
+	// 1. Default mode: KernelWait=15, HostWait=0, LateLaunchShortGapUs=15, HTACompatIdle=false.
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"analyze", tracePath, "--format", "json"}, &out, &errBuf); code != exitOK {
+		t.Fatalf("analyze default failed (code=%d): %s", code, errBuf.String())
+	}
+	var defDoc idleJSON
+	if err := json.Unmarshal(out.Bytes(), &defDoc); err != nil {
+		t.Fatalf("unmarshal default JSON: %v", err)
+	}
+	if defDoc.Idle.KernelWaitUs != 15 || defDoc.Idle.HostWaitUs != 0 || defDoc.Idle.LateLaunchShortGapUs != 15 || defDoc.Idle.HTACompatIdle {
+		t.Fatalf("default CLI idle = %+v, want KernelWait=15 HostWait=0 LateShort=15 HTACompat=false", defDoc.Idle)
+	}
+
+	// 2. --hta-compat-idle placed AFTER positional trace path AND BEFORE positional trace path.
+	for _, argv := range [][]string{
+		{"analyze", tracePath, "--hta-compat-idle", "--format", "json"},
+		{"analyze", "--hta-compat-idle", "--format", "json", tracePath},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if code := run(argv, &out, &errBuf); code != exitOK {
+			t.Fatalf("analyze %v failed (code=%d): %s", argv, code, errBuf.String())
+		}
+		var htaDoc idleJSON
+		if err := json.Unmarshal(out.Bytes(), &htaDoc); err != nil {
+			t.Fatalf("unmarshal hta-compat JSON: %v", err)
+		}
+		if htaDoc.Idle.HostWaitUs != 15 || htaDoc.Idle.KernelWaitUs != 0 || htaDoc.Idle.LateLaunchShortGapUs != 15 || !htaDoc.Idle.HTACompatIdle {
+			t.Fatalf("hta-compat CLI (%v) idle = %+v, want HostWait=15 KernelWait=0 LateShort=15 HTACompat=true", argv, htaDoc.Idle)
+		}
+	}
+
+	// 3. Verify --hta-compat-idle is accepted cleanly on diff, cluster, and trend (after positional args).
+	trace2Path := filepath.Join(dir, "late_short_gap_2.json")
+	if err := os.WriteFile(trace2Path, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, argv := range [][]string{
+		{"diff", tracePath, trace2Path, "--hta-compat-idle", "--format", "json"},
+		{"cluster", tracePath, trace2Path, "--hta-compat-idle", "--format", "json"},
+		{"trend", tracePath, trace2Path, "--hta-compat-idle", "--format", "json"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if code := run(argv, &out, &errBuf); code != exitOK {
+			t.Fatalf("%v failed (code=%d): %s", argv, code, errBuf.String())
+		}
+	}
+}

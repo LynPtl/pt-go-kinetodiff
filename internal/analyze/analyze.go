@@ -505,12 +505,39 @@ func Analyze(tr *trace.Trace, opts Options) *Report {
 					devIdle.SyncStallUs += gapDur
 					syncStallIntervals = append(syncStallIntervals, gap)
 				}
-			} else if gapDur <= opts.KernelWaitThresholdUs && (!hasNextLaunch || hasNegClockSkew || nextLaunchTS <= gap.End) {
-				bKind = BubbleKernelWait
-				devIdle.KernelWaitUs += gapDur
 			} else {
-				bKind = BubbleHostWait
-				devIdle.HostWaitUs += gapDur
+				// Record non-sync short gaps (<= KernelWaitThresholdUs) where the host launched
+				// the next kernel after the previous kernel finished (gap.Start < nextLaunchTS <= gap.End).
+				// This is the exact overlap zone between kinetodiff's default classification (KernelWait)
+				// and Meta HTA 0.5.0's precedence (HostWait when ts_runtime > prev_end_ts).
+				if hasNextLaunch && !hasNegClockSkew &&
+					nextLaunchTS > gap.Start && nextLaunchTS <= gap.End &&
+					gapDur <= opts.KernelWaitThresholdUs {
+					devIdle.LateLaunchShortGapUs += gapDur
+				}
+
+				if opts.HTACompatIdle {
+					// Meta HTA 0.5.0 precedence for non-sync gaps:
+					// 1) nextLaunchTS > gap.Start (without negative clock skew) -> HostWait
+					// 2) gapDur <= KernelWaitThresholdUs -> KernelWait
+					// 3) otherwise (long queued gap; HTA "other") -> HostWait to preserve 3-bucket v1.0 conservation.
+					if hasNextLaunch && !hasNegClockSkew && nextLaunchTS > gap.Start {
+						bKind = BubbleHostWait
+						devIdle.HostWaitUs += gapDur
+					} else if gapDur <= opts.KernelWaitThresholdUs {
+						bKind = BubbleKernelWait
+						devIdle.KernelWaitUs += gapDur
+					} else {
+						bKind = BubbleHostWait
+						devIdle.HostWaitUs += gapDur
+					}
+				} else if gapDur <= opts.KernelWaitThresholdUs && (!hasNextLaunch || hasNegClockSkew || nextLaunchTS <= gap.End) {
+					bKind = BubbleKernelWait
+					devIdle.KernelWaitUs += gapDur
+				} else {
+					bKind = BubbleHostWait
+					devIdle.HostWaitUs += gapDur
+				}
 			}
 
 			if bKind != BubbleKernelWait || gapDur >= opts.KernelWaitThresholdUs*0.8 || len(devIdle.TopBubbles) < 40 {
@@ -533,6 +560,8 @@ func Analyze(tr *trace.Trace, opts Options) *Report {
 		devIdle.HostWaitUs = sanitizeFloat(devIdle.HostWaitUs)
 		devIdle.KernelWaitUs = sanitizeFloat(devIdle.KernelWaitUs)
 		devIdle.SyncStallUs = sanitizeFloat(devIdle.SyncStallUs)
+		devIdle.LateLaunchShortGapUs = sanitizeFloat(devIdle.LateLaunchShortGapUs)
+		devIdle.HTACompatIdle = opts.HTACompatIdle
 		devIdle.HostWaitPct = pct(devIdle.HostWaitUs, win)
 		devIdle.HostWaitShare = pct(devIdle.HostWaitUs, idleUs)
 		devIdle.KernelWaitPct = pct(devIdle.KernelWaitUs, win)
@@ -603,7 +632,7 @@ func aggregateGlobalTemporalAndIdle(rep *Report, allBubbles []BubbleEvent) {
 		return
 	}
 	var winSum, activeSum, idleSum, compSum, commSum, nonOvCommSum, memSum, nonOvMemSum, otherSum, nonOvOtherSum, ovSum float64
-	var hostW, kernW, syncS float64
+	var hostW, kernW, syncS, lateShortSum float64
 	var gapCount int
 	hasComm := false
 	for _, d := range rep.Devices {
@@ -624,6 +653,7 @@ func aggregateGlobalTemporalAndIdle(rep *Report, allBubbles []BubbleEvent) {
 		hostW += d.Idle.HostWaitUs
 		kernW += d.Idle.KernelWaitUs
 		syncS += d.Idle.SyncStallUs
+		lateShortSum += d.Idle.LateLaunchShortGapUs
 		gapCount += d.Idle.GapCount
 	}
 	n := float64(len(rep.Devices))
@@ -659,19 +689,21 @@ func aggregateGlobalTemporalAndIdle(rep *Report, allBubbles []BubbleEvent) {
 		top = top[:30]
 	}
 	rep.Idle = IdleBreakdown{
-		TotalIdleUs:     sanitizeFloat(idleSum / n),
-		TotalIdlePct:    pct(idleSum, winSum),
-		GapCount:        gapCount,
-		HostWaitUs:      sanitizeFloat(hostW / n),
-		HostWaitPct:     pct(hostW, winSum),
-		HostWaitShare:   pct(hostW, idleSum),
-		KernelWaitUs:    sanitizeFloat(kernW / n),
-		KernelWaitPct:   pct(kernW, winSum),
-		KernelWaitShare: pct(kernW, idleSum),
-		SyncStallUs:     sanitizeFloat(syncS / n),
-		SyncStallPct:    pct(syncS, winSum),
-		SyncStallShare:  pct(syncS, idleSum),
-		TopBubbles:      top,
+		TotalIdleUs:          sanitizeFloat(idleSum / n),
+		TotalIdlePct:         pct(idleSum, winSum),
+		GapCount:             gapCount,
+		HostWaitUs:           sanitizeFloat(hostW / n),
+		HostWaitPct:          pct(hostW, winSum),
+		HostWaitShare:        pct(hostW, idleSum),
+		KernelWaitUs:         sanitizeFloat(kernW / n),
+		KernelWaitPct:        pct(kernW, winSum),
+		KernelWaitShare:      pct(kernW, idleSum),
+		SyncStallUs:          sanitizeFloat(syncS / n),
+		SyncStallPct:         pct(syncS, winSum),
+		SyncStallShare:       pct(syncS, idleSum),
+		LateLaunchShortGapUs: sanitizeFloat(lateShortSum / n),
+		HTACompatIdle:        rep.Devices[0].Idle.HTACompatIdle,
+		TopBubbles:           top,
 	}
 }
 
@@ -923,7 +955,10 @@ func buildKernelAndOpBreakdowns(rep *Report, tr *trace.Trace, idx *correlate.Ind
 		if launchOps[i].SmallCount != launchOps[j].SmallCount {
 			return launchOps[i].SmallCount > launchOps[j].SmallCount
 		}
-		return launchOps[i].HostLaunchUs > launchOps[j].HostLaunchUs
+		if launchOps[i].HostLaunchUs != launchOps[j].HostLaunchUs {
+			return launchOps[i].HostLaunchUs > launchOps[j].HostLaunchUs
+		}
+		return launchOps[i].Name < launchOps[j].Name
 	})
 	if len(launchOps) > 10 {
 		launchOps = launchOps[:10]
@@ -1059,7 +1094,10 @@ func buildKernelAndOpBreakdowns(rep *Report, tr *trace.Trace, idx *correlate.Ind
 		if rep.SyncCalls[i].TotalUs != rep.SyncCalls[j].TotalUs {
 			return rep.SyncCalls[i].TotalUs > rep.SyncCalls[j].TotalUs
 		}
-		return rep.SyncCalls[i].API < rep.SyncCalls[j].API
+		if rep.SyncCalls[i].API != rep.SyncCalls[j].API {
+			return rep.SyncCalls[i].API < rep.SyncCalls[j].API
+		}
+		return rep.SyncCalls[i].OwnerOp < rep.SyncCalls[j].OwnerOp
 	})
 }
 

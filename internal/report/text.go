@@ -45,6 +45,14 @@ func WriteAnalyzeText(w io.Writer, rep *analyze.Report, topN int) error {
 	writeBarRow(&b, "  Host Wait", rep.Idle.HostWaitUs/1000.0, rep.Idle.HostWaitPct)
 	writeBarRow(&b, "  Sync Stall", rep.Idle.SyncStallUs/1000.0, rep.Idle.SyncStallPct)
 	writeBarRow(&b, "  Kernel Wait", rep.Idle.KernelWaitUs/1000.0, rep.Idle.KernelWaitPct)
+	if rep.Idle.HTACompatIdle || rep.Idle.LateLaunchShortGapUs > 0 {
+		mode := "default (short gaps -> Kernel Wait)"
+		if rep.Idle.HTACompatIdle {
+			mode = "hta-compat (late-launch short gaps -> Host Wait)"
+		}
+		fmt.Fprintf(&b, "  Idle Classification : %s | Late-launch short gaps: %.2f ms\n",
+			mode, rep.Idle.LateLaunchShortGapUs/1000.0)
+	}
 	if t.HasComm {
 		fmt.Fprintf(&b, "  Comm-Compute Overlap: %.1f%% (%.2f ms overlapped of %.2f ms total comm)\n",
 			t.CommComputeOverlapPct, t.CommComputeOverlapUs/1000.0, t.CommUs/1000.0)

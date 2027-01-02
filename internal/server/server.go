@@ -507,7 +507,7 @@ func (s *Server) sanitizeTrendReport(tr *trend.TrendReport) {
 	}
 }
 
-func buildAnalyzeOpts(kernelWaitUs *float64, clipToSteps bool, skipWarmup int) (analyze.Options, error) {
+func buildAnalyzeOpts(kernelWaitUs *float64, clipToSteps bool, skipWarmup int, htaCompatIdle bool) (analyze.Options, error) {
 	opts := analyze.DefaultOptions()
 	if kernelWaitUs != nil {
 		v := *kernelWaitUs
@@ -521,6 +521,7 @@ func buildAnalyzeOpts(kernelWaitUs *float64, clipToSteps bool, skipWarmup int) (
 	}
 	opts.ClipToSteps = clipToSteps
 	opts.SkipWarmupSteps = skipWarmup
+	opts.HTACompatIdle = htaCompatIdle
 	return opts, nil
 }
 
@@ -531,6 +532,7 @@ type analyzeRequest struct {
 	ClipToSteps     bool     `json:"clip_to_steps"`
 	SkipWarmupSteps int      `json:"skip_warmup_steps"`
 	KernelWaitUs    *float64 `json:"kernel_wait_us"`
+	HTACompatIdle   bool     `json:"hta_compat_idle"`
 }
 
 func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
@@ -567,7 +569,7 @@ func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "invalid skip_warmup_steps")
 			return
 		}
-		aOpts, err = buildAnalyzeOpts(kw, formBool(r, "clip_to_steps", false), skip)
+		aOpts, err = buildAnalyzeOpts(kw, formBool(r, "clip_to_steps", false), skip, formBool(r, "hta_compat_idle", false))
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -590,7 +592,7 @@ func (s *Server) handleAnalyze(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var err error
-		aOpts, err = buildAnalyzeOpts(req.KernelWaitUs, req.ClipToSteps, req.SkipWarmupSteps)
+		aOpts, err = buildAnalyzeOpts(req.KernelWaitUs, req.ClipToSteps, req.SkipWarmupSteps, req.HTACompatIdle)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -684,6 +686,7 @@ type diffRequest struct {
 	ClipToSteps            bool     `json:"clip_to_steps"`
 	SkipWarmupSteps        int      `json:"skip_warmup_steps"`
 	KernelWaitUs           *float64 `json:"kernel_wait_us"`
+	HTACompatIdle          bool     `json:"hta_compat_idle"`
 	NormalizeKernels       *bool    `json:"normalize_kernels"`
 	MaxWallRegressionPct   *float64 `json:"max_wall_regression_pct"`
 	MaxBubbleIncreasePct   *float64 `json:"max_bubble_increase_pct"`
@@ -738,7 +741,7 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "invalid skip_warmup_steps")
 			return
 		}
-		aOpts, err = buildAnalyzeOpts(kw, formBool(r, "clip_to_steps", false), skip)
+		aOpts, err = buildAnalyzeOpts(kw, formBool(r, "clip_to_steps", false), skip, formBool(r, "hta_compat_idle", false))
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -822,7 +825,7 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var err error
-		aOpts, err = buildAnalyzeOpts(req.KernelWaitUs, req.ClipToSteps, req.SkipWarmupSteps)
+		aOpts, err = buildAnalyzeOpts(req.KernelWaitUs, req.ClipToSteps, req.SkipWarmupSteps, req.HTACompatIdle)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -963,6 +966,7 @@ type clusterRequest struct {
 	ClipToSteps         bool     `json:"clip_to_steps"`
 	SkipWarmupSteps     int      `json:"skip_warmup_steps"`
 	KernelWaitUs        *float64 `json:"kernel_wait_us"`
+	HTACompatIdle       bool     `json:"hta_compat_idle"`
 	MaxComputeSkewPct   *float64 `json:"max_compute_skew_pct"`
 	MaxCommSkewPct      *float64 `json:"max_comm_skew_pct"`
 	MaxMemImbalancePct  *float64 `json:"max_mem_imbalance_pct"`
@@ -1008,7 +1012,7 @@ func (s *Server) handleCluster(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "invalid skip_warmup_steps")
 			return
 		}
-		aOpts, err = buildAnalyzeOpts(kw, formBool(r, "clip_to_steps", false), skip)
+		aOpts, err = buildAnalyzeOpts(kw, formBool(r, "clip_to_steps", false), skip, formBool(r, "hta_compat_idle", false))
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -1073,7 +1077,7 @@ func (s *Server) handleCluster(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var err error
-		aOpts, err = buildAnalyzeOpts(req.KernelWaitUs, req.ClipToSteps, req.SkipWarmupSteps)
+		aOpts, err = buildAnalyzeOpts(req.KernelWaitUs, req.ClipToSteps, req.SkipWarmupSteps, req.HTACompatIdle)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -1174,6 +1178,7 @@ type trendRequest struct {
 	ClipToSteps                bool     `json:"clip_to_steps"`
 	SkipWarmupSteps            int      `json:"skip_warmup_steps"`
 	KernelWaitUs               *float64 `json:"kernel_wait_us"`
+	HTACompatIdle              bool     `json:"hta_compat_idle"`
 	NormalizeKernels           *bool    `json:"normalize_kernels"`
 	MaxCumulativeRegressionPct *float64 `json:"max_cumulative_regression_pct"`
 	MaxSlopePctPerRun          *float64 `json:"max_slope_pct_per_run"`
@@ -1222,7 +1227,7 @@ func (s *Server) handleTrend(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "invalid skip_warmup_steps")
 			return
 		}
-		aOpts, err = buildAnalyzeOpts(kw, formBool(r, "clip_to_steps", false), skip)
+		aOpts, err = buildAnalyzeOpts(kw, formBool(r, "clip_to_steps", false), skip, formBool(r, "hta_compat_idle", false))
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -1292,7 +1297,7 @@ func (s *Server) handleTrend(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var err error
-		aOpts, err = buildAnalyzeOpts(req.KernelWaitUs, req.ClipToSteps, req.SkipWarmupSteps)
+		aOpts, err = buildAnalyzeOpts(req.KernelWaitUs, req.ClipToSteps, req.SkipWarmupSteps, req.HTACompatIdle)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
