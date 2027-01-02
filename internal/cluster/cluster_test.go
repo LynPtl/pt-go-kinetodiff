@@ -1,10 +1,13 @@
 package cluster
 
 import (
+	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/LynPtl/pt-go-kinetodiff/internal/analyze"
@@ -470,4 +473,155 @@ func itoa(v int) string {
 		v /= 10
 	}
 	return string(buf[i:])
+}
+
+func TestBug1HostStragglerDirectionAndSingularGrammar(t *testing.T) {
+	// Reproduce the exact Bug #1 FSDP failure mode:
+	// - Total compute is nearly identical (+0.9% skew), with small noisy per-step drift making Rank 1
+	//   marginally slower on 3/5 steps (+8.7%, +8.6%, +7.7%) while Rank 0 was slower on 2/5 steps.
+	// - Rank 0 is genuinely host-starved (28.3% Host Wait, 33.5% Idle) with shortest NCCL comm (95 ms),
+	//   forcing Rank 1 (17.6% Host Wait, 22.5% Idle) to wait 158 ms (+66% comm skew, 63 ms wasted wait).
+	// Expected: NEVER blame Rank 1 as compute PERSISTENT_STRAGGLER; diagnose HOST_STRAGGLER on Rank 0
+	// with singular "1 other rank" grammar!
+	r0 := makeRankReport(0, 2, []float64{36000, 35500, 31000, 31000, 31500}, 95000, 488<<20, 66.5)
+	r0.Temporal.IdlePct = 33.5
+	r0.Idle.HostWaitPct = 28.3
+	r1 := makeRankReport(1, 2, []float64{35000, 34000, 33700, 33660, 33920}, 158000, 488<<20, 77.5)
+	r1.Temporal.IdlePct = 22.5
+	r1.Idle.HostWaitPct = 17.6
+
+	cr := AnalyzeReports("fsdp-host-starve-repro", []RankInput{
+		{Rank: 0, Report: r0},
+		{Rank: 1, Report: r1},
+	})
+	if cr.Straggler.Type != StragglerHost || cr.Straggler.PrimaryStragglerRank != 0 {
+		t.Fatalf("Bug #1: expected HOST_STRAGGLER on Rank 0, got %+v", cr.Straggler)
+	}
+	if !cr.Straggler.InverseCommConfirmed {
+		t.Fatalf("Bug #1: expected InverseCommConfirmed=true on host straggler")
+	}
+	if !cr.Ranks[0].IsPrimaryStraggler || cr.Ranks[1].IsPrimaryStraggler {
+		t.Fatalf("Bug #1: expected Rank 0 (not Rank 1) flagged IsPrimaryStraggler: R0=%v R1=%v",
+			cr.Ranks[0].IsPrimaryStraggler, cr.Ranks[1].IsPrimaryStraggler)
+	}
+	foundHost := false
+	for _, f := range cr.Findings {
+		if f.ID == "cluster_persistent_straggler" {
+			t.Fatalf("Bug #1: falsely emitted compute cluster_persistent_straggler: %+v", f)
+		}
+		if f.ID == "cluster_host_straggler" {
+			foundHost = true
+			if strings.Contains(f.Summary, "1 ranks") || !strings.Contains(f.Summary, "1 other rank") {
+				t.Fatalf("Bug #5: expected singular '1 other rank' in summary, got %q", f.Summary)
+			}
+		}
+	}
+	if !foundHost {
+		t.Fatalf("Bug #1: expected cluster_host_straggler finding, got %+v", cr.Findings)
+	}
+
+	// Verify singular/plural helper directly.
+	if got := otherRanksPhrase(1); got != "1 other rank" {
+		t.Fatalf("otherRanksPhrase(1) = %q, want '1 other rank'", got)
+	}
+	if got := otherRanksPhrase(3); got != "all other 3 ranks" {
+		t.Fatalf("otherRanksPhrase(3) = %q, want 'all other 3 ranks'", got)
+	}
+}
+
+func TestReal2xT4DDPStragglerAndFSDPCluster(t *testing.T) {
+	// 1. Real 2x Tesla T4 DDP Straggler (Rank 1 +24.7 ms/step extra compute, real NCCL AllReduce).
+	ddpDir := filepath.Join("..", "..", "testdata", "real", "ddp_straggler")
+	crDDP, err := LoadAndAnalyze([]string{ddpDir}, DefaultOptions())
+	if err != nil {
+		t.Fatalf("LoadAndAnalyze(ddp_straggler): %v", err)
+	}
+	if crDDP.WorldSize != 2 || crDDP.Backend != "nccl" {
+		t.Fatalf("ddp_straggler: world=%d backend=%q, want 2/nccl", crDDP.WorldSize, crDDP.Backend)
+	}
+	if crDDP.Straggler.Type != StragglerPersistent || crDDP.Straggler.PrimaryStragglerRank != 1 {
+		t.Fatalf("ddp_straggler: expected PERSISTENT_STRAGGLER on Rank 1, got %+v", crDDP.Straggler)
+	}
+	if !crDDP.Straggler.InverseCommConfirmed || crDDP.Straggler.SlowestStepSharePct != 100.0 {
+		t.Fatalf("ddp_straggler: expected InverseCommConfirmed=true & 100%% share, got %+v", crDDP.Straggler)
+	}
+	if crDDP.Imbalance.ComputeSkewPct < 30.0 || crDDP.Imbalance.TotalWastedBarrierWaitUs < 100000.0 {
+		t.Fatalf("ddp_straggler: unexpected imbalance: %+v", crDDP.Imbalance)
+	}
+	if len(crDDP.Collectives) == 0 || crDDP.Collectives[0].Family != "AllReduce" {
+		t.Fatalf("ddp_straggler: expected NCCL AllReduce collective, got %+v", crDDP.Collectives)
+	}
+	foundDDPCrit := false
+	for _, f := range crDDP.Findings {
+		if f.ID == "cluster_persistent_straggler" && f.Severity == analyze.SeverityCritical {
+			foundDDPCrit = true
+			if strings.Contains(f.Summary, "1 ranks") {
+				t.Fatalf("ddp_straggler: plural grammar bug in summary: %q", f.Summary)
+			}
+		}
+	}
+	if !foundDDPCrit {
+		t.Fatalf("ddp_straggler: expected CRITICAL cluster_persistent_straggler finding, got %+v", crDDP.Findings)
+	}
+
+	// 2. Real 2x Tesla T4 FSDP Balanced (FULL_SHARD: AllGather + ReduceScatter + AllReduce, uniform 487.6 MiB VRAM,
+	//    Rank 0 host-starved forcing Rank 1 to wait 62.94 ms at NCCL barriers).
+	fsdpDir := filepath.Join("..", "..", "testdata", "real", "fsdp_balanced")
+	crFSDP, err := LoadAndAnalyze([]string{fsdpDir}, DefaultOptions())
+	if err != nil {
+		t.Fatalf("LoadAndAnalyze(fsdp_balanced): %v", err)
+	}
+	if crFSDP.WorldSize != 2 || crFSDP.Backend != "nccl" {
+		t.Fatalf("fsdp_balanced: world=%d backend=%q, want 2/nccl", crFSDP.WorldSize, crFSDP.Backend)
+	}
+	if crFSDP.Straggler.Type == StragglerPersistent {
+		t.Fatalf("fsdp_balanced: Bug #1 regression — false compute PERSISTENT_STRAGGLER: %+v", crFSDP.Straggler)
+	}
+	if crFSDP.Straggler.Type != StragglerHost || crFSDP.Straggler.PrimaryStragglerRank != 0 || !crFSDP.Straggler.InverseCommConfirmed {
+		t.Fatalf("fsdp_balanced: expected HOST_STRAGGLER on Rank 0 with InverseCommConfirmed, got %+v", crFSDP.Straggler)
+	}
+	if crFSDP.Imbalance.PeakVRAMSpreadBytes != 0 {
+		t.Fatalf("fsdp_balanced: expected uniform FSDP PeakVRAMSpreadBytes=0, got %d", crFSDP.Imbalance.PeakVRAMSpreadBytes)
+	}
+	families := make(map[string]bool)
+	for _, c := range crFSDP.Collectives {
+		families[c.Family] = true
+	}
+	for _, want := range []string{"AllGather", "ReduceScatter", "AllReduce"} {
+		if !families[want] {
+			t.Fatalf("fsdp_balanced: missing NCCL collective family %q (got %+v)", want, crFSDP.Collectives)
+		}
+	}
+
+	// 3. 25-iteration byte-for-byte JSON determinism on multi-rank ClusterReport.
+	var firstDDP, firstFSDP []byte
+	for i := 0; i < 25; i++ {
+		c1, err := LoadAndAnalyze([]string{ddpDir}, DefaultOptions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		b1, err := json.Marshal(c1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			firstDDP = b1
+		} else if !bytes.Equal(b1, firstDDP) {
+			t.Fatalf("ddp_straggler cluster iter %d: non-deterministic JSON output", i)
+		}
+
+		c2, err := LoadAndAnalyze([]string{fsdpDir}, DefaultOptions())
+		if err != nil {
+			t.Fatal(err)
+		}
+		b2, err := json.Marshal(c2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			firstFSDP = b2
+		} else if !bytes.Equal(b2, firstFSDP) {
+			t.Fatalf("fsdp_balanced cluster iter %d: non-deterministic JSON output", i)
+		}
+	}
 }

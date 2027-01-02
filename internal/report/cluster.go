@@ -88,13 +88,22 @@ func WriteClusterText(w io.Writer, cr *cluster.ClusterReport) error {
 		}
 	}
 	if im.HasMemory {
-		fmt.Fprintf(&b, "  Peak VRAM Imbalance : +%5.1f%%    |  Min %s (R%d) .. Max %s (R%d) [%.2fx]\n",
-			im.PeakVRAMImbalancePct, analyze.FormatBytes(im.PeakVRAMMinBytes), im.PeakVRAMMinRank,
-			analyze.FormatBytes(im.PeakVRAMMaxBytes), im.PeakVRAMMaxRank, im.PeakVRAMMaxMinRatio)
+		if im.PeakVRAMSpreadBytes == 0 {
+			fmt.Fprintf(&b, "  Peak VRAM Imbalance : +  0.0%%    |  Uniform %s across all %d ranks\n",
+				analyze.FormatBytes(im.PeakVRAMMaxBytes), cr.WorldSize)
+		} else {
+			fmt.Fprintf(&b, "  Peak VRAM Imbalance : +%5.1f%%    |  Min %s (R%d) .. Max %s (R%d) [%.2fx]\n",
+				im.PeakVRAMImbalancePct, analyze.FormatBytes(im.PeakVRAMMinBytes), im.PeakVRAMMinRank,
+				analyze.FormatBytes(im.PeakVRAMMaxBytes), im.PeakVRAMMaxRank, im.PeakVRAMMaxMinRatio)
+		}
 	}
 	fmt.Fprintf(&b, "  Straggler Verdict   : %s", strings.ToUpper(string(sa.Type)))
 	if sa.PrimaryStragglerRank >= 0 {
-		fmt.Fprintf(&b, " (Rank %d slowest on %.0f%% of %d steps)", sa.PrimaryStragglerRank, sa.SlowestStepSharePct, sa.StepsAnalyzed)
+		if sa.Type == cluster.StragglerHost {
+			fmt.Fprintf(&b, " (Rank %d host-side lag; %.2f ms peer barrier wait)", sa.PrimaryStragglerRank, im.TotalWastedBarrierWaitUs/1000.0)
+		} else {
+			fmt.Fprintf(&b, " (Rank %d slowest on %.0f%% of %d steps)", sa.PrimaryStragglerRank, sa.SlowestStepSharePct, sa.StepsAnalyzed)
+		}
 	}
 	fmt.Fprintf(&b, "\n")
 
@@ -161,7 +170,7 @@ func WriteClusterText(w io.Writer, cr *cluster.ClusterReport) error {
 		for i := 0; i < len(cr.Collectives) && i < 15; i++ {
 			c := cr.Collectives[i]
 			fmt.Fprintf(&b, "  %-36s %-13s %8.2f %8.2f %+7.1f%% %9.2f\n",
-				trunc(c.Name, 36), trunc(c.Family, 13),
+				trunc(cleanCollectiveDisplayName(c.Name), 36), trunc(c.Family, 13),
 				c.MinTotalUs/1000.0, c.MaxTotalUs/1000.0, c.SkewPct, c.WastedWaitUs/1000.0)
 		}
 	}
@@ -209,13 +218,23 @@ func WriteClusterMarkdown(w io.Writer, cr *cluster.ClusterReport) error {
 		}
 	}
 	if im.HasMemory {
-		fmt.Fprintf(&b, "| Peak VRAM Imbalance | **+%.1f%%** (%s R%d .. %s R%d) |\n",
-			im.PeakVRAMImbalancePct, analyze.FormatBytes(im.PeakVRAMMinBytes), im.PeakVRAMMinRank,
-			analyze.FormatBytes(im.PeakVRAMMaxBytes), im.PeakVRAMMaxRank)
+		if im.PeakVRAMSpreadBytes == 0 {
+			fmt.Fprintf(&b, "| Peak VRAM Imbalance | **+0.0%%** (Uniform %s across all %d ranks) |\n",
+				analyze.FormatBytes(im.PeakVRAMMaxBytes), cr.WorldSize)
+		} else {
+			fmt.Fprintf(&b, "| Peak VRAM Imbalance | **+%.1f%%** (%s R%d .. %s R%d) |\n",
+				im.PeakVRAMImbalancePct, analyze.FormatBytes(im.PeakVRAMMinBytes), im.PeakVRAMMinRank,
+				analyze.FormatBytes(im.PeakVRAMMaxBytes), im.PeakVRAMMaxRank)
+		}
 	}
 	if sa.PrimaryStragglerRank >= 0 {
-		fmt.Fprintf(&b, "| Primary Straggler | **Rank %d** (slowest on %.0f%% of %d steps) |\n",
-			sa.PrimaryStragglerRank, sa.SlowestStepSharePct, sa.StepsAnalyzed)
+		if sa.Type == cluster.StragglerHost {
+			fmt.Fprintf(&b, "| Primary Straggler | **Rank %d** (host-side lag; %.2f ms peer barrier wait) |\n",
+				sa.PrimaryStragglerRank, im.TotalWastedBarrierWaitUs/1000.0)
+		} else {
+			fmt.Fprintf(&b, "| Primary Straggler | **Rank %d** (slowest on %.0f%% of %d steps) |\n",
+				sa.PrimaryStragglerRank, sa.SlowestStepSharePct, sa.StepsAnalyzed)
+		}
 	}
 
 	if cr.Gate != nil && cr.Gate.Evaluated {
@@ -272,7 +291,7 @@ func WriteClusterMarkdown(w io.Writer, cr *cluster.ClusterReport) error {
 		for i := 0; i < len(cr.Collectives) && i < 15; i++ {
 			c := cr.Collectives[i]
 			fmt.Fprintf(&b, "| %s | %s | %d | %.2f (R%d) | %.2f (R%d) | +%.1f%% | %.2f |\n",
-				mdCode(trunc(c.Name, 56)), mdEscape(c.Family), c.TotalCalls,
+				mdCode(trunc(cleanCollectiveDisplayName(c.Name), 56)), mdEscape(c.Family), c.TotalCalls,
 				c.MinTotalUs/1000.0, c.MinRank, c.MaxTotalUs/1000.0, c.MaxRank,
 				c.SkewPct, c.WastedWaitUs/1000.0)
 		}
@@ -280,4 +299,17 @@ func WriteClusterMarkdown(w io.Writer, cr *cluster.ClusterReport) error {
 
 	_, err := io.WriteString(w, b.String())
 	return err
+}
+
+// cleanCollectiveDisplayName strips verbose CUDA/NCCL template parameter storage suffixes
+// (e.g. `(ncclDevKernelArgsStorage<4096ul>)`) so meaningful precision/algo tokens like
+// `_f16_RING` / `_f32_RING` remain visible in fixed-width cluster tables.
+func cleanCollectiveDisplayName(name string) string {
+	if idx := strings.Index(name, "(ncclDevKernelArgsStorage<"); idx > 0 {
+		if end := strings.Index(name[idx:], ")"); end > 0 {
+			return strings.TrimSpace(name[:idx] + name[idx+end+1:])
+		}
+		return strings.TrimSpace(name[:idx])
+	}
+	return name
 }

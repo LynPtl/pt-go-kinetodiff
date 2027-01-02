@@ -325,22 +325,30 @@ tbody tr:hover { background: var(--bg-hover); }
   }
 
   // Cluster KPI Cards
-  const stragLabel = SA.type === 'persistent_straggler'
+  const stragLabel = (SA.type === 'persistent_straggler' || SA.type === 'host_straggler')
     ? 'Rank ' + SA.primary_straggler_rank
     : (SA.type === 'rotating_straggler' ? 'Rotating' : 'Balanced');
-  const stragPill = SA.type === 'persistent_straggler' ? 'PERSISTENT' : (SA.type === 'rotating_straggler' ? 'ROTATING' : 'HEALTHY');
-  const stragCls = SA.type === 'none' ? 'good' : 'bad';
+  const stragPill = SA.type === 'persistent_straggler'
+    ? 'PERSISTENT'
+    : (SA.type === 'host_straggler' ? 'HOST STRAGGLER' : (SA.type === 'rotating_straggler' ? 'ROTATING' : 'HEALTHY'));
+  const stragSub = SA.type === 'host_straggler'
+    ? 'Host/CPU lag forcing peer barrier wait'
+    : (SA.primary_straggler_rank >= 0 ? ('Slowest on ' + SA.slowest_step_share_pct.toFixed(0) + '% of steps') : 'No persistent lag rank');
+  const stragCls = SA.type === 'none' ? 'good' : (SA.type === 'host_straggler' ? 'warn' : 'bad');
   const compSkewVal = IM.compute_min_zero ? 'UNBOUNDED' : ('+' + (IM.compute_skew_pct || 0).toFixed(1) + '%');
   const compSkewPill = IM.compute_min_zero ? 'MIN=0' : ((IM.compute_max_min_ratio || 1).toFixed(2) + 'x');
   const compSkewCls = IM.compute_min_zero || IM.compute_skew_pct >= 20 ? 'bad' : (IM.compute_skew_pct >= 8 ? 'warn' : 'good');
+  const vramSub = !IM.has_memory
+    ? 'No memory samples'
+    : (IM.peak_vram_spread_bytes === 0 ? ('Uniform ' + fmtBytes(IM.peak_vram_max_bytes) + ' (' + CR.world_size + ' ranks)') : ('R' + IM.peak_vram_max_rank + ' ' + fmtBytes(IM.peak_vram_max_bytes)));
 
   const cards = [
     { label: 'World Size', val: CR.world_size + ' Ranks', sub: 'Backend: ' + (CR.backend || 'unknown'), pill: SA.steps_analyzed + ' steps', cls: 'info' },
-    { label: 'Straggler Verdict', val: stragLabel, sub: SA.primary_straggler_rank >= 0 ? ('Slowest on ' + SA.slowest_step_share_pct.toFixed(0) + '% of steps') : 'No persistent lag rank', pill: stragPill, cls: stragCls },
+    { label: 'Straggler Verdict', val: stragLabel, sub: stragSub, pill: stragPill, cls: stragCls },
     { label: 'Cluster GPU Active', val: (IM.cluster_active_gpu_pct || 0).toFixed(1) + '%', sub: 'Spread: ' + (IM.active_gpu_spread_pp || 0).toFixed(1) + ' pp', pill: IM.cluster_active_gpu_pct >= 80 ? 'HIGH' : 'LOW', cls: IM.cluster_active_gpu_pct >= 80 ? 'good' : 'warn' },
     { label: 'Compute Skew', val: compSkewVal, sub: 'R' + IM.compute_min_rank + ' ' + fmtMs(IM.compute_min_us) + ' .. R' + IM.compute_max_rank + ' ' + fmtMs(IM.compute_max_us), pill: compSkewPill, cls: compSkewCls },
     { label: 'Wasted NCCL Wait', val: fmtMs(IM.total_wasted_barrier_wait_us), sub: 'Comm skew: ' + (IM.comm_min_zero ? 'UNBOUNDED (min=0)' : ('+' + (IM.comm_skew_pct || 0).toFixed(1) + '%')), pill: (IM.cluster_comm_overlap_pct || 0).toFixed(0) + '% ovlp', cls: IM.comm_min_zero || IM.total_wasted_barrier_wait_us > 5000 ? 'bad' : 'info' },
-    { label: 'Peak VRAM Imbalance', val: IM.has_memory ? ('+' + (IM.peak_vram_imbalance_pct || 0).toFixed(1) + '%') : 'N/A', sub: IM.has_memory ? ('R' + IM.peak_vram_max_rank + ' ' + fmtBytes(IM.peak_vram_max_bytes)) : 'No memory samples', pill: IM.has_memory && IM.peak_vram_max_rank === 0 && IM.peak_vram_imbalance_pct >= 10 ? 'RANK-0 OOM' : (IM.has_memory ? (IM.peak_vram_max_min_ratio || 1).toFixed(2) + 'x' : '-'), cls: IM.peak_vram_imbalance_pct >= 20 ? 'bad' : (IM.peak_vram_imbalance_pct >= 10 ? 'warn' : 'good') }
+    { label: 'Peak VRAM Imbalance', val: IM.has_memory ? ('+' + (IM.peak_vram_imbalance_pct || 0).toFixed(1) + '%') : 'N/A', sub: vramSub, pill: IM.has_memory && IM.peak_vram_max_rank === 0 && IM.peak_vram_imbalance_pct >= 10 ? 'RANK-0 OOM' : (IM.has_memory ? (IM.peak_vram_max_min_ratio || 1).toFixed(2) + 'x' : '-'), cls: IM.peak_vram_imbalance_pct >= 20 ? 'bad' : (IM.peak_vram_imbalance_pct >= 10 ? 'warn' : 'good') }
   ];
   document.getElementById('kpiGrid').innerHTML = cards.map(c =>
     '<div class="kpi-card"><div class="kpi-label">' + esc(c.label) + '</div>' +
@@ -579,7 +587,7 @@ tbody tr:hover { background: var(--bg-hover); }
       return {
         rows: CR.collectives || [],
         cols: [
-          { key: 'name', label: 'Collective Kernel' },
+          { key: 'name', label: 'Collective Kernel', fmt: v => String(v || '').replace(/\(ncclDevKernelArgsStorage<[^>]*>\)/g, '').trim() },
           { key: 'family', label: 'Family' },
           { key: 'total_calls', label: 'Calls', num: true },
           { key: 'min_total_us', label: 'Min (ms)', num: true, fmt: (v, r) => (v/1000).toFixed(2) + ' (R' + r.min_rank + ')' },

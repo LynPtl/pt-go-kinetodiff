@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/LynPtl/pt-go-kinetodiff/internal/correlate"
 	"github.com/LynPtl/pt-go-kinetodiff/internal/trace"
 )
 
@@ -45,14 +46,20 @@ type StepSummary struct {
 }
 
 type rawStep struct {
-	name      string
-	num       int
-	hasHost   bool
-	hostStart float64
-	hostDur   float64
-	hasGPU    bool
-	gpuStart  float64
-	gpuDur    float64
+	name          string
+	num           int
+	hasHost       bool
+	hostStart     float64
+	hostDur       float64
+	hasGPU        bool
+	gpuStart      float64
+	gpuDur        float64
+	hasGPUAnnot   bool
+	annotGPUStart float64
+	annotGPUDur   float64
+	hasCorrGPU    bool
+	corrGPUStart  float64
+	corrGPUEnd    float64
 }
 
 func (rs *rawStep) effectiveWindow() (float64, float64) {
@@ -71,7 +78,7 @@ type deviceStepIntervals struct {
 	SyncStallGaps    []Interval
 }
 
-func extractRawSteps(tr *trace.Trace) []*rawStep {
+func extractRawSteps(tr *trace.Trace, idx *correlate.Index) []*rawStep {
 	stepMap := make(map[string]*rawStep, 16)
 	events := tr.Events
 
@@ -94,10 +101,10 @@ func extractRawSteps(tr *trace.Trace) []*rawStep {
 			stepMap[name] = rs
 		}
 		if ev.Kind == trace.KindGPUUserAnnotation {
-			if !rs.hasGPU || ev.Dur > rs.gpuDur {
-				rs.hasGPU = true
-				rs.gpuStart = ev.TS
-				rs.gpuDur = ev.Dur
+			if !rs.hasGPUAnnot || ev.Dur > rs.annotGPUDur {
+				rs.hasGPUAnnot = true
+				rs.annotGPUStart = ev.TS
+				rs.annotGPUDur = ev.Dur
 			}
 		} else {
 			if !rs.hasHost || ev.Dur > rs.hostDur {
@@ -122,6 +129,74 @@ func extractRawSteps(tr *trace.Trace) []*rawStep {
 		}
 		return cmp.Compare(a.name, b.name)
 	})
+
+	// Correlate GPU events to each ProfilerStep#N via host runtime launch timestamp (matching
+	// Meta HTA iteration assignment). PyTorch 2.11 DDP/FSDP gpu_user_annotation spans can start
+	// after the entire forward pass (at loss/backward), so deriving each step's GPU window from
+	// [min_gpu_ts_in_step, max_gpu_end_in_step] captures the complete forward + backward + optimizer pass.
+	if idx != nil {
+		hostSteps := make([]int, 0, len(raws))
+		for i, rs := range raws {
+			if rs.hasHost {
+				hostSteps = append(hostSteps, i)
+			}
+		}
+		if len(hostSteps) > 0 {
+			slices.SortFunc(hostSteps, func(a, b int) int {
+				if c := cmp.Compare(raws[a].hostStart, raws[b].hostStart); c != 0 {
+					return c
+				}
+				return cmp.Compare(raws[b].hostDur, raws[a].hostDur)
+			})
+			for i := range events {
+				ev := &events[i]
+				if ev.Phase != trace.PhaseComplete || !ev.Kind.IsGPU() || ev.Dur <= 0 {
+					continue
+				}
+				rtIdx := idx.RuntimeOfGPU[i]
+				if rtIdx < 0 {
+					continue
+				}
+				rtTS := events[rtIdx].TS
+				pos := sort.Search(len(hostSteps), func(k int) bool {
+					return raws[hostSteps[k]].hostStart > rtTS
+				}) - 1
+				for k := pos; k >= 0; k-- {
+					rs := raws[hostSteps[k]]
+					if rtTS <= rs.hostStart+rs.hostDur {
+						if !rs.hasCorrGPU {
+							rs.hasCorrGPU = true
+							rs.corrGPUStart = ev.TS
+							rs.corrGPUEnd = ev.End()
+						} else {
+							if ev.TS < rs.corrGPUStart {
+								rs.corrGPUStart = ev.TS
+							}
+							if end := ev.End(); end > rs.corrGPUEnd {
+								rs.corrGPUEnd = end
+							}
+						}
+						break
+					}
+					if rs.hostStart+rs.hostDur < rtTS-1e6 {
+						break
+					}
+				}
+			}
+		}
+	}
+
+	for _, rs := range raws {
+		if rs.hasCorrGPU && rs.corrGPUEnd > rs.corrGPUStart {
+			rs.hasGPU = true
+			rs.gpuStart = rs.corrGPUStart
+			rs.gpuDur = rs.corrGPUEnd - rs.corrGPUStart
+		} else if rs.hasGPUAnnot {
+			rs.hasGPU = true
+			rs.gpuStart = rs.annotGPUStart
+			rs.gpuDur = rs.annotGPUDur
+		}
+	}
 	return raws
 }
 

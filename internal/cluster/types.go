@@ -18,6 +18,7 @@ const (
 	StragglerNone       StragglerType = "none"
 	StragglerPersistent StragglerType = "persistent_straggler"
 	StragglerRotating   StragglerType = "rotating_straggler"
+	StragglerHost       StragglerType = "host_straggler"
 )
 
 // Options controls multi-rank cluster ingestion and analysis.

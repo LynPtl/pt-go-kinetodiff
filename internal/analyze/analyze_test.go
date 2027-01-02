@@ -1078,3 +1078,110 @@ func TestHTACompatIdleAndLateLaunchShortGap(t *testing.T) {
 			defS.Idle.KernelWaitShare, htaS.Idle.KernelWaitShare)
 	}
 }
+
+func TestBugs2_3_4StepForwardPassClipWarmupTailAndRooflineScalarDouble(t *testing.T) {
+	// Combined synthetic test exercising:
+	// - Bug #2: PyTorch 2.11 truncated gpu_user_annotation (starts at backward, skipping forward pass)
+	//   while correlated cudaLaunchKernel timestamps inside host ProfilerStep#1 capture the full forward+backward span.
+	// - Bug #3: Uncorrelated warmup-tail kernels [0, 500] finishing right before Step 1's first kernel [500, 1500]
+	//   must NOT be deleted into a phantom SyncStall / idle hole when --clip-to-steps is enabled!
+	// - Bug #4: FP32 aten::mul with Python double scalar ["float","double","float"] resolves to fp32 (4 B/elem),
+	//   while genuine FP64 aten::mul with ["double","double"] and [[512,512],[512,512]] resolves to fp64 (8 B/elem)!
+	raw := `{
+		"deviceProperties":[{
+			"id":0,"name":"Tesla T4","computeMajor":7,"computeMinor":5,"numSms":40,
+			"maxThreadsPerMultiprocessor":1024,"regsPerMultiprocessor":65536,
+			"sharedMemPerMultiprocessor":65536,"warpSize":32
+		}],
+		"traceEvents":[
+			{"ph":"X","cat":"kernel","name":"warmup_adamw_uncorr","pid":0,"tid":7,"ts":0,"dur":500,"args":{"device":0,"stream":7}},
+
+			{"ph":"X","cat":"user_annotation","name":"ProfilerStep#1","pid":1,"tid":1,"ts":100,"dur":2900},
+			{"ph":"X","cat":"gpu_user_annotation","name":"ProfilerStep#1","pid":0,"tid":7,"ts":1500,"dur":1500},
+			{"ph":"X","cat":"cuda_runtime","name":"cudaStreamSynchronize","pid":1,"tid":1,"ts":120,"dur":400,"args":{"correlation":99}},
+
+			{"ph":"X","cat":"cpu_op","name":"aten::mul","pid":1,"tid":1,"ts":450,"dur":100,"args":{"Input Dims":[[512,512],[],[512,512]],"Input type":["float","double","float"]}},
+			{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":460,"dur":10,"args":{"correlation":1}},
+			{"ph":"X","cat":"kernel","name":"vectorized_elementwise_kernel<4, MulFunctor<float>>","pid":0,"tid":7,"ts":500,"dur":1000,"args":{"device":0,"stream":7,"correlation":1}},
+
+			{"ph":"X","cat":"cpu_op","name":"aten::mul","pid":1,"tid":1,"ts":1450,"dur":100,"args":{"Input Dims":[[512,512],[512,512]],"Input type":["double","double"]}},
+			{"ph":"X","cat":"cuda_runtime","name":"cudaLaunchKernel","pid":1,"tid":1,"ts":1460,"dur":10,"args":{"correlation":2}},
+			{"ph":"X","cat":"kernel","name":"vectorized_elementwise_kernel<4, MulFunctor<double>>","pid":0,"tid":7,"ts":1500,"dur":1500,"args":{"device":0,"stream":7,"correlation":2}}
+		]
+	}`
+	tr, err := parser.ParseReader(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("ParseReader: %v", err)
+	}
+
+	defRep := Analyze(tr, DefaultOptions())
+	clipOpts := DefaultOptions()
+	clipOpts.ClipToSteps = true
+	clipRep := Analyze(tr, clipOpts)
+
+	// Bug #2: Step 1 must span [500, 3000] = 2500 us (including forward pass [500, 1500]), NOT truncated 1500 us!
+	if !defRep.Steps.HasSteps || len(defRep.Steps.Steps) != 1 {
+		t.Fatalf("Bug #2: expected 1 step, got %+v", defRep.Steps)
+	}
+	st := defRep.Steps.Steps[0]
+	if math.Abs(st.EffectiveUs-2500.0) > 1e-6 || math.Abs(st.ComputeUs-2500.0) > 1e-6 {
+		t.Fatalf("Bug #2: Step 1 EffectiveUs=%.1f ComputeUs=%.1f, want 2500.0/2500.0 (forward pass captured)",
+			st.EffectiveUs, st.ComputeUs)
+	}
+
+	// Bug #3: --clip-to-steps must NOT create a 400us phantom SyncStall / idle gap over [100, 500]!
+	if clipRep.Temporal.IdleUs > 1e-6 || clipRep.Idle.SyncStallUs > 1e-6 {
+		t.Fatalf("Bug #3: --clip-to-steps fabricated phantom idle=%.2f us sync=%.2f us (want 0/0)",
+			clipRep.Temporal.IdleUs, clipRep.Idle.SyncStallUs)
+	}
+	if math.Abs(clipRep.Temporal.WindowUs-2500.0) > 1e-6 || math.Abs(clipRep.Temporal.ComputePct-100.0) > 1e-6 {
+		t.Fatalf("Bug #3: clipped WindowUs=%.1f ComputePct=%.2f%%, want 2500.0 / 100.0%%",
+			clipRep.Temporal.WindowUs, clipRep.Temporal.ComputePct)
+	}
+
+	// Bug #4: Two aten::mul roofline points — float+scalar double -> fp32, genuine double+double -> fp64!
+	var gotFP32, gotFP64 bool
+	for _, pt := range defRep.Roofline.Points {
+		if pt.OwnerOp != "aten::mul" {
+			continue
+		}
+		if strings.Contains(pt.KernelName, "MulFunctor<float>") {
+			gotFP32 = true
+			// 512*512 = 262144 elems, 2 tensors * 4 bytes = 2,097,152 bytes over 1000 us = 2.097 GB/s
+			if pt.Precision != "fp32" {
+				t.Fatalf("Bug #4: MulFunctor<float> precision = %q, want fp32", pt.Precision)
+			}
+			wantBytes := 4.0 * 2.0 * 512.0 * 512.0
+			if math.Abs(pt.TotalBytes-wantBytes) > 1.0 {
+				t.Fatalf("Bug #4: MulFunctor<float> TotalBytes = %.0f, want %.0f", pt.TotalBytes, wantBytes)
+			}
+		} else if strings.Contains(pt.KernelName, "MulFunctor<double>") {
+			gotFP64 = true
+			if pt.Precision != "fp64" {
+				t.Fatalf("Bug #4: MulFunctor<double> precision = %q, want fp64", pt.Precision)
+			}
+			wantBytes := 8.0 * 3.0 * 512.0 * 512.0
+			if math.Abs(pt.TotalBytes-wantBytes) > 1.0 {
+				t.Fatalf("Bug #4: MulFunctor<double> TotalBytes = %.0f, want %.0f", pt.TotalBytes, wantBytes)
+			}
+		}
+	}
+	if !gotFP32 || !gotFP64 {
+		t.Fatalf("Bug #4: expected both fp32 and fp64 aten::mul roofline points, got fp32=%v fp64=%v points=%+v",
+			gotFP32, gotFP64, defRep.Roofline.Points)
+	}
+
+	// Fallback check: trace with gpu_user_annotation and NO RuntimeOfGPU still uses gpu_user_annotation cleanly.
+	fallbackJSON := `{"traceEvents":[
+		{"ph":"X","cat":"gpu_user_annotation","name":"ProfilerStep#1","pid":0,"tid":7,"ts":100,"dur":800},
+		{"ph":"X","cat":"kernel","name":"k1","pid":0,"tid":7,"ts":100,"dur":800,"args":{"device":0,"stream":7}}
+	]}`
+	trFB, err := parser.ParseReader(strings.NewReader(fallbackJSON))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repFB := Analyze(trFB, DefaultOptions())
+	if !repFB.Steps.HasSteps || math.Abs(repFB.Steps.Steps[0].EffectiveUs-800.0) > 1e-6 {
+		t.Fatalf("gpu_user_annotation fallback failed: %+v", repFB.Steps)
+	}
+}

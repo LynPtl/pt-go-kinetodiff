@@ -468,6 +468,27 @@ func TestDistributedInfoNullAndOmittedRankAndUint64TIDAndMinInt64Overflow(t *tes
 			t.Fatalf("event[%d] InputDtype = %v, want %v", i, trTypes.Events[i].InputDtype, w)
 		}
 	}
+
+	// Bug #4: Scalar C++ "double" (empty dim `[]` or mixed with tensor "float"/"Half") must NEVER
+	// promote FP32/FP16 tensor ops to DtypeFP64, while true FP64 tensor ops still resolve to DtypeFP64!
+	rawScalarDouble := `{"traceEvents":[
+		{"ph":"X","cat":"cpu_op","name":"aten::mul","pid":1,"tid":1,"ts":1,"dur":5,"args":{"Input Dims":[[512,512],[],[512,512]],"Input type":["float","double","float"]}},
+		{"ph":"X","cat":"cpu_op","name":"aten::mul","pid":1,"tid":1,"ts":10,"dur":5,"args":{"Input type":["float","double","float"],"Input Dims":[[512,512],[],[512,512]]}},
+		{"ph":"X","cat":"cpu_op","name":"aten::mul","pid":1,"tid":1,"ts":20,"dur":5,"args":{"Input type":["float","double","float"]}},
+		{"ph":"X","cat":"cpu_op","name":"aten::mul","pid":1,"tid":1,"ts":30,"dur":5,"args":{"Input Dims":[[512,512],[]],"Input type":["c10::Half","double"]}},
+		{"ph":"X","cat":"cpu_op","name":"aten::mul","pid":1,"tid":1,"ts":40,"dur":5,"args":{"Input Dims":[[512,512],[512,512]],"Input type":["double","double"]}},
+		{"ph":"X","cat":"cpu_op","name":"aten::mm","pid":1,"tid":1,"ts":50,"dur":5,"args":{"Input Dims":[[64,64],[64,64]],"Input type":["float64","float64"]}}
+	]}`
+	trSD, err := ParseReader(strings.NewReader(rawScalarDouble))
+	if err != nil {
+		t.Fatalf("scalar double parse failed: %v", err)
+	}
+	wantSD := []trace.InputDtype{trace.DtypeFP32, trace.DtypeFP32, trace.DtypeFP32, trace.DtypeFP16, trace.DtypeFP64, trace.DtypeFP64}
+	for i, w := range wantSD {
+		if trSD.Events[i].InputDtype != w {
+			t.Fatalf("scalarDouble[%d] InputDtype = %v, want %v", i, trSD.Events[i].InputDtype, w)
+		}
+	}
 }
 
 func FuzzParseTrace(f *testing.F) {

@@ -870,38 +870,143 @@ func buildStragglerAnalysis(inputs []RankInput, ranks []RankSummary, im Imbalanc
 		sharePct := float64(bestCnt) / float64(sa.StepsAnalyzed) * 100.0
 		sa.SlowestStepSharePct = sanitizeFloat(sharePct)
 
-		// P0-3: When matched steps exist, rely strictly on matched-step skew (NOT mismatched whole-trace totals!).
-		hasMeaningfulStepSkew := meanStepSkew >= 8.0 || significantSkewSteps > 0
+		// Compute aggregate skew across matched steps (immune to whole-trace step-count mismatch)
+		// so tiny per-step thermal drift that cancels out across steps never fires a false straggler.
+		matchedRankSum := make(map[int]float64, len(ranks))
+		for _, row := range sa.StepMatrix {
+			for _, c := range row.Cells {
+				v := c.EffectiveUs
+				if row.Metric == "compute_us" {
+					v = c.ComputeUs
+				}
+				matchedRankSum[c.Rank] += v
+			}
+		}
+		matchedAggSkew := 0.0
+		if len(matchedRankSum) >= 2 {
+			mMin, mMax := math.Inf(1), math.Inf(-1)
+			for _, r := range ranks {
+				if v, ok := matchedRankSum[r.Rank]; ok {
+					if v < mMin {
+						mMin = v
+					}
+					if v > mMax {
+						mMax = v
+					}
+				}
+			}
+			matchedAggSkew = skewPercent(mMin, mMax)
+		}
+
+		hostRank, _, _, _, _, hasHostStraggler := detectHostStraggler(ranks, im)
+
+		// P0-3 + Bug #1: Gate persistent compute straggler on BOTH matched-step skew and meaningful
+		// aggregate compute skew (>= 5%), and cross-check NCCL barrier direction so a victim rank
+		// waiting longest at NCCL barriers (im.CommMaxRank) is never falsely blamed as a compute straggler.
+		hasMeaningfulStepSkew := meanStepSkew >= 8.0 || (significantSkewSteps > 0 && (matchedAggSkew >= 5.0 || sharePct < 60.0))
 		if hasMeaningfulStepSkew && bestCnt > 0 {
 			if sharePct >= 60.0 {
-				sa.Type = StragglerPersistent
-				sa.PrimaryStragglerRank = bestRank
-				if bestRank >= 0 {
-					for _, r := range ranks {
-						if r.Rank == bestRank {
-							sa.ExtraComputeUs = sanitizeFloat(math.Max(0, r.ComputeUs-im.ComputeMedianUs))
-							break
+				contradictsBarrier := im.HasComm && im.CommSkewPct >= 15.0 &&
+					bestRank == im.CommMaxRank && im.CommMinRank >= 0 && im.CommMinRank != bestRank &&
+					(hasHostStraggler || matchedAggSkew < 15.0)
+				if matchedAggSkew >= 5.0 && !contradictsBarrier {
+					sa.Type = StragglerPersistent
+					sa.PrimaryStragglerRank = bestRank
+					if bestRank >= 0 {
+						for _, r := range ranks {
+							if r.Rank == bestRank {
+								sa.ExtraComputeUs = sanitizeFloat(math.Max(0, r.ComputeUs-im.ComputeMedianUs))
+								break
+							}
 						}
 					}
+					return sa
 				}
 			} else {
 				sa.Type = StragglerRotating
 				sa.PrimaryStragglerRank = -1
 				sa.ExtraComputeUs = sanitizeFloat(math.Max(0, im.ComputeMaxUs-im.ComputeMedianUs))
+				return sa
 			}
+		}
+
+		if hasHostStraggler {
+			sa.Type = StragglerHost
+			sa.PrimaryStragglerRank = hostRank
+			sa.InverseCommConfirmed = true
 		}
 		return sa
 	}
 
-	// Fallback when traces have no ProfilerStep#* annotations: use whole-trace compute skew.
+	// Fallback when traces have no ProfilerStep#* annotations: use whole-trace compute skew,
+	// cross-checked against NCCL barrier direction and host-side starvation.
+	hostRank, _, _, _, _, hasHostStraggler := detectHostStraggler(ranks, im)
 	if (im.ComputeSkewPct >= 10.0 || im.ComputeMinZero) && im.ComputeMaxRank >= 0 {
-		sa.Type = StragglerPersistent
-		sa.PrimaryStragglerRank = im.ComputeMaxRank
-		sa.SlowestStepSharePct = 100.0
-		sa.ExtraComputeUs = sanitizeFloat(math.Max(0, im.ComputeMaxUs-im.ComputeMedianUs))
+		contradictsBarrier := im.HasComm && im.CommSkewPct >= 15.0 &&
+			im.ComputeMaxRank == im.CommMaxRank && im.CommMinRank >= 0 && im.CommMinRank != im.ComputeMaxRank &&
+			hasHostStraggler
+		if !contradictsBarrier {
+			sa.Type = StragglerPersistent
+			sa.PrimaryStragglerRank = im.ComputeMaxRank
+			sa.SlowestStepSharePct = 100.0
+			sa.ExtraComputeUs = sanitizeFloat(math.Max(0, im.ComputeMaxUs-im.ComputeMedianUs))
+			return sa
+		}
+	}
+	if hasHostStraggler {
+		sa.Type = StragglerHost
+		sa.PrimaryStragglerRank = hostRank
+		sa.InverseCommConfirmed = true
 	}
 
 	return sa
+}
+
+// detectHostStraggler identifies a Host-Side / CPU Straggler rank: the rank with the shortest
+// NCCL collective time (im.CommMinRank, meaning it arrives last at barriers) also exhibits
+// substantially higher Host Wait / GPU Idle than the peer waiting longest at barriers (im.CommMaxRank),
+// producing meaningful wasted peer barrier wait (>= 5 ms and >= 15% comm skew).
+func detectHostStraggler(ranks []RankSummary, im ImbalanceMetrics) (rank int, hostWaitPct, peerHostWaitPct, idlePct, peerIdlePct float64, ok bool) {
+	if len(ranks) < 2 || !im.HasComm || im.CommSkewPct < 15.0 ||
+		im.CommMinRank < 0 || im.CommMaxRank < 0 || im.CommMinRank == im.CommMaxRank ||
+		im.TotalWastedBarrierWaitUs < 5000.0 {
+		return -1, 0, 0, 0, 0, false
+	}
+	var minR, maxR *RankSummary
+	for i := range ranks {
+		if ranks[i].Rank == im.CommMinRank {
+			minR = &ranks[i]
+		}
+		if ranks[i].Rank == im.CommMaxRank {
+			maxR = &ranks[i]
+		}
+	}
+	if minR == nil || maxR == nil {
+		return -1, 0, 0, 0, 0, false
+	}
+	hostWaitDelta := minR.HostWaitPct - maxR.HostWaitPct
+	idleDelta := minR.IdlePct - maxR.IdlePct
+	if (hostWaitDelta >= 5.0 || idleDelta >= 5.0) && (minR.HostWaitPct >= 10.0 || minR.IdlePct >= 15.0) {
+		return minR.Rank, minR.HostWaitPct, maxR.HostWaitPct, minR.IdlePct, maxR.IdlePct, true
+	}
+	return -1, 0, 0, 0, 0, false
+}
+
+func otherRanksPhrase(otherCount int) string {
+	if otherCount <= 1 {
+		return "1 other rank"
+	}
+	return fmt.Sprintf("all other %d ranks", otherCount)
+}
+
+func cleanCollectiveDisplayName(name string) string {
+	if idx := strings.Index(name, "(ncclDevKernelArgsStorage<"); idx > 0 {
+		if end := strings.Index(name[idx:], ")"); end > 0 {
+			return strings.TrimSpace(name[:idx] + name[idx+end+1:])
+		}
+		return strings.TrimSpace(name[:idx])
+	}
+	return name
 }
 
 func diagnoseCluster(cr *ClusterReport) []analyze.Finding {
@@ -934,10 +1039,38 @@ func diagnoseCluster(cr *ClusterReport) []analyze.Finding {
 			Category: "Distributed Straggler",
 			Title:    fmt.Sprintf("Persistent Straggler Detected on Rank %d", sa.PrimaryStragglerRank),
 			Metric:   fmt.Sprintf("+%.1f%% compute skew (%.2f ms wasted barrier wait)", im.ComputeSkewPct, im.TotalWastedBarrierWaitUs/1000.0),
-			Summary: fmt.Sprintf("Rank %d consistently lags peer ranks in GPU compute (+%.2f ms above cluster median), forcing all other %d ranks to block at NCCL synchronization barriers.",
-				sa.PrimaryStragglerRank, sa.ExtraComputeUs/1000.0, max(1, cr.WorldSize-1)),
+			Summary: fmt.Sprintf("Rank %d consistently lags peer ranks in GPU compute (+%.2f ms above cluster median), forcing %s to block at NCCL synchronization barriers.",
+				sa.PrimaryStragglerRank, sa.ExtraComputeUs/1000.0, otherRanksPhrase(cr.WorldSize-1)),
 			Evidence:       ev,
 			Recommendation: "Check GPU thermal/power throttling (nvidia-smi -q -d PERFORMANCE,TEMPERATURE), PCIe/NVLink link degradation, NUMA/CPU pinning contention on that rank, or uneven pipeline/tensor-parallel layer placement.",
+		})
+	}
+
+	// 1b. Host-Side / CPU Straggler (host dispatch/DataLoader starvation forcing peers to wait at NCCL barriers)
+	if sa.Type == StragglerHost && sa.PrimaryStragglerRank >= 0 {
+		_, hostWaitPct, peerHostWaitPct, idlePct, peerIdlePct, _ := detectHostStraggler(cr.Ranks, im)
+		sev := analyze.SeverityWarn
+		if im.TotalWastedBarrierWaitUs >= 100000.0 || (hostWaitPct-peerHostWaitPct) >= 15.0 {
+			sev = analyze.SeverityCritical
+		}
+		ev := []string{
+			fmt.Sprintf("Rank %d has elevated Host Wait (%.1f%% vs %.1f%% on Rank %d) and GPU Idle (%.1f%% vs %.1f%%)",
+				sa.PrimaryStragglerRank, hostWaitPct, peerHostWaitPct, im.CommMaxRank, idlePct, peerIdlePct),
+			fmt.Sprintf("Inverse NCCL barrier signature: Rank %d has shortest comm (%.2f ms) while Rank %d waits %.2f ms (+%.1f%% comm skew, %.2f ms wasted peer barrier wait)",
+				im.CommMinRank, im.CommMinUs/1000.0, im.CommMaxRank, im.CommMaxUs/1000.0, im.CommSkewPct, im.TotalWastedBarrierWaitUs/1000.0),
+			fmt.Sprintf("GPU compute across ranks is balanced (+%.1f%% skew: %.2f ms .. %.2f ms), ruling out a GPU compute slowdown",
+				im.ComputeSkewPct, im.ComputeMinUs/1000.0, im.ComputeMaxUs/1000.0),
+		}
+		findings = append(findings, analyze.Finding{
+			ID:       "cluster_host_straggler",
+			Severity: sev,
+			Category: "Distributed Host Straggler",
+			Title:    fmt.Sprintf("Host-Side / CPU Straggler Detected on Rank %d", sa.PrimaryStragglerRank),
+			Metric:   fmt.Sprintf("%.1f%% Host Wait on Rank %d (+%.1f%% comm skew, %.2f ms wasted barrier wait)", hostWaitPct, sa.PrimaryStragglerRank, im.CommSkewPct, im.TotalWastedBarrierWaitUs/1000.0),
+			Summary: fmt.Sprintf("Rank %d suffers host-side CPU/dispatch starvation (%.1f%% Host Wait, %.1f%% GPU Idle), arriving late to NCCL collectives and forcing %s to wait %.2f ms at barriers.",
+				sa.PrimaryStragglerRank, hostWaitPct, idlePct, otherRanksPhrase(cr.WorldSize-1), im.TotalWastedBarrierWaitUs/1000.0),
+			Evidence:       ev,
+			Recommendation: "Pin per-rank CPU affinity / NUMA nodes (OMP_NUM_THREADS, taskset), check DataLoader worker contention or uneven host logging/checkpointing on the lagging rank, and reduce Python/FSDP dispatch overhead with torch.compile or CUDA Graphs.",
 		})
 	}
 
@@ -1027,7 +1160,7 @@ func diagnoseCluster(cr *ClusterReport) []analyze.Finding {
 			for i := 0; i < len(cr.Collectives) && i < 3; i++ {
 				c := cr.Collectives[i]
 				ev = append(ev, fmt.Sprintf("%s (%s): min %.2f ms (Rank %d) .. max %.2f ms (Rank %d), wasted wait %.2f ms",
-					c.Name, c.Family, c.MinTotalUs/1000.0, c.MinRank, c.MaxTotalUs/1000.0, c.MaxRank, c.WastedWaitUs/1000.0))
+					cleanCollectiveDisplayName(c.Name), c.Family, c.MinTotalUs/1000.0, c.MinRank, c.MaxTotalUs/1000.0, c.MaxRank, c.WastedWaitUs/1000.0))
 			}
 			findings = append(findings, analyze.Finding{
 				ID:             "cluster_low_comm_overlap",

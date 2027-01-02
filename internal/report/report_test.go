@@ -320,6 +320,87 @@ func TestWave4BReportAndFlamegraphExports(t *testing.T) {
 		t.Fatalf("P2-1: warningsBanner missing from cluster HTML")
 	}
 
+	// Bug #5: Uniform Peak VRAM display, Host-Side Straggler formatting, and ncclDevKernelArgsStorage stripping.
+	crBug5 := &cluster.ClusterReport{
+		SchemaVersion: cluster.SchemaVersion,
+		ClusterName:   "fsdp-2xt4",
+		WorldSize:     2,
+		Backend:       "nccl",
+		Ranks: []cluster.RankSummary{
+			{Rank: 0, TraceName: "r0", ActiveGPUPct: 66.5, ComputeUs: 167110, CommUs: 95190, IdlePct: 33.5, HostWaitPct: 28.3, PeakVRAMBytes: 511285658, IsPrimaryStraggler: true},
+			{Rank: 1, TraceName: "r1", ActiveGPUPct: 77.5, ComputeUs: 168680, CommUs: 158130, IdlePct: 22.5, HostWaitPct: 17.6, PeakVRAMBytes: 511285658},
+		},
+		Imbalance: cluster.ImbalanceMetrics{
+			ClusterActiveGPUPct:      72.0,
+			ComputeMinUs:             167110,
+			ComputeMaxUs:             168680,
+			ComputeSkewPct:           0.9,
+			ComputeMinRank:           0,
+			ComputeMaxRank:           1,
+			HasComm:                  true,
+			CommSkewPct:              66.1,
+			CommMinRank:              0,
+			CommMaxRank:              1,
+			TotalWastedBarrierWaitUs: 62940,
+			HasMemory:                true,
+			PeakVRAMMinBytes:         511285658,
+			PeakVRAMMaxBytes:         511285658,
+			PeakVRAMSpreadBytes:      0,
+			PeakVRAMImbalancePct:     0,
+			PeakVRAMMaxMinRatio:      1.0,
+			PeakVRAMMinRank:          0,
+			PeakVRAMMaxRank:          0,
+		},
+		Straggler: cluster.StragglerAnalysis{
+			Type:                 cluster.StragglerHost,
+			PrimaryStragglerRank: 0,
+			InverseCommConfirmed: true,
+			PeerBarrierWaitUs:    62940,
+			StepsAnalyzed:        5,
+		},
+		Collectives: []cluster.CollectiveSkewStat{
+			{
+				Name:         "ncclDevKernel_ReduceScatter_f16_RING(ncclDevKernelArgsStorage<4096ul>)",
+				Family:       "ReduceScatter",
+				RanksPresent: 2,
+				TotalCalls:   90,
+				MinTotalUs:   31110,
+				MaxTotalUs:   63340,
+				MinRank:      0,
+				MaxRank:      1,
+				SkewPct:      103.6,
+				WastedWaitUs: 32230,
+			},
+		},
+	}
+	var b5Txt, b5Md, b5HTML bytes.Buffer
+	if err := WriteClusterText(&b5Txt, crBug5); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteClusterMarkdown(&b5Md, crBug5); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteClusterHTML(&b5HTML, crBug5); err != nil {
+		t.Fatal(err)
+	}
+	for _, outStr := range []string{b5Txt.String(), b5Md.String()} {
+		if !strings.Contains(outStr, "Uniform 487.6 MiB across all 2 ranks") {
+			t.Fatalf("Bug #5: expected uniform Peak VRAM string, got:\n%s", outStr)
+		}
+		if strings.Contains(outStr, "ncclDevKernelArgsStorage") {
+			t.Fatalf("Bug #5: expected ncclDevKernelArgsStorage stripped from display:\n%s", outStr)
+		}
+		if !strings.Contains(outStr, "ncclDevKernel_ReduceScatter_f16_RING") {
+			t.Fatalf("Bug #5: expected full untruncated ncclDevKernel_ReduceScatter_f16_RING:\n%s", outStr)
+		}
+		if !strings.Contains(outStr, "host-side lag") {
+			t.Fatalf("Bug #5: expected host-side lag summary for StragglerHost:\n%s", outStr)
+		}
+	}
+	if !strings.Contains(b5HTML.String(), "HOST STRAGGLER") {
+		t.Fatalf("Bug #5: expected HOST STRAGGLER handling in cluster HTML")
+	}
+
 	// P1-7: Verify TDZ fix (no startup setTheme(saved) before canvas declarations) and .canvas-scroll.
 	if strings.Contains(clusterHTMLTemplate, "setTheme(saved)") || strings.Contains(htmlTemplate, "setTheme(saved)") {
 		t.Fatalf("P1-7: found TDZ-triggering setTheme(saved) in HTML asset")

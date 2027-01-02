@@ -733,6 +733,12 @@ func (p *streamParser) parseArgsObject(
 		return nil
 	}
 
+	var inputDimsBuf [256]byte
+	var inputDimsRaw []byte
+	var inputTypeBuf [256]byte
+	var inputTypeRaw []byte
+	hasInputType := false
+
 	for {
 		keyBytes, err := p.sc.readString(p.sc.keyBuf)
 		if err != nil {
@@ -915,6 +921,11 @@ func (p *streamParser) parseArgsObject(
 			}
 			p.sc.shapeBuf = raw
 			ev.InputDimsID = p.tr.Strings.InternBytes(raw)
+			if len(raw) <= len(inputDimsBuf) {
+				inputDimsRaw = append(inputDimsBuf[:0], raw...)
+			} else {
+				inputDimsRaw = append([]byte(nil), raw...)
+			}
 		case 14:
 			raw, err := p.sc.readCompactJSON(p.sc.shapeBuf, 256)
 			if err != nil {
@@ -950,7 +961,12 @@ func (p *streamParser) parseArgsObject(
 				return err
 			}
 			p.sc.shapeBuf = raw
-			ev.InputDtype = classifyInputTypeBytes(raw)
+			if len(raw) <= len(inputTypeBuf) {
+				inputTypeRaw = append(inputTypeBuf[:0], raw...)
+			} else {
+				inputTypeRaw = append([]byte(nil), raw...)
+			}
+			hasInputType = true
 		default:
 			if err := p.sc.skipValue(); err != nil {
 				return err
@@ -962,6 +978,9 @@ func (p *streamParser) parseArgsObject(
 			return err
 		}
 		if sep == '}' {
+			if hasInputType {
+				ev.InputDtype = classifyInputTypeWithDims(inputTypeRaw, inputDimsRaw)
+			}
 			return nil
 		}
 		if sep != ',' {
@@ -1095,29 +1114,212 @@ func (p *streamParser) classifyCached(ph trace.Phase, catID, nameID uint32) (tra
 	return e.kind, e.kclass, e.isSync
 }
 
+// classifyInputTypeWithDims extracts the primary floating-point tensor precision from Kineto
+// cpu_op args["Input type"] (e.g. `["float","double","float"]`) aligned with args["Input Dims"]
+// (e.g. `[[512,512],[],[512,512]]`) with zero heap allocations. Scalar arguments (empty `[]` dim)
+// such as Python float scalars represented as C++ "double" never promote FP32/FP16 tensor ops to FP64.
+func classifyInputTypeWithDims(typeRaw, dimsRaw []byte) trace.InputDtype {
+	if len(typeRaw) == 0 {
+		return trace.DtypeUnknown
+	}
+	if len(dimsRaw) > 0 {
+		if dt := classifyTensorTypesByDims(typeRaw, dimsRaw); dt != trace.DtypeUnknown {
+			return dt
+		}
+	}
+	return classifyInputTypeBytes(typeRaw)
+}
+
+// classifyTensorTypesByDims matches each JSON string token in typeRaw against its corresponding
+// sub-array in dimsRaw and considers only non-empty tensor dims (skipping `[]` scalar entries).
+func classifyTensorTypesByDims(typeRaw, dimsRaw []byte) trace.InputDtype {
+	var hasFP8, hasBF16, hasFP16, hasFP32, hasFP64 bool
+	ti, di := 0, 0
+	// Advance past outer '[' of both arrays.
+	for ti < len(typeRaw) && typeRaw[ti] != '[' {
+		ti++
+	}
+	if ti >= len(typeRaw) {
+		return trace.DtypeUnknown
+	}
+	ti++
+	for di < len(dimsRaw) && dimsRaw[di] != '[' {
+		di++
+	}
+	if di >= len(dimsRaw) {
+		return trace.DtypeUnknown
+	}
+	di++
+
+	for ti < len(typeRaw) && di < len(dimsRaw) {
+		// Read next string token in typeRaw.
+		for ti < len(typeRaw) && (typeRaw[ti] == ' ' || typeRaw[ti] == ',' || typeRaw[ti] == '\t') {
+			ti++
+		}
+		if ti >= len(typeRaw) || typeRaw[ti] == ']' {
+			break
+		}
+		if typeRaw[ti] != '"' {
+			return trace.DtypeUnknown
+		}
+		ti++
+		tStart := ti
+		for ti < len(typeRaw) && typeRaw[ti] != '"' {
+			if typeRaw[ti] == '\\' && ti+1 < len(typeRaw) {
+				ti += 2
+				continue
+			}
+			ti++
+		}
+		if ti >= len(typeRaw) {
+			break
+		}
+		tok := typeRaw[tStart:ti]
+		ti++ // skip closing '"'
+
+		// Read corresponding sub-array [...] in dimsRaw.
+		for di < len(dimsRaw) && (dimsRaw[di] == ' ' || dimsRaw[di] == ',' || dimsRaw[di] == '\t') {
+			di++
+		}
+		if di >= len(dimsRaw) || dimsRaw[di] == ']' {
+			break
+		}
+		if dimsRaw[di] != '[' {
+			return trace.DtypeUnknown
+		}
+		di++
+		dStart := di
+		depth := 1
+		for di < len(dimsRaw) && depth > 0 {
+			switch dimsRaw[di] {
+			case '[':
+				depth++
+			case ']':
+				depth--
+			}
+			di++
+		}
+		if depth != 0 {
+			break
+		}
+		dimInner := bytes.TrimSpace(dimsRaw[dStart : di-1])
+		if len(dimInner) == 0 {
+			// Scalar / empty tensor dim `[]` — skip so Python `double` scalars never override tensor dtype.
+			continue
+		}
+
+		switch classifySingleTypeToken(tok) {
+		case trace.DtypeFP8:
+			hasFP8 = true
+		case trace.DtypeBF16:
+			hasBF16 = true
+		case trace.DtypeFP16:
+			hasFP16 = true
+		case trace.DtypeFP32:
+			hasFP32 = true
+		case trace.DtypeFP64:
+			hasFP64 = true
+		}
+	}
+
+	switch {
+	case hasFP8:
+		return trace.DtypeFP8
+	case hasBF16:
+		return trace.DtypeBF16
+	case hasFP16:
+		return trace.DtypeFP16
+	case hasFP32:
+		return trace.DtypeFP32
+	case hasFP64:
+		return trace.DtypeFP64
+	default:
+		return trace.DtypeUnknown
+	}
+}
+
+func classifySingleTypeToken(tok []byte) trace.InputDtype {
+	if len(tok) == 0 {
+		return trace.DtypeUnknown
+	}
+	if bytes.Contains(tok, []byte("Float8")) || bytes.Contains(tok, []byte("float8")) ||
+		bytes.Contains(tok, []byte("e4m3")) || bytes.Contains(tok, []byte("e5m2")) {
+		return trace.DtypeFP8
+	}
+	if bytes.Contains(tok, []byte("BFloat16")) || bytes.Contains(tok, []byte("bfloat16")) {
+		return trace.DtypeBF16
+	}
+	if bytes.Contains(tok, []byte("Half")) || bytes.Contains(tok, []byte("float16")) || bytes.Contains(tok, []byte("fp16")) {
+		return trace.DtypeFP16
+	}
+	if bytes.Contains(tok, []byte("double")) || bytes.Contains(tok, []byte("Double")) ||
+		bytes.Contains(tok, []byte("float64")) || bytes.Contains(tok, []byte("Float64")) || bytes.Contains(tok, []byte("fp64")) {
+		return trace.DtypeFP64
+	}
+	if bytes.Contains(tok, []byte("float")) || bytes.Contains(tok, []byte("Float")) {
+		return trace.DtypeFP32
+	}
+	return trace.DtypeUnknown
+}
+
 // classifyInputTypeBytes extracts the primary floating-point tensor precision from Kineto
 // cpu_op args["Input type"] (e.g. `["c10::Half","c10::Half"]`, `["c10::BFloat16"]`, `["float"]`)
-// with zero heap allocations.
+// with zero heap allocations. Checks per-element tokens and prefers FP32 over scalar "double"
+// when both appear together (e.g. `["float","double","float"]`).
 func classifyInputTypeBytes(raw []byte) trace.InputDtype {
 	if len(raw) == 0 {
 		return trace.DtypeUnknown
 	}
-	if bytes.Contains(raw, []byte("Float8")) || bytes.Contains(raw, []byte("float8")) ||
-		bytes.Contains(raw, []byte("e4m3")) || bytes.Contains(raw, []byte("e5m2")) {
+	var hasFP8, hasBF16, hasFP16, hasFP32, hasFP64 bool
+	i := 0
+	foundQuoted := false
+	for i < len(raw) {
+		if raw[i] != '"' {
+			i++
+			continue
+		}
+		foundQuoted = true
+		i++
+		start := i
+		for i < len(raw) && raw[i] != '"' {
+			if raw[i] == '\\' && i+1 < len(raw) {
+				i += 2
+				continue
+			}
+			i++
+		}
+		tok := raw[start:i]
+		if i < len(raw) {
+			i++
+		}
+		switch classifySingleTypeToken(tok) {
+		case trace.DtypeFP8:
+			hasFP8 = true
+		case trace.DtypeBF16:
+			hasBF16 = true
+		case trace.DtypeFP16:
+			hasFP16 = true
+		case trace.DtypeFP32:
+			hasFP32 = true
+		case trace.DtypeFP64:
+			hasFP64 = true
+		}
+	}
+	if !foundQuoted {
+		return classifySingleTypeToken(raw)
+	}
+	switch {
+	case hasFP8:
 		return trace.DtypeFP8
-	}
-	if bytes.Contains(raw, []byte("BFloat16")) || bytes.Contains(raw, []byte("bfloat16")) {
+	case hasBF16:
 		return trace.DtypeBF16
-	}
-	if bytes.Contains(raw, []byte("Half")) || bytes.Contains(raw, []byte("float16")) || bytes.Contains(raw, []byte("fp16")) {
+	case hasFP16:
 		return trace.DtypeFP16
-	}
-	if bytes.Contains(raw, []byte("double")) || bytes.Contains(raw, []byte("Double")) ||
-		bytes.Contains(raw, []byte("float64")) || bytes.Contains(raw, []byte("Float64")) || bytes.Contains(raw, []byte("fp64")) {
-		return trace.DtypeFP64
-	}
-	if bytes.Contains(raw, []byte("float")) || bytes.Contains(raw, []byte("Float")) {
+	case hasFP32:
 		return trace.DtypeFP32
+	case hasFP64:
+		return trace.DtypeFP64
+	default:
+		return trace.DtypeUnknown
 	}
-	return trace.DtypeUnknown
 }

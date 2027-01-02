@@ -657,6 +657,20 @@ func resolveKernelPrecision(inputDtype trace.InputDtype, kernelName, opName stri
 		case trace.DtypeFP16:
 			return "fp16", 2.0
 		case trace.DtypeFP64:
+			// Guard against scalar C++ "double" arguments promoting FP32/FP16/BF16 kernels to FP64:
+			// if the CUDA kernel symbol explicitly names a lower precision (and not fp64/double/dgemm),
+			// trust the kernel symbol precision.
+			lk := strings.ToLower(kernelName)
+			if !strings.Contains(lk, "double") && !strings.Contains(lk, "fp64") && !strings.Contains(lk, "f64") && !strings.Contains(lk, "dgemm") {
+				switch {
+				case strings.Contains(lk, "bf16") || strings.Contains(lk, "bfloat16"):
+					return "bf16", 2.0
+				case strings.Contains(lk, "fp16") || strings.Contains(lk, "f16") || strings.Contains(lk, "half") || strings.Contains(lk, "hgemm"):
+					return "fp16", 2.0
+				case strings.Contains(lk, "float") || strings.Contains(lk, "fp32") || strings.Contains(lk, "f32") || strings.Contains(lk, "sgemm"):
+					return "fp32", 4.0
+				}
+			}
 			return "fp64", 8.0
 		case trace.DtypeFP32:
 			lk := strings.ToLower(kernelName)

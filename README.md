@@ -53,6 +53,19 @@ Measured on **Google Colab NVIDIA Tesla T4** (`PyTorch 2.14.1+cu130`, `HolisticT
 - **Metric parity (`<1.65 pp`, all 3 temporal metrics PASS):** `Compute +1.50 pp`, `Non-Compute +0.15 pp`, `GPU Idle -1.64 pp`. The `1.5–1.6 pp` residual stems from HTA `v0.5.0`'s `ceil(ts)/floor(end)` nanosecond rounding (`-206.4 ms` compute / `+234.1 ms` idle across `212.7k` GPU events).
 - **Long-step scaling note (archived v1 runs):** On `1.13 GiB` traces with `record_shapes=False, profile_memory=False`, HTA's `O(events × steps)` `add_iteration()` degrades to `356 s` at `110` steps (`37.5×` speedup, `6.09×` RSS) and times out (`>900 s`) at `415` steps while `kinetodiff` finishes in `8.5 s` / `859.5 MiB`.
 
+### Real 2×T4 Multi-GPU DDP / FSDP + NCCL Validation (`kinetodiff` vs Meta HTA `0.5.0`)
+
+Measured on **Kaggle `GPU T4 x2`** (2 × NVIDIA Tesla T4, PyTorch `2.11.0+cu130`, CUDA `13.0`, NCCL `2.28.9`, `HolisticTraceAnalysis 0.5.0`) across 3 genuine 2-rank NCCL workloads (`ddp_balanced`, `ddp_straggler` with Rank 1 +24.7 ms/step compute slowdown, and `fsdp_balanced` with `FULL_SHARD` FP16 mixed precision + `BACKWARD_PRE`):
+
+| 2×T4 NCCL Scenario | NCCL Collectives Verified (100% vs HTA) | `Comm-Compute Overlap %` (`kd` / `HTA`) | `--clip-to-steps` Δ vs HTA (`Comp` / `Idle`) | `kinetodiff cluster` Verdict | Peak VRAM (R0 / R1) | Speedup vs HTA (`kd` / `HTA`) |
+|---|---|---:|---:|---|---:|---:|
+| **`ddp_balanced`** | `AllReduce_f32_RING` (25 calls/rank) | `72.6–73.2%` / `71.9–72.5%` (**`+0.63 pp`**) | **`-0.01..+0.10 pp`** / **`-0.28..-0.33 pp`** | **`NONE`** (`+0.8%` compute skew) | Uniform `808.4 MiB` | **30.0×** (`0.23 s` vs `6.88 s`) |
+| **`ddp_straggler`** | `AllReduce_f32_RING` (R0 `240.4 ms` vs R1 `119.6 ms`) | `54.7–75.9%` / `54.8–74.8%` (**`-0.08..+1.09 pp`**) | **`-0.70..+0.57 pp`** / **`-0.38..-0.81 pp`** | **`CRITICAL PERSISTENT_STRAGGLER` on R1** (100% steps, `+35.5%` skew, `120.81 ms` wasted wait, inverse barrier confirmed) | `808.4` / `836.4 MiB` | **20.1×** (`0.18 s` vs `3.69 s`) |
+| **`fsdp_balanced`** | `AllGather_RING` (85), `ReduceScatter_f16_RING` (45), `AllReduce_f32_RING` (5) | `28.5–33.0%` / `27.7–31.2%` (**`+0.79..+1.77 pp`**) | **`+0.45..+0.73 pp`** / **`-0.09..-0.17 pp`** | **`WARN HOST_STRAGGLER` on R0** (`28.3%` Host Wait forcing R1 `+62.94 ms` barrier wait; compute `+0.9%` balanced) | Uniform **`487.6 MiB`** (**40% FSDP savings**) | **20.8×** (`0.16 s` vs `3.42 s`) |
+
+- **Zero false positives/negatives across all 45–46 real GPU kernels:** every NCCL 2.28.9 collective (`AllReduce`, `AllGather`, `ReduceScatter`) is classified as `communication`, matching Meta HTA `0.5.0` 100%, with standalone Peak RSS of **`35.9–36.9 MiB`** (~16× lower than Meta HTA's `~600 MiB`).
+- **Permanent multi-GPU CI regression fixtures:** Both real 2×T4 `ddp_straggler` and `fsdp_balanced` rank pairs are committed in `testdata/real/` (`ddp_straggler/`, `fsdp_balanced/`) and verified in `go test` for NCCL overlap parity, `--clip-to-steps` alignment, straggler attribution, Roofline precision, and 25-iteration byte-for-byte JSON determinism.
+
 ### Real Tesla T4 Roofline, `torch.compile` (Triton) & `CUDAGraph` Validation
 
 All 6 real PyTorch 2.14.1+cu130 Tesla T4 fixtures are committed in `testdata/real/` and verified in `go test`:
@@ -77,7 +90,7 @@ All 6 real PyTorch 2.14.1+cu130 Tesla T4 fixtures are committed in `testdata/rea
   - Computes per-kernel launch queue latency (`kernel.ts - runtime.ts`, mean/P50/P95/P99) and attributes explicit host-device sync calls (`cudaStreamSynchronize`, `cudaDeviceSynchronize`, blocking `cudaMemcpy`) directly to their owning PyTorch operator (e.g., `aten::_local_scalar_dense` for `.item()`).
 - **Meta-HTA-Aligned Performance Engine (`internal/analyze`)**
   - **Exact Sweep-Line Interval Union** per GPU device (never double-counts concurrent streams): `Compute`, `Non-Overlapped Comm`, `Non-Overlapped Memory`, `Active GPU`, and `Idle (GPU Bubble)`.
-  - **GPU Idle / Bubble Taxonomy**: `Host Wait` (CPU/DataLoader/GIL starvation), `Kernel Wait` (short inter-kernel gaps, default `<= 30us`), and `Sync Stall` (explicit host-device synchronization queue drains).
+  - **GPU Idle / Bubble Taxonomy**: `Host Wait` (CPU/DataLoader/GIL starvation), `Kernel Wait` (short inter-kernel gaps, default `<= 30us`), and `Sync Stall` (explicit host-device synchronization queue drains), plus opt-in `--hta-compat-idle` (available on `analyze`, `diff`, `cluster`, and `trend`) to match Meta HTA `0.5.0` precedence for late-launch short gaps (`late_launch_short_gap_us` exposed transparently in both modes).
   - **Per-Step (`ProfilerStep#*`) Performance & Jitter Breakdown**: exact per-step duration, GPU active %, compute %, idle %, sync stall, kernel count, and step-to-step variance (`Jitter CV%`).
   - **Exact Comm-Compute Overlap Ratio**: `|Comm ∩ Compute| / |Comm|`.
   - **Small-Kernel Fragmentation & Launch-Bound Detection**: `<10us` / `<20us` / `<50us` shares, host launch overhead ratio, and top launch-bound CPU ops.
@@ -323,6 +336,8 @@ Run `scripts/compare_hta.py` to validate `kinetodiff` metrics side-by-side again
 python scripts/compare_hta.py \
   --trace-dir /path/to/pytorch_traces \
   --kinetodiff ./kinetodiff \
+  --clip-to-steps \
+  --hta-compat-idle \
   --tolerance-pp 2.5 \
   --json-out hta_validation.json
 ```

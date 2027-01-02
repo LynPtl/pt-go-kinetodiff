@@ -46,10 +46,11 @@ func Analyze(tr *trace.Trace, opts Options) *Report {
 	}
 
 	// Extract ProfilerStep#* spans upfront so --clip-to-steps can align GPU windows cleanly
-	// to complete ProfilerStep#* iterations (matching Meta HTA: window [firstStep.HostStart, lastStep.End],
-	// keeping only GPU events launched within the retained steps).
-	rawSteps := extractRawSteps(tr)
+	// to complete ProfilerStep#* iterations (matching Meta HTA: keeping GPU events launched
+	// within retained steps without letting deleted pre-step warmup kernels fabricate idle gaps).
+	rawSteps := extractRawSteps(tr, idx)
 	var clipWindows []Interval
+	var hostClipWindows []Interval
 	var clipHostStart, clipHostEnd float64
 	var clipGPUStart, clipGPUEnd float64
 	hasClipHostBounds := false
@@ -95,16 +96,19 @@ func Analyze(tr *trace.Trace, opts Options) *Report {
 				if ge := rs.gpuStart + rs.gpuDur; ge > gEnd {
 					gEnd = ge
 				}
-				if rs.gpuStart < clipStart {
-					clipStart = rs.gpuStart
-				}
-				if ge := rs.gpuStart + rs.gpuDur; ge > clipEnd {
-					clipEnd = ge
+				if !rs.hasHost || rs.hasGPUAnnot {
+					if rs.gpuStart < clipStart {
+						clipStart = rs.gpuStart
+					}
+					if ge := rs.gpuStart + rs.gpuDur; ge > clipEnd {
+						clipEnd = ge
+					}
 				}
 			}
 		}
 		if !math.IsInf(clipStart, 1) && !math.IsInf(clipEnd, -1) && clipEnd > clipStart {
 			clipWindows = []Interval{{Start: clipStart, End: clipEnd}}
+			hostClipWindows = []Interval{{Start: clipStart, End: clipEnd}}
 			rep.ClippedToSteps = true
 			rep.SkippedWarmupSteps = effectiveSkip
 			if !math.IsInf(hStart, 1) && !math.IsInf(hEnd, -1) {
@@ -140,9 +144,20 @@ func Analyze(tr *trace.Trace, opts Options) *Report {
 	gpuEnd := math.Inf(-1)
 
 	devGPUEvents := make(map[int32][]int32, 4)
+	maxDroppedPreStepEnd := make(map[int32]float64, 4)
+	globalDroppedPreStepEnd := math.Inf(-1)
 	var gpuIncluded []bool
 	if len(clipWindows) > 0 {
 		gpuIncluded = make([]bool, len(events))
+	}
+
+	recordDroppedPreStep := func(dev int32, endTS float64) {
+		if prev, ok := maxDroppedPreStepEnd[dev]; !ok || endTS > prev {
+			maxDroppedPreStepEnd[dev] = endTS
+		}
+		if endTS > globalDroppedPreStepEnd {
+			globalDroppedPreStepEnd = endTS
+		}
 	}
 
 	for i := range events {
@@ -156,16 +171,30 @@ func Analyze(tr *trace.Trace, opts Options) *Report {
 			}
 		}
 		if ev.Phase == trace.PhaseComplete && ev.Kind.IsGPU() && ev.Dur > 0 {
+			dev := ev.Device
+			if !ev.HasDevice() {
+				dev = 0
+			}
 			// When --clip-to-steps is active, exclude GPU kernels launched before the first retained
 			// step or after the last retained step (matching Meta HTA iteration-based filtering).
+			// Uncorrelated warmup-tail kernels ending before correlated clipGPUStart are excluded and
+			// tracked so their execution span is never miscounted as phantom GPU idle / SyncStall.
 			if hasClipHostBounds {
 				if rtIdx := idx.RuntimeOfGPU[i]; rtIdx >= 0 {
 					rtTS := events[rtIdx].TS
-					if rtTS < clipHostStart || rtTS > clipHostEnd {
+					if rtTS < clipHostStart {
+						recordDroppedPreStep(dev, ev.End())
+						continue
+					}
+					if rtTS > clipHostEnd {
 						continue
 					}
 				} else if hasClipGPUBounds {
-					if ev.End() <= clipGPUStart+1e-3 || ev.TS >= clipGPUEnd-1e-3 {
+					if ev.End() <= clipGPUStart+1e-3 {
+						recordDroppedPreStep(dev, ev.End())
+						continue
+					}
+					if ev.TS >= clipGPUEnd-1e-3 {
 						continue
 					}
 				} else if ev.End() <= clipWindows[0].Start || ev.TS >= clipWindows[len(clipWindows)-1].End {
@@ -178,10 +207,6 @@ func Analyze(tr *trace.Trace, opts Options) *Report {
 				}
 				gpuIncluded[i] = true
 			}
-			dev := ev.Device
-			if !ev.HasDevice() {
-				dev = 0
-			}
 			devGPUEvents[dev] = append(devGPUEvents[dev], int32(i))
 			if ev.TS < gpuStart {
 				gpuStart = ev.TS
@@ -189,6 +214,23 @@ func Analyze(tr *trace.Trace, opts Options) *Report {
 			if end := ev.End(); end > gpuEnd {
 				gpuEnd = end
 			}
+		}
+	}
+
+	// Adjust clipped GPU window start past excluded pre-step warmup kernels (capped at first retained GPU
+	// event) so dropped warmup-tail compute never creates phantom idle/SyncStall gaps inside baseWindow,
+	// while preserving genuine post-warmup HostWait starvation before the first retained kernel.
+	if len(clipWindows) > 0 && len(devGPUEvents) > 0 && !math.IsInf(gpuStart, 1) {
+		adjStart := clipWindows[0].Start
+		if !math.IsInf(globalDroppedPreStepEnd, -1) && globalDroppedPreStepEnd > adjStart {
+			if globalDroppedPreStepEnd < gpuStart {
+				adjStart = globalDroppedPreStepEnd
+			} else {
+				adjStart = gpuStart
+			}
+		}
+		if adjStart < clipWindows[0].End {
+			clipWindows = []Interval{{Start: adjStart, End: clipWindows[0].End}}
 		}
 	}
 
@@ -328,15 +370,29 @@ func Analyze(tr *trace.Trace, opts Options) *Report {
 		var baseWindow []Interval
 		var devStart, devEnd, win float64
 		if len(clipWindows) > 0 {
-			baseWindow = clipWindows
-			devStart = clipWindows[0].Start
-			devEnd = clipWindows[len(clipWindows)-1].End
-			win = TotalDuration(clipWindows)
-			allMerged = IntersectIntervals(allMerged, clipWindows)
-			compMerged = IntersectIntervals(compMerged, clipWindows)
-			commMerged = IntersectIntervals(commMerged, clipWindows)
-			memMerged = IntersectIntervals(memMerged, clipWindows)
-			otherMerged = IntersectIntervals(otherMerged, clipWindows)
+			devClip := clipWindows
+			if len(hostClipWindows) > 0 && len(allMerged) > 0 {
+				dStart := hostClipWindows[0].Start
+				if dropEnd, ok := maxDroppedPreStepEnd[devID]; ok && dropEnd > dStart {
+					if dropEnd < allMerged[0].Start {
+						dStart = dropEnd
+					} else {
+						dStart = allMerged[0].Start
+					}
+				}
+				if dStart < clipWindows[0].End {
+					devClip = []Interval{{Start: dStart, End: clipWindows[0].End}}
+				}
+			}
+			baseWindow = devClip
+			devStart = devClip[0].Start
+			devEnd = devClip[len(devClip)-1].End
+			win = TotalDuration(devClip)
+			allMerged = IntersectIntervals(allMerged, devClip)
+			compMerged = IntersectIntervals(compMerged, devClip)
+			commMerged = IntersectIntervals(commMerged, devClip)
+			memMerged = IntersectIntervals(memMerged, devClip)
+			otherMerged = IntersectIntervals(otherMerged, devClip)
 		} else {
 			devStart = allMerged[0].Start
 			devEnd = allMerged[len(allMerged)-1].End
@@ -602,16 +658,16 @@ func Analyze(tr *trace.Trace, opts Options) *Report {
 	rep.Steps = buildStepSummary(tr, rawSteps, devStepData, gpuIncluded, effectiveSkip)
 
 	// Per-kernel (with occupancy, wave efficiency, bandwidth), small-kernel, per-CPU-op, and sync breakdowns.
-	buildKernelAndOpBreakdowns(rep, tr, idx, devPropsByID, gpuIncluded, clipWindows)
+	buildKernelAndOpBreakdowns(rep, tr, idx, devPropsByID, gpuIncluded, hostClipWindows)
 
 	// Memory peak & spike attribution + per-device downsampled memory timeline + running-sum fallback.
-	buildMemorySummary(rep, tr, idx, clipWindows)
+	buildMemorySummary(rep, tr, idx, hostClipWindows)
 
 	// Aggregated hierarchical Call-Tree / Flamegraph (full rollup up to depth 128).
-	rep.CallTree = buildCallTree(tr, idx, gpuIncluded, clipWindows)
+	rep.CallTree = buildCallTree(tr, idx, gpuIncluded, hostClipWindows)
 
 	// Compact interactive Timeline payload.
-	rep.Timeline = buildTimelineData(rep, tr, idx, allBubbles, opts.MaxTimelineSpans, gpuIncluded, clipWindows)
+	rep.Timeline = buildTimelineData(rep, tr, idx, allBubbles, opts.MaxTimelineSpans, gpuIncluded, hostClipWindows)
 
 	// Hardware Roofline & Arithmetic Intensity Engine (multi-GPU device spec aware).
 	rep.Roofline = buildRooflineSummary(tr, idx, devPropsByID, gpuIncluded, clipWindows)
