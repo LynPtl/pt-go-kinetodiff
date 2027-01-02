@@ -26,22 +26,27 @@ jobs:
             goarch: amd64
             ext: ""
             archive: tar.gz
+            plat_tag: manylinux2014_x86_64
           - goos: linux
             goarch: arm64
             ext: ""
             archive: tar.gz
+            plat_tag: manylinux2014_aarch64
           - goos: darwin
             goarch: amd64
             ext: ""
             archive: tar.gz
+            plat_tag: macosx_10_9_x86_64
           - goos: darwin
             goarch: arm64
             ext: ""
             archive: tar.gz
+            plat_tag: macosx_11_0_arm64
           - goos: windows
             goarch: amd64
             ext: ".exe"
             archive: zip
+            plat_tag: win_amd64
 
     steps:
       - name: Checkout
@@ -52,14 +57,18 @@ jobs:
         with:
           go-version: '1.24'
 
-      - name: Build static binary & package archive
+      - name: Build static binary, release archive & Python wheel
         shell: bash
         env:
           CGO_ENABLED: "0"
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
+          BIN_EXT: ${{ matrix.ext }}
+          ARCHIVE_FMT: ${{ matrix.archive }}
+          PLAT_TAG: ${{ matrix.plat_tag }}
           INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
+          set -euo pipefail
           VERSION="${GITHUB_REF_NAME}"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
             VERSION="${INPUT_TAG:-v0.0.0-dev}"
@@ -72,24 +81,37 @@ jobs:
           DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           LDFLAGS="-s -w -X github.com/LynPtl/pt-go-kinetodiff/internal/version.Version=${VERSION} -X github.com/LynPtl/pt-go-kinetodiff/internal/version.Commit=${COMMIT} -X github.com/LynPtl/pt-go-kinetodiff/internal/version.Date=${DATE}"
 
-          mkdir -p dist/stage
-          BIN="kinetodiff${{ matrix.ext }}"
+          mkdir -p dist/stage dist/wheels
+          BIN="kinetodiff${BIN_EXT}"
           go build -trimpath -ldflags "${LDFLAGS}" -o "dist/stage/${BIN}" ./cmd/kinetodiff
           cp README.md LICENSE dist/stage/
 
           ASSET_BASE="kinetodiff_${VERSION}_${GOOS}_${GOARCH}"
-          if [ "${{ matrix.archive }}" = "zip" ]; then
+          if [ "${ARCHIVE_FMT}" = "zip" ]; then
             (cd dist/stage && zip -9 "../${ASSET_BASE}.zip" "${BIN}" README.md LICENSE)
           else
             tar -C dist/stage -czf "dist/${ASSET_BASE}.tar.gz" "${BIN}" README.md LICENSE
           fi
+
+          python3 packaging/pypi/build_wheel.py \
+            --version "${VERSION}" \
+            --binary "dist/stage/${BIN}" \
+            --plat-tag "${PLAT_TAG}" \
+            --out-dir dist/wheels
+
           rm -rf dist/stage
 
-      - name: Upload release artifact
+      - name: Upload release archive artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.goos }}-${{ matrix.goarch }}
           path: dist/kinetodiff_*
+
+      - name: Upload Python wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/wheels/*.whl
 
   publish:
     name: Publish GitHub Release
@@ -106,8 +128,9 @@ jobs:
       - name: Generate SHA256SUMS.txt
         shell: bash
         run: |
+          set -euo pipefail
           cd dist
-          sha256sum kinetodiff_* | sort -k2 > SHA256SUMS.txt
+          sha256sum kinetodiff_* kinetodiff-*.whl | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -115,7 +138,28 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/kinetodiff_* dist/SHA256SUMS.txt \
+          gh release create "${GITHUB_REF_NAME}" dist/kinetodiff_* dist/kinetodiff-*.whl dist/SHA256SUMS.txt \
             --repo "${GITHUB_REPOSITORY}" \
             --title "kinetodiff ${GITHUB_REF_NAME}" \
             --generate-notes
+
+  publish-pypi:
+    name: Publish Wheels to PyPI (OIDC)
+    needs: [build, publish]
+    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - name: Download wheel artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          path: dist-wheels
+          merge-multiple: true
+
+      - name: Publish to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-wheels/
