@@ -89,8 +89,8 @@ func WriteClusterText(w io.Writer, cr *cluster.ClusterReport) error {
 	}
 	if im.HasMemory {
 		if im.PeakVRAMSpreadBytes == 0 {
-			fmt.Fprintf(&b, "  Peak VRAM Imbalance : +  0.0%%    |  Uniform %s across all %d ranks\n",
-				analyze.FormatBytes(im.PeakVRAMMaxBytes), cr.WorldSize)
+			fmt.Fprintf(&b, "  Peak VRAM Imbalance : +  0.0%%    |  %s\n",
+				formatUniformPeakVRAM(im.PeakVRAMMaxBytes, cr.WorldSize))
 		} else {
 			fmt.Fprintf(&b, "  Peak VRAM Imbalance : +%5.1f%%    |  Min %s (R%d) .. Max %s (R%d) [%.2fx]\n",
 				im.PeakVRAMImbalancePct, analyze.FormatBytes(im.PeakVRAMMinBytes), im.PeakVRAMMinRank,
@@ -219,8 +219,8 @@ func WriteClusterMarkdown(w io.Writer, cr *cluster.ClusterReport) error {
 	}
 	if im.HasMemory {
 		if im.PeakVRAMSpreadBytes == 0 {
-			fmt.Fprintf(&b, "| Peak VRAM Imbalance | **+0.0%%** (Uniform %s across all %d ranks) |\n",
-				analyze.FormatBytes(im.PeakVRAMMaxBytes), cr.WorldSize)
+			fmt.Fprintf(&b, "| Peak VRAM Imbalance | **+0.0%%** (%s) |\n",
+				formatUniformPeakVRAM(im.PeakVRAMMaxBytes, cr.WorldSize))
 		} else {
 			fmt.Fprintf(&b, "| Peak VRAM Imbalance | **+%.1f%%** (%s R%d .. %s R%d) |\n",
 				im.PeakVRAMImbalancePct, analyze.FormatBytes(im.PeakVRAMMinBytes), im.PeakVRAMMinRank,
@@ -299,6 +299,13 @@ func WriteClusterMarkdown(w io.Writer, cr *cluster.ClusterReport) error {
 
 	_, err := io.WriteString(w, b.String())
 	return err
+}
+
+func formatUniformPeakVRAM(bytes int64, worldSize int) string {
+	if worldSize <= 1 {
+		return fmt.Sprintf("Uniform %s (1 rank)", analyze.FormatBytes(bytes))
+	}
+	return fmt.Sprintf("Uniform %s across all %d ranks", analyze.FormatBytes(bytes), worldSize)
 }
 
 // cleanCollectiveDisplayName strips verbose CUDA/NCCL template parameter storage suffixes

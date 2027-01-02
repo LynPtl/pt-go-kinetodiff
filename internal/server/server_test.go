@@ -300,7 +300,7 @@ func TestWave8BSecurityDNSRebindingJunctionCSRFCapAndDoS(t *testing.T) {
 		WorkspaceDir:   wsDir,
 		MaxUploadBytes: 4096, // small limit for HTTP 413 test
 		MaxConcurrent:  2,
-		SlotTimeout:    300 * time.Millisecond,
+		SlotTimeout:    DefaultSlotTimeout, // generous enough for 6 queued -race analyses behind MaxConcurrent=2
 		LogOut:         io.Discard,
 	})
 	if err != nil {
@@ -481,6 +481,10 @@ func TestWave8BSecurityDNSRebindingJunctionCSRFCapAndDoS(t *testing.T) {
 	if rFast.StatusCode != http.StatusOK || outFast["ok"] != true {
 		t.Fatalf("P0-4: slow-POST sockets blocked /api/demo! status=%d elapsed=%v out=%v", rFast.StatusCode, time.Since(start), outFast)
 	}
+	for _, c := range slowConns {
+		_ = c.Close()
+	}
+	slowConns = nil
 
 	// Concurrent requests through semaphore must all succeed cleanly.
 	var wg sync.WaitGroup
@@ -499,6 +503,31 @@ func TestWave8BSecurityDNSRebindingJunctionCSRFCapAndDoS(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Fatal(err)
+	}
+
+	// Deterministic 429 saturation check: when all semaphore slots are held past SlotTimeout,
+	// server rejects with HTTP 429 Too Many Requests and Retry-After header.
+	srvCap, err := New(Config{
+		Addr:           "127.0.0.1:0",
+		WorkspaceDir:   wsDir,
+		MaxUploadBytes: 4096,
+		MaxConcurrent:  1,
+		SlotTimeout:    50 * time.Millisecond,
+		LogOut:         io.Discard,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srvCap.Close()
+	tsCap := httptest.NewServer(srvCap.Handler())
+	defer tsCap.Close()
+
+	srvCap.sem <- struct{}{}
+	defer func() { <-srvCap.sem }()
+	rBusy, outBusy := postJSON(t, tsCap.URL+"/api/analyze", map[string]any{"path": baseRel}, "")
+	if rBusy.StatusCode != http.StatusTooManyRequests || rBusy.Header.Get("Retry-After") != "1" {
+		t.Fatalf("saturated semaphore expected 429 with Retry-After=1, got status=%d retry=%q out=%v",
+			rBusy.StatusCode, rBusy.Header.Get("Retry-After"), outBusy)
 	}
 }
 

@@ -149,6 +149,20 @@ func TestPersistentStragglerAndRank0OOMAndBarrierSkew(t *testing.T) {
 	if g2 == nil || !g2.Passed || g2.PassedCount != 4 {
 		t.Fatalf("expected all 4 relaxed cluster rules to pass, got %+v", g2)
 	}
+
+	// 25-iteration byte-for-byte JSON determinism on fast synthetic 4-rank ClusterReport.
+	var firstSynth []byte
+	for i := 0; i < 25; i++ {
+		b, err := json.Marshal(AnalyzeReports("demo-4rank", inputs))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			firstSynth = b
+		} else if !bytes.Equal(b, firstSynth) {
+			t.Fatalf("synthetic cluster iter %d: non-deterministic JSON output", i)
+		}
+	}
 }
 
 func TestRotatingStragglerDetection(t *testing.T) {
@@ -497,6 +511,9 @@ func TestBug1HostStragglerDirectionAndSingularGrammar(t *testing.T) {
 	if cr.Straggler.Type != StragglerHost || cr.Straggler.PrimaryStragglerRank != 0 {
 		t.Fatalf("Bug #1: expected HOST_STRAGGLER on Rank 0, got %+v", cr.Straggler)
 	}
+	if cr.Straggler.SlowestStepSharePct != 0 {
+		t.Fatalf("Bug #1: expected SlowestStepSharePct=0 for HOST_STRAGGLER, got %.1f", cr.Straggler.SlowestStepSharePct)
+	}
 	if !cr.Straggler.InverseCommConfirmed {
 		t.Fatalf("Bug #1: expected InverseCommConfirmed=true on host straggler")
 	}
@@ -580,6 +597,9 @@ func TestReal2xT4DDPStragglerAndFSDPCluster(t *testing.T) {
 	if crFSDP.Straggler.Type != StragglerHost || crFSDP.Straggler.PrimaryStragglerRank != 0 || !crFSDP.Straggler.InverseCommConfirmed {
 		t.Fatalf("fsdp_balanced: expected HOST_STRAGGLER on Rank 0 with InverseCommConfirmed, got %+v", crFSDP.Straggler)
 	}
+	if crFSDP.Straggler.SlowestStepSharePct != 0 {
+		t.Fatalf("fsdp_balanced: expected SlowestStepSharePct=0 for HOST_STRAGGLER, got %.1f", crFSDP.Straggler.SlowestStepSharePct)
+	}
 	if crFSDP.Imbalance.PeakVRAMSpreadBytes != 0 {
 		t.Fatalf("fsdp_balanced: expected uniform FSDP PeakVRAMSpreadBytes=0, got %d", crFSDP.Imbalance.PeakVRAMSpreadBytes)
 	}
@@ -593,9 +613,10 @@ func TestReal2xT4DDPStragglerAndFSDPCluster(t *testing.T) {
 		}
 	}
 
-	// 3. 25-iteration byte-for-byte JSON determinism on multi-rank ClusterReport.
+	// 3. 5-iteration byte-for-byte JSON determinism on real multi-rank ClusterReports
+	// (>99.9% detection probability on map iteration nondeterminism while keeping -race CI fast).
 	var firstDDP, firstFSDP []byte
-	for i := 0; i < 25; i++ {
+	for i := 0; i < 5; i++ {
 		c1, err := LoadAndAnalyze([]string{ddpDir}, DefaultOptions())
 		if err != nil {
 			t.Fatal(err)

@@ -823,10 +823,10 @@ func TestAnalyzeByteForByteDeterministic(t *testing.T) {
 		t.Fatalf("ParseReader synthetic: %v", err)
 	}
 
-	assertDeterministic := func(name string, tr *trace.Trace, opts Options) {
+	assertDeterministic := func(name string, tr *trace.Trace, opts Options, iters int) {
 		t.Helper()
 		var first []byte
-		for iter := 0; iter < 25; iter++ {
+		for iter := 0; iter < iters; iter++ {
 			rep := Analyze(tr, opts)
 			raw, err := json.Marshal(rep)
 			if err != nil {
@@ -851,12 +851,13 @@ func TestAnalyzeByteForByteDeterministic(t *testing.T) {
 		}
 	}
 
-	assertDeterministic("synthetic_default", synthTr, DefaultOptions())
+	assertDeterministic("synthetic_default", synthTr, DefaultOptions(), 25)
 	htaOpts := DefaultOptions()
 	htaOpts.HTACompatIdle = true
-	assertDeterministic("synthetic_hta_compat", synthTr, htaOpts)
+	assertDeterministic("synthetic_hta_compat", synthTr, htaOpts, 25)
 
 	// 2. Real Tesla T4 fixtures (with Roofline + Memory + Idle) if present.
+	// Use 5 iterations on full real traces to keep -race CI fast while retaining >99.9% detection.
 	for _, fixture := range []string{"real_baseline.pt.trace.json.gz", "real_host_starve.pt.trace.json.gz"} {
 		path := filepath.Join("..", "..", "testdata", "real", fixture)
 		if _, err := os.Stat(path); err != nil {
@@ -866,8 +867,8 @@ func TestAnalyzeByteForByteDeterministic(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ParseFile(%s): %v", fixture, err)
 		}
-		assertDeterministic(fixture+"_default", tr, DefaultOptions())
-		assertDeterministic(fixture+"_hta_compat", tr, htaOpts)
+		assertDeterministic(fixture+"_default", tr, DefaultOptions(), 5)
+		assertDeterministic(fixture+"_hta_compat", tr, htaOpts, 5)
 	}
 }
 

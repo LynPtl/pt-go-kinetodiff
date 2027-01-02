@@ -401,6 +401,30 @@ func TestWave4BReportAndFlamegraphExports(t *testing.T) {
 		t.Fatalf("Bug #5: expected HOST STRAGGLER handling in cluster HTML")
 	}
 
+	// Single-rank uniform Peak VRAM must use singular "(1 rank)" instead of "all 1 ranks".
+	crOneRank := &cluster.ClusterReport{
+		SchemaVersion: cluster.SchemaVersion,
+		ClusterName:   "single-rank",
+		WorldSize:     1,
+		Ranks: []cluster.RankSummary{
+			{Rank: 0, TraceName: "r0", ActiveGPUPct: 90, ComputeUs: 10000, PeakVRAMBytes: 511285658},
+		},
+		Imbalance: cluster.ImbalanceMetrics{
+			HasMemory:           true,
+			PeakVRAMMinBytes:    511285658,
+			PeakVRAMMaxBytes:    511285658,
+			PeakVRAMSpreadBytes: 0,
+		},
+	}
+	var oneTxt, oneMd bytes.Buffer
+	_ = WriteClusterText(&oneTxt, crOneRank)
+	_ = WriteClusterMarkdown(&oneMd, crOneRank)
+	for _, outStr := range []string{oneTxt.String(), oneMd.String()} {
+		if strings.Contains(outStr, "all 1 ranks") || !strings.Contains(outStr, "Uniform 487.6 MiB (1 rank)") {
+			t.Fatalf("single-rank uniform VRAM grammar bug:\n%s", outStr)
+		}
+	}
+
 	// P1-7: Verify TDZ fix (no startup setTheme(saved) before canvas declarations) and .canvas-scroll.
 	if strings.Contains(clusterHTMLTemplate, "setTheme(saved)") || strings.Contains(htmlTemplate, "setTheme(saved)") {
 		t.Fatalf("P1-7: found TDZ-triggering setTheme(saved) in HTML asset")

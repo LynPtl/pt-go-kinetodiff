@@ -933,6 +933,7 @@ func buildStragglerAnalysis(inputs []RankInput, ranks []RankSummary, im Imbalanc
 		if hasHostStraggler {
 			sa.Type = StragglerHost
 			sa.PrimaryStragglerRank = hostRank
+			sa.SlowestStepSharePct = 0
 			sa.InverseCommConfirmed = true
 		}
 		return sa
@@ -956,6 +957,7 @@ func buildStragglerAnalysis(inputs []RankInput, ranks []RankSummary, im Imbalanc
 	if hasHostStraggler {
 		sa.Type = StragglerHost
 		sa.PrimaryStragglerRank = hostRank
+		sa.SlowestStepSharePct = 0
 		sa.InverseCommConfirmed = true
 	}
 

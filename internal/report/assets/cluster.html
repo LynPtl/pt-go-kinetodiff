@@ -340,7 +340,7 @@ tbody tr:hover { background: var(--bg-hover); }
   const compSkewCls = IM.compute_min_zero || IM.compute_skew_pct >= 20 ? 'bad' : (IM.compute_skew_pct >= 8 ? 'warn' : 'good');
   const vramSub = !IM.has_memory
     ? 'No memory samples'
-    : (IM.peak_vram_spread_bytes === 0 ? ('Uniform ' + fmtBytes(IM.peak_vram_max_bytes) + ' (' + CR.world_size + ' ranks)') : ('R' + IM.peak_vram_max_rank + ' ' + fmtBytes(IM.peak_vram_max_bytes)));
+    : (IM.peak_vram_spread_bytes === 0 ? ('Uniform ' + fmtBytes(IM.peak_vram_max_bytes) + ' (' + (CR.world_size === 1 ? '1 rank' : CR.world_size + ' ranks') + ')') : ('R' + IM.peak_vram_max_rank + ' ' + fmtBytes(IM.peak_vram_max_bytes)));
 
   const cards = [
     { label: 'World Size', val: CR.world_size + ' Ranks', sub: 'Backend: ' + (CR.backend || 'unknown'), pill: SA.steps_analyzed + ' steps', cls: 'info' },

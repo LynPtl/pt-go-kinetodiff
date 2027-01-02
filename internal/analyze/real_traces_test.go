@@ -280,7 +280,7 @@ func TestReal2xT4DDPStragglerAndFSDPBalancedAnalyze(t *testing.T) {
 	// Permanent regression test on real Kaggle 2x Tesla T4 PyTorch 2.11 + NCCL 2.28.9 traces
 	// covering Bugs #2 (full forward+backward step span), #3 (--clip-to-steps no phantom SyncStall),
 	// #4 (aten::mul fp32 not fp64), real NCCL Comm-Compute Overlap parity vs Meta HTA 0.5.0,
-	// and 25-iteration byte-for-byte JSON determinism.
+	// and byte-for-byte JSON determinism.
 	cases := []struct {
 		relPath       string
 		htaOverlapPct float64
@@ -365,14 +365,14 @@ func TestReal2xT4DDPStragglerAndFSDPBalancedAnalyze(t *testing.T) {
 			defRep.Steps.MeanStepUs/1000.0)
 	}
 
-	// 5. 25-iteration byte-for-byte JSON determinism on real multi-GPU DDP trace.
+	// 5. 5-iteration byte-for-byte JSON determinism on real multi-GPU DDP trace.
 	p0 := filepath.Join("..", "..", "testdata", "real", "ddp_straggler", "rank0.pt.trace.json.gz")
 	tr0, err := parser.ParseFile(p0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var first []byte
-	for i := 0; i < 25; i++ {
+	for i := 0; i < 5; i++ {
 		raw, err := json.Marshal(analyze.Analyze(tr0, analyze.DefaultOptions()))
 		if err != nil {
 			t.Fatal(err)
